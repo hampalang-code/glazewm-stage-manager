@@ -6,6 +6,7 @@
 
 pub mod intent;
 pub mod layout;
+pub mod presenter;
 pub mod snapshot;
 pub mod spring;
 
