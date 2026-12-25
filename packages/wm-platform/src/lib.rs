@@ -24,6 +24,10 @@ mod window_listener;
 #[cfg(feature = "test_utils")]
 pub mod test_utils;
 
+/// Live window capture for the Stage Manager side strip (Windows only).
+#[cfg(target_os = "windows")]
+pub mod stage_capture;
+
 pub use dispatcher::*;
 pub use display::*;
 pub use display_listener::*;
@@ -37,6 +41,8 @@ pub use platform_event::*;
 pub use single_instance::*;
 #[cfg(target_os = "windows")]
 pub use stage_canvas::*;
+#[cfg(target_os = "windows")]
+pub use stage_capture::{CapturedFrame, WindowCaptureSession};
 #[cfg(target_os = "windows")]
 pub use stage_strip::*;
 pub use thread_bound::*;

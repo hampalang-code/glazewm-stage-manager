@@ -7,6 +7,7 @@ mod mouse_listener;
 mod native_window;
 mod single_instance;
 mod stage_canvas;
+mod stage_capture;
 mod stage_strip;
 mod window_listener;
 
@@ -19,5 +20,6 @@ pub(crate) use mouse_listener::*;
 pub(crate) use native_window::*;
 pub(crate) use single_instance::*;
 pub(crate) use stage_canvas::*;
+pub(crate) use stage_capture::*;
 pub(crate) use stage_strip::*;
 pub(crate) use window_listener::*;

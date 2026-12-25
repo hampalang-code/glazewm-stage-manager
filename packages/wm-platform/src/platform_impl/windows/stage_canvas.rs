@@ -85,7 +85,7 @@ use windows::{
   },
 };
 
-use super::com::ComMta;
+use super::{com::ComMta, stage_capture::CapturedFrame};
 use crate::{
   CanvasColor, CanvasRect, CanvasRoundedRect, CanvasTextAlign,
   CanvasTransform,
@@ -606,6 +606,97 @@ impl StageCanvas {
 
     self.text_formats.push((font_size_px, format.clone()));
     Ok(format)
+  }
+
+  /// Creates a picture directly from a captured frame's GPU surface (zero
+  /// CPU copy).
+  ///
+  /// The returned picture must only be used while `frame` is alive.
+  pub(crate) fn picture_from_frame(
+    &self,
+    frame: &CapturedFrame,
+  ) -> crate::Result<PictureBitmap> {
+    frame.create_bitmap(&self.d2d_context)
+  }
+
+  /// Fills a still picture with the contents of a captured frame, scaling
+  /// the frame to the still's size on the GPU.
+  ///
+  /// Must not be called while a frame is open (`begin`).
+  pub(crate) fn copy_frame_into_still(
+    &self,
+    frame: &CapturedFrame,
+    still: &PictureBitmap,
+  ) -> crate::Result<()> {
+    let Some(texture) = still.still_texture() else {
+      return Err(crate::Error::Platform(
+        "Cannot copy a frame into a picture that is not a still."
+          .to_string(),
+      ));
+    };
+
+    if self.in_frame {
+      return Err(crate::Error::Platform(
+        "Cannot copy a frame into a still while a canvas frame is open."
+          .to_string(),
+      ));
+    }
+
+    let mut texture_desc = D3D11_TEXTURE2D_DESC::default();
+
+    // SAFETY: `texture_desc` is a valid output structure.
+    unsafe { texture.GetDesc(&raw mut texture_desc) };
+
+    // SAFETY: The frame stays alive for the duration of this call, and the
+    // wrapping bitmap is dropped before this function returns.
+    let frame_bitmap = frame.create_bitmap(&self.d2d_context)?;
+
+    let still_image: ID2D1Image = still.bitmap().cast().map_err(|_| {
+      crate::Error::Platform(
+        "Failed to cast the still picture for the frame copy.".to_string(),
+      )
+    })?;
+
+    let dest_rect = D2D_RECT_F {
+      left: 0.0,
+      top: 0.0,
+      #[allow(clippy::cast_precision_loss)] // Texture sizes fit well within `f32` precision.
+      right: texture_desc.Width as f32,
+      #[allow(clippy::cast_precision_loss)] // Texture sizes fit well within `f32` precision.
+      bottom: texture_desc.Height as f32,
+    };
+
+    // SAFETY: `still_image` is a render-target-capable bitmap (still
+    // textures are created with `BIND_RENDER_TARGET`), and the original
+    // target is restored below.
+    unsafe {
+      self.d2d_context.SetTarget(&still_image);
+      self.d2d_context.BeginDraw();
+      self.d2d_context.DrawBitmap(
+        frame_bitmap.bitmap(),
+        Some(std::ptr::from_ref(&dest_rect)),
+        1.0,
+        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        None,
+      );
+    }
+
+    let end_result = unsafe { self.d2d_context.EndDraw(None, None) };
+
+    if let Some(previous) = self.target_bitmap.as_ref() {
+      let previous_image: ID2D1Image = previous.cast().map_err(|_| {
+        crate::Error::Platform(
+          "Failed to restore the canvas target after the frame copy."
+            .to_string(),
+        )
+      })?;
+
+      // SAFETY: `previous_image` wraps the canvas back buffer.
+      unsafe { self.d2d_context.SetTarget(&previous_image) };
+    }
+
+    end_result.map_err(map_device_lost)?;
+    Ok(())
   }
 }
 

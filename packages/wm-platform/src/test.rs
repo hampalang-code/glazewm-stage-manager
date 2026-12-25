@@ -20,6 +20,9 @@ mod stage_strip;
 mod thread_bound;
 mod window_listener;
 
+#[cfg(target_os = "windows")]
+pub mod stage_capture;
+
 pub use dispatcher::*;
 pub use display::*;
 pub use error::*;
@@ -31,6 +34,8 @@ pub use native_window::*;
 pub use platform_event::*;
 #[cfg(target_os = "windows")]
 pub use stage_canvas::*;
+#[cfg(target_os = "windows")]
+pub use stage_capture::{CapturedFrame, WindowCaptureSession};
 #[cfg(target_os = "windows")]
 pub use stage_strip::*;
 pub use thread_bound::*;
