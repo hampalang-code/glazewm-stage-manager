@@ -65,8 +65,6 @@ pub fn focus_workspace(
     set_focused_descendant(&container_to_focus, None);
     state.pending_sync.queue_focus_change();
 
-    let target_workspace_id = target_workspace.id();
-
     // Display the workspace to switch focus to.
     state
       .pending_sync
@@ -89,9 +87,6 @@ pub fn focus_workspace(
     // Save the currently focused workspace as recent.
     state.recent_workspace_name = Some(focused_workspace.config().name);
 
-    // Record the activation for the stage manager's pile ordering.
-    state.stage_manager.record_activation(target_workspace_id);
-
     state.pending_sync.queue_cursor_jump();
   }
 
@@ -106,15 +101,25 @@ mod tests {
 
   use crate::{
     commands::{
-      container::set_focused_descendant, workspace::focus_workspace,
+      container::{focus_container_by_id, set_focused_descendant},
+      workspace::focus_workspace,
     },
     models::{
       Monitor, RootContainer, TilingWindow, Workspace, WorkspaceTarget,
     },
     stage_manager::snapshot::build_snapshot,
+    traits::CommonGetters,
     user_config::UserConfig,
     wm_state::WmState,
   };
+
+  /// Creates an enabled stage manager config with default visuals.
+  fn stage_manager_config() -> StageManagerConfig {
+    StageManagerConfig {
+      enabled: true,
+      ..StageManagerConfig::default()
+    }
+  }
 
   #[test]
   fn focusing_workspaces_reorders_piles_in_snapshot() {
@@ -123,6 +128,7 @@ mod tests {
 
     let mut state = WmState::new(Dispatcher::mock(), event_tx, exit_tx);
     let config = UserConfig::mock().call();
+    let stage_manager_config = stage_manager_config();
 
     // Three workspaces with one window each; workspace "1" is displayed.
     let workspace1 = Workspace::mock()
@@ -161,32 +167,112 @@ mod tests {
 
     state.root_container = root;
 
-    // Focus workspace "1" initially.
+    // Focus workspace "1" initially and sync, as the WM does after every
+    // command.
     let focused_workspace = state.workspace_by_name("1").unwrap();
     set_focused_descendant(&focused_workspace.clone().into(), None);
+    state
+      .stage_manager
+      .sync(&state.root_container, &stage_manager_config);
 
-    // Focus workspace "2", then "3".
+    // Focus workspace "2", then "3"; each command is followed by a sync
+    // that records the monitor's new displayed workspace.
     focus_workspace(
       WorkspaceTarget::Name("2".to_string()),
       &mut state,
       &config,
     )
     .unwrap();
+    state
+      .stage_manager
+      .sync(&state.root_container, &stage_manager_config);
     focus_workspace(
       WorkspaceTarget::Name("3".to_string()),
       &mut state,
       &config,
     )
     .unwrap();
+    state
+      .stage_manager
+      .sync(&state.root_container, &stage_manager_config);
 
     // With workspace "3" displayed, workspaces "1" and "2" are stowed.
     // "2" was focused most recently, so it comes before the
     // never-activated workspace "1".
-    let stage_manager_config = StageManagerConfig {
-      enabled: true,
-      ..StageManagerConfig::default()
-    };
+    let snapshot = build_snapshot(
+      &state.root_container,
+      state.stage_manager.activation_history(),
+      &stage_manager_config,
+    );
 
+    let pile_names: Vec<String> = snapshot.monitors[0]
+      .piles
+      .iter()
+      .map(|pile| pile.workspace_name.clone())
+      .collect();
+
+    assert_eq!(pile_names, vec!["2".to_string(), "1".to_string()]);
+  }
+
+  #[test]
+  fn changing_displayed_workspace_without_focus_workspace_reorders_piles()
+  {
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+
+    let mut state = WmState::new(Dispatcher::mock(), event_tx, exit_tx);
+    let stage_manager_config = stage_manager_config();
+
+    let window1 = TilingWindow::mock().title("w1".to_string()).call();
+    let window2 = TilingWindow::mock().title("w2".to_string()).call();
+    let window3 = TilingWindow::mock().title("w3".to_string()).call();
+
+    let workspace1 = Workspace::mock()
+      .name("1".to_string())
+      .tiling_containers(vec![window1.into()])
+      .call();
+    let workspace2 = Workspace::mock()
+      .name("2".to_string())
+      .tiling_containers(vec![window2.clone().into()])
+      .call();
+    let workspace3 = Workspace::mock()
+      .name("3".to_string())
+      .tiling_containers(vec![window3.clone().into()])
+      .call();
+
+    let monitor = Monitor::mock()
+      .workspaces(vec![workspace1, workspace2, workspace3])
+      .call();
+    let root = RootContainer::new();
+    crate::commands::container::attach_container(
+      &monitor.clone().into(),
+      &root.clone().into(),
+      None,
+    )
+    .unwrap();
+    state.root_container = root;
+
+    // Workspace "1" is displayed initially.
+    let workspace1 = state.workspace_by_name("1").unwrap();
+    set_focused_descendant(&workspace1.clone().into(), None);
+    state
+      .stage_manager
+      .sync(&state.root_container, &stage_manager_config);
+
+    // Change the displayed workspace without `focus_workspace`: focus a
+    // window of workspace "2", then one of workspace "3", syncing after
+    // each change.
+    focus_container_by_id(&window2.id(), &mut state).unwrap();
+    state
+      .stage_manager
+      .sync(&state.root_container, &stage_manager_config);
+    focus_container_by_id(&window3.id(), &mut state).unwrap();
+    state
+      .stage_manager
+      .sync(&state.root_container, &stage_manager_config);
+
+    // With workspace "3" displayed, "2" was activated more recently than
+    // "1", so it comes first.
     let snapshot = build_snapshot(
       &state.root_container,
       state.stage_manager.activation_history(),

@@ -152,7 +152,6 @@ impl CanvasTransform {
   /// around 600-1200 work well for card-sized strips.
   #[must_use]
   pub fn y_rotation(degrees: f32, pivot_x: f32, perspective: f32) -> Self {
-    #[allow(clippy::cast_precision_loss)]
     let radians = degrees * std::f32::consts::PI / 180.0;
     let (sin, cos) = radians.sin_cos();
 
@@ -191,9 +190,8 @@ pub enum CanvasTextAlign {
 
 /// A picture (image) that can be drawn on a [`Canvas`].
 ///
-/// Created via `StageCanvas::create_still` (a fillable still texture),
-/// `StageCanvas::picture_from_icon` (an `HICON`), or
-/// `StageCanvas::picture_from_frame` (a live capture frame surface).
+/// Created via `StageCanvas::create_still` (a fillable still texture) or
+/// `StageCanvas::picture_from_icon` (an `HICON`).
 ///
 /// # Platform-specific
 ///
@@ -297,14 +295,6 @@ impl StageCanvas {
     StageD3DDevice {
       inner: self.inner.d3d_device(),
     }
-  }
-
-  /// Gets the swap chain's current buffer size, in pixels.
-  ///
-  /// Only available with the `test_utils` feature (resize verification).
-  #[cfg(feature = "test_utils")]
-  pub fn swap_chain_size(&self) -> crate::Result<(u32, u32)> {
-    self.inner.swap_chain_size()
   }
 
   /// Gets the DPI value the canvas was created with.

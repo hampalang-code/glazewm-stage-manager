@@ -6,6 +6,8 @@ mod runtime;
 pub mod snapshot;
 pub mod spring;
 
+use std::collections::HashMap;
+
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -49,6 +51,10 @@ pub struct StageManager {
   /// Most to least recently activated workspaces.
   activation_history: ActivationHistory,
 
+  /// Last displayed workspace per monitor device name, used to record
+  /// activation history whenever a monitor's displayed workspace changes.
+  last_displayed: HashMap<String, Uuid>,
+
   /// Sender kept alive by the stage manager so the receiver never
   /// closes; cloned into every strip thread.
   intent_tx: UnboundedSender<StageIntent>,
@@ -74,17 +80,12 @@ impl StageManager {
 
     Self {
       activation_history: ActivationHistory::new(),
+      last_displayed: HashMap::new(),
       intent_tx,
       intent_rx: Some(intent_rx),
       #[cfg(target_os = "windows")]
       runtime: None,
     }
-  }
-
-  /// Records a workspace activation, making it the most recently
-  /// activated workspace.
-  pub fn record_activation(&mut self, workspace_id: Uuid) {
-    self.activation_history.record(workspace_id);
   }
 
   /// Activation history of workspaces, as used when building snapshots.
@@ -168,8 +169,10 @@ impl StageManager {
     }
   }
 
-  /// Feeds the strips with a snapshot of the container tree and applies
-  /// the strip reservations to the monitors.
+  /// Records each monitor's displayed workspace when it changes, prunes
+  /// workspaces that no longer exist from the activation history, and
+  /// feeds the strips with a snapshot of the container tree while
+  /// applying the strip reservations to the monitors.
   ///
   /// Call before any layout is computed (e.g. as the first statement of
   /// `platform_sync`) so the reservations affect the rects computed from
@@ -179,9 +182,6 @@ impl StageManager {
   ///
   /// Returns whether any monitor's reserved working area changed, in
   /// which case every window has to be laid out again.
-  ///
-  /// Workspaces that no longer exist are pruned from the activation
-  /// history.
   pub fn sync(
     &mut self,
     root: &RootContainer,
@@ -196,6 +196,7 @@ impl StageManager {
       .collect::<Vec<_>>();
 
     self.activation_history.prune(live_workspace_ids);
+    self.record_displayed_workspaces(root);
 
     #[cfg(target_os = "windows")]
     {
@@ -213,6 +214,38 @@ impl StageManager {
 
     #[cfg(not(target_os = "windows"))]
     clear_reservations(root)
+  }
+
+  /// Records the displayed workspace of every monitor in the activation
+  /// history whenever it differs from the last sync, and forgets monitors
+  /// that no longer exist.
+  fn record_displayed_workspaces(&mut self, root: &RootContainer) {
+    let monitors = root.monitors();
+
+    self.last_displayed.retain(|device_name, _| {
+      monitors.iter().any(|monitor| {
+        monitor.native_properties().device_name.as_str()
+          == device_name.as_str()
+      })
+    });
+
+    for monitor in monitors {
+      let device_name = monitor.native_properties().device_name;
+      let displayed_id = monitor
+        .displayed_workspace()
+        .map(|workspace| workspace.id());
+
+      if self.last_displayed.get(&device_name).copied() == displayed_id {
+        continue;
+      }
+
+      if let Some(workspace_id) = displayed_id {
+        self.activation_history.record(workspace_id);
+        self.last_displayed.insert(device_name, workspace_id);
+      } else {
+        self.last_displayed.remove(&device_name);
+      }
+    }
   }
 
   /// Hides the strips while the WM is paused and shows them again on
@@ -327,11 +360,22 @@ fn set_reservation(
 }
 
 /// Visual constants of the stage manager strip, all in logical pixels and
-/// degrees (scaled by the monitor's scale factor at usage sites).
+/// degrees at the default `card_width` (`CARD_WIDTH`).
+///
+/// Every length is scaled by the design unit of the strip (see
+/// [`design_unit`]) at usage sites, so the whole strip scales
+/// proportionally with `card_width` and the monitor's scale factor.
 mod visuals {
-  /// Size of a pile card (the front layer of a pile).
+  /// Width of a pile card (the front layer of a pile).
   pub const CARD_WIDTH: u32 = 176;
+
+  /// Height of a pile card (the front layer of a pile).
   pub const CARD_HEIGHT: u32 = 112;
+
+  /// Height of a pile card relative to its width.
+  // LINT: Card dimensions are small constants.
+  #[allow(clippy::cast_precision_loss)]
+  pub const CARD_ASPECT: f32 = CARD_HEIGHT as f32 / CARD_WIDTH as f32;
 
   /// 3D tilt of a pile around its vertical axis, in degrees.
   pub const TILT_DEG: f32 = 22.0;
@@ -372,14 +416,76 @@ mod visuals {
 
   /// Height of the label shown below a pile.
   pub const LABEL_HEIGHT: f32 = 24.0;
+
+  /// Font size of pile labels.
+  pub const LABEL_FONT_SIZE: f32 = 12.0;
+
+  /// Font size of pile badges.
+  pub const BADGE_FONT_SIZE: f32 = 11.0;
+
+  /// Size of a pile's badge.
+  pub const BADGE_SIZE: (f32, f32) = (24.0, 16.0);
+
+  /// Inset of a pile's badge from the front card's corner.
+  pub const BADGE_INSET: f32 = 8.0;
+
+  /// Size of a pile's close button.
+  pub const CLOSE_BUTTON_SIZE: f32 = 20.0;
+
+  /// Inset of a pile's close button from the front card's corner.
+  pub const CLOSE_BUTTON_INSET: f32 = 4.0;
+
+  /// Opacity multiplier applied to edge-faded piles.
+  pub const EDGE_FADE_OPACITY: f32 = 0.6;
+
+  /// Scale a pile starts at when it appears.
+  pub const APPEAR_SCALE: f32 = 0.9;
+
+  /// Size of a placeholder card's icon.
+  pub const ICON_SIZE: f32 = 48.0;
+
+  /// Gaussian blur sigma of edge-faded piles.
+  pub const BLUR_SIGMA: f32 = 6.0;
+
+  /// Inset of a placeholder card's title from the card edges.
+  pub const TITLE_INSET: f32 = 8.0;
+
+  /// Maximum number of piles shown in the strip when `max_cards` is unset
+  /// in the user config.
+  pub const DEFAULT_MAX_CARDS: u32 = 6;
+}
+
+/// Logical-to-physical scale of the strip.
+///
+/// The design unit is the monitor's scale factor multiplied by the
+/// `card_width` ratio (`card_width / CARD_WIDTH`). Every length in
+/// [`visuals`] is multiplied by it, so the whole strip scales
+/// proportionally with `card_width` and the monitor's scale factor.
+// LINT: Card widths are small values bounded by config validation.
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn design_unit(
+  config: &StageManagerConfig,
+  scale_factor: f32,
+) -> f32 {
+  scale_factor * (config.card_width as f32 / visuals::CARD_WIDTH as f32)
+}
+
+/// Scales a logical pixel value by `unit` (a design unit, see
+/// [`design_unit`]) and rounds to the nearest pixel.
+// LINT: Rounded to the nearest pixel before truncating.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub(crate) fn scaled(value: f32, unit: f32) -> i32 {
+  (value * unit).round() as i32
 }
 
 /// Width reserved by the stage manager strip on a monitor, in physical
 /// pixels.
 ///
 /// The reserved width consists of the edge margin, the on-screen width of
-/// a pile in its hover state, and an inner margin so that the enlarged
-/// pile never touches tiled windows.
+/// a pile in its hover state, and an inner margin, all scaled by the
+/// design unit (`scale_factor * card_width / 176`) so that the reserved
+/// width scales proportionally with `card_width` and the enlarged pile
+/// never touches tiled windows.
 ///
 /// Returns 0 when the stage manager is disabled.
 ///
@@ -409,8 +515,9 @@ pub fn reserved_width(
     return 0;
   }
 
+  let unit = design_unit(config, scale_factor);
   let card_width = config.card_width as f32 * scale_factor;
-  let perspective_distance = visuals::PERSPECTIVE_DISTANCE * scale_factor;
+  let perspective_distance = visuals::PERSPECTIVE_DISTANCE * unit;
 
   let hovered_width = card_width * visuals::HOVER_SCALE;
   let half_width = hovered_width / 2.0;
@@ -425,9 +532,9 @@ pub fn reserved_width(
 
   let projected_width = half_width * (near_factor + far_factor);
 
-  let reserved = visuals::EDGE_MARGIN * scale_factor
+  let reserved = visuals::EDGE_MARGIN * unit
     + projected_width
-    + visuals::INNER_MARGIN * scale_factor;
+    + visuals::INNER_MARGIN * unit;
 
   reserved.round() as i32
 }
@@ -465,5 +572,20 @@ mod tests {
   #[test]
   fn reserved_width_scales_with_scale_factor() {
     assert_eq!(reserved_width(&enabled_config(), 2.0), 470);
+  }
+
+  /// A card width of 352 is twice the default 176, so at scale factor
+  /// 1.0 the whole strip scales by 2 and the reserved width doubles:
+  /// 2 * 234.77 = 469.54 → 470 px.
+  #[test]
+  fn reserved_width_scales_with_card_width() {
+    let config = StageManagerConfig {
+      enabled: true,
+      card_width: 352,
+      ..StageManagerConfig::default()
+    };
+
+    assert_eq!(reserved_width(&enabled_config(), 1.0) * 2, 470);
+    assert_eq!(reserved_width(&config, 1.0), 470);
   }
 }

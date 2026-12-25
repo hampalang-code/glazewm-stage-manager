@@ -5,8 +5,10 @@ use wm_common::{StageManagerConfig, StripSide};
 use wm_platform::{Point, Rect};
 
 use super::{
+  design_unit,
   intent::StageIntent,
   layout::{Scroll, StripLayout},
+  scaled,
   snapshot::{MonitorStrip, PileSnapshot},
   spring::{
     Spring, APPEAR_DURATION_SECS, APPEAR_ZETA, SHIFT_DURATION_SECS,
@@ -14,39 +16,6 @@ use super::{
   },
   visuals,
 };
-
-/// Scale a pile starts at when it appears.
-const APPEAR_SCALE: f32 = 0.9;
-
-/// Size of a pile's close button, in logical pixels.
-const CLOSE_BUTTON_SIZE: f32 = 20.0;
-
-/// Inset of a pile's close button from the front card's corner, in
-/// logical pixels.
-const CLOSE_BUTTON_INSET: f32 = 4.0;
-
-/// Size of a pile's badge, in logical pixels.
-const BADGE_SIZE: (f32, f32) = (24.0, 16.0);
-
-/// Inset of a pile's badge from the front card's corner, in logical
-/// pixels.
-const BADGE_INSET: f32 = 8.0;
-
-/// Font size of pile labels, in logical pixels.
-pub const LABEL_FONT_SIZE: f32 = 12.0;
-
-/// Font size of pile badges, in logical pixels.
-pub const BADGE_FONT_SIZE: f32 = 11.0;
-
-/// Opacity multiplier applied to edge-faded piles.
-const EDGE_FADE_OPACITY: f32 = 0.6;
-
-/// Scales a logical pixel value and rounds to the nearest pixel.
-// LINT: Rounded to the nearest pixel before truncating.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn scaled(value: f32, scale_factor: f32) -> i32 {
-  (value * scale_factor).round() as i32
-}
 
 /// Rounds a rectangle computed in floating-point pixels to whole pixels.
 // LINT: Rounded to the nearest pixel before truncating.
@@ -191,8 +160,8 @@ impl PileState {
 
   /// Current scale of the pile, combining the appear and hover springs.
   fn scale(&self) -> f32 {
-    let appear_scale =
-      APPEAR_SCALE + (1.0 - APPEAR_SCALE) * self.appear.value;
+    let appear_scale = visuals::APPEAR_SCALE
+      + (1.0 - visuals::APPEAR_SCALE) * self.appear.value;
     let hover_scale =
       1.0 + (visuals::HOVER_SCALE - 1.0) * self.hover.value;
 
@@ -448,8 +417,7 @@ impl Presenter {
     let ops = self.build_ops();
     let is_animating =
       self.piles.iter().chain(self.leaving.iter()).any(|pile| {
-        pile.leaving
-          || pile.y.is_animating()
+        pile.y.is_animating()
           || pile.appear.is_animating()
           || pile.hover.is_animating()
       });
@@ -493,15 +461,25 @@ impl Presenter {
     self.relayout();
   }
 
-  /// Applies a wheel delta, scrolling the strip once the piles overflow
-  /// the capacity.
+  /// Applies a wheel delta, scrolling the strip only when the piles
+  /// overflow the layout's capacity.
   ///
   /// Wheel deltas accumulate; every 120 units moves the visible page by
-  /// one pile.
+  /// one pile. While every pile fits, wheel input is dropped and the
+  /// scroll position is reset, so a later overflowing pile starts at the
+  /// first pile.
   pub fn on_wheel(&mut self, delta: i32) {
     let pile_count = self.piles.len();
 
-    if self.scroll.on_wheel(delta, pile_count) {
+    if self.layout.capacity >= pile_count {
+      self.scroll = Scroll::start();
+      return;
+    }
+
+    if self
+      .scroll
+      .on_wheel(delta, pile_count, self.layout.capacity)
+    {
       self.relayout();
     }
   }
@@ -538,6 +516,26 @@ impl Presenter {
     visible
       .iter()
       .filter_map(|pile| pile.data.layers.first())
+      .map(|layer| layer.window_id)
+      .collect()
+  }
+
+  /// Window IDs of all layers of the piles currently visible in the
+  /// strip, in draw order (bottom slot first, back layers first).
+  ///
+  /// Returns nothing while the strip is not visible.
+  pub fn visible_pile_windows(&self) -> Vec<Uuid> {
+    if !self.visible {
+      return Vec::new();
+    }
+
+    let mut visible: Vec<&PileState> =
+      self.piles.iter().filter(|pile| pile.visible).collect();
+    visible.sort_by_key(|pile| Reverse(pile.slot));
+
+    visible
+      .iter()
+      .flat_map(|pile| pile.data.layers.iter().rev())
       .map(|layer| layer.window_id)
       .collect()
   }
@@ -622,14 +620,20 @@ impl Presenter {
     self.config.side == StripSide::Right
   }
 
+  /// Design unit of the strip: the monitor's scale factor multiplied by
+  /// the `card_width` ratio (see [`design_unit`]).
+  fn unit(&self) -> f32 {
+    design_unit(&self.config, self.geometry.scale_factor)
+  }
+
   /// Rectangle of the pile's close button, in left-docked space.
   ///
   /// The button is 20 x 20 logical px, inset 4 px at the top-right
   /// corner of the front card.
   fn close_button_rect(&self, pile: &PileState) -> Rect {
-    let scale_factor = self.geometry.scale_factor;
-    let size = scaled(CLOSE_BUTTON_SIZE, scale_factor);
-    let inset = scaled(CLOSE_BUTTON_INSET, scale_factor);
+    let unit = self.unit();
+    let size = scaled(visuals::CLOSE_BUTTON_SIZE, unit);
+    let inset = scaled(visuals::CLOSE_BUTTON_INSET, unit);
     let card = self.layer_rect(pile, 0);
 
     Rect::from_xy(card.right - inset - size, card.top + inset, size, size)
@@ -759,7 +763,7 @@ impl Presenter {
     #[allow(clippy::float_cmp)]
     let faded = pile.edge_fade == 1.0 && !is_hovered;
     let opacity = if faded {
-      pile.appear.value * EDGE_FADE_OPACITY
+      pile.appear.value * visuals::EDGE_FADE_OPACITY
     } else {
       pile.appear.value
     };
@@ -808,29 +812,32 @@ impl Presenter {
     ops
   }
 
+  /// Height of the pile's slot box (its slot rect minus the label zone).
+  fn box_height(&self, pile: &PileState) -> i32 {
+    pile.slot_rect.height() - scaled(visuals::LABEL_HEIGHT, self.unit())
+  }
+
   /// Rectangle of the pile's label zone, below the slot box.
   // LINT: Rounded to the nearest pixel before truncating.
   #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
   fn label_rect(&self, pile: &PileState) -> Rect {
-    let scale_factor = self.geometry.scale_factor;
-    let box_height = pile.slot_rect.height()
-      - scaled(visuals::LABEL_HEIGHT, scale_factor);
+    let label_height = scaled(visuals::LABEL_HEIGHT, self.unit());
 
     Rect::from_xy(
       pile.slot_rect.x(),
-      pile.y.value.round() as i32 + box_height,
+      pile.y.value.round() as i32 + self.box_height(pile),
       pile.slot_rect.width(),
-      scaled(visuals::LABEL_HEIGHT, scale_factor),
+      label_height,
     )
   }
 
   /// Rectangle of the pile's badge, near the bottom-right corner of the
   /// front card, in left-docked space.
   fn badge_rect(&self, pile: &PileState) -> Rect {
-    let scale_factor = self.geometry.scale_factor;
-    let inset = scaled(BADGE_INSET, scale_factor);
-    let width = scaled(BADGE_SIZE.0, scale_factor);
-    let height = scaled(BADGE_SIZE.1, scale_factor);
+    let unit = self.unit();
+    let inset = scaled(visuals::BADGE_INSET, unit);
+    let width = scaled(visuals::BADGE_SIZE.0, unit);
+    let height = scaled(visuals::BADGE_SIZE.1, unit);
     let card = self.layer_rect(pile, 0);
 
     Rect::from_xy(
@@ -853,12 +860,11 @@ impl Presenter {
     clippy::cast_sign_loss
   )]
   fn layer_rect(&self, pile: &PileState, depth: usize) -> Rect {
+    let unit = self.unit();
     let scale_factor = self.geometry.scale_factor;
-    let box_height = pile.slot_rect.height()
-      - scaled(visuals::LABEL_HEIGHT, scale_factor);
+    let box_height = self.box_height(pile);
     let card_width = self.config.card_width as f32 * scale_factor;
-    let card_height = card_width * visuals::CARD_HEIGHT as f32
-      / visuals::CARD_WIDTH as f32;
+    let card_height = card_width * visuals::CARD_ASPECT;
     let pile_left = pile.slot_rect.x() as f32;
     let pile_top = pile.y.value;
     let pile_width = pile.slot_rect.width() as f32;
@@ -874,11 +880,10 @@ impl Presenter {
     let shrink = 1.0 - depth * visuals::STACK_SHRINK;
     let width = card_width * shrink;
     let height = card_height * shrink;
-    let center_x = front_x
-      + card_width / 2.0
-      + depth * visuals::STACK_INWARD_PX * scale_factor;
-    let center_y = front_y + card_height / 2.0
-      - depth * visuals::STACK_UP_PX * scale_factor;
+    let center_x =
+      front_x + card_width / 2.0 + depth * visuals::STACK_INWARD_PX * unit;
+    let center_y =
+      front_y + card_height / 2.0 - depth * visuals::STACK_UP_PX * unit;
 
     rounded_rect(
       center_x - width / 2.0,
@@ -1289,6 +1294,156 @@ mod tests {
     assert_eq!(front_rect(&settled, ids[0]).y(), 221);
   }
 
+  /// A card width of 352 is twice the default 176: with a scale factor
+  /// of 1.0 the design unit is 2, so the slot box is 256 px tall and the
+  /// pile pitch is 72 px. On a 1050 px strip three piles fit (capacity),
+  /// with slot ys 69, 397, 725. The front card is 352 x 224 and its
+  /// bottom sits at the slot box bottom (69 + 256 = 325), clear of the
+  /// next pile's rect at y = 397.
+  ///
+  /// The stacked layer, label, badge, and close button scale with the
+  /// same unit: front card (66, 101, 352 x 224), back layer (96, 93,
+  /// 327 x 208), label (48, 325, 388 x 48), badge (354, 277, 48 x 32),
+  /// and close button (370, 109, 40 x 40).
+  #[test]
+  fn card_width_scales_presenter_proportionally() {
+    let front_id = Uuid::new_v4();
+    let back_id = Uuid::new_v4();
+    let (mut piles, _) = piles_with_layers(4);
+    piles[0] = PileSnapshot {
+      label: "Work".to_string(),
+      hidden_window_count: 2,
+      ..pile("1", vec![layer(front_id), layer(back_id)])
+    };
+
+    let config = StageManagerConfig {
+      card_width: 352,
+      ..config()
+    };
+    let mut presenter = Presenter::new(
+      config,
+      StripGeometry {
+        width: 470,
+        height: 1050,
+        scale_factor: 1.0,
+      },
+    );
+    presenter.apply_snapshot(strip(piles));
+    settle(&mut presenter);
+
+    // Hover pile 0 (slot rect 48, 69, 388 x 304).
+    presenter.on_cursor_move(242, 200);
+    settle(&mut presenter);
+    let frame = presenter.frame(0.0);
+
+    let front = front_rect(&frame, front_id);
+    assert_eq!(front, Rect::from_xy(66, 101, 352, 224));
+    assert_eq!(front.bottom, 69 + 256);
+    assert!(front.bottom <= 397);
+
+    let back = frame
+      .ops
+      .iter()
+      .find_map(|op| match op {
+        DrawOp::Layer {
+          window_id,
+          rect,
+          is_front: false,
+          ..
+        } if *window_id == back_id => Some(rect.clone()),
+        _ => None,
+      })
+      .unwrap_or_else(|| panic!("expected the back layer op"));
+    assert_eq!(back, Rect::from_xy(96, 93, 327, 208));
+
+    let Some(DrawOp::Label { rect, .. }) = frame.ops.iter().find(
+      |op| matches!(op, DrawOp::Label { text, .. } if text == "Work"),
+    ) else {
+      panic!("expected a label op for pile 0");
+    };
+    assert_eq!(*rect, Rect::from_xy(48, 325, 388, 48));
+
+    let Some(DrawOp::Badge { rect, .. }) = frame
+      .ops
+      .iter()
+      .find(|op| matches!(op, DrawOp::Badge { .. }))
+    else {
+      panic!("expected a badge op for pile 0");
+    };
+    assert_eq!(*rect, Rect::from_xy(354, 277, 48, 32));
+
+    let buttons: Vec<Rect> = frame
+      .ops
+      .iter()
+      .filter_map(|op| match op {
+        DrawOp::CloseButton { rect, .. } => Some(rect.clone()),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(buttons, vec![Rect::from_xy(370, 109, 40, 40)]);
+  }
+
+  /// Wheeling while every pile fits leaves the frame identical, and
+  /// adding piles afterwards starts the overflowing page at pile 0.
+  ///
+  /// With 5 piles fitting into the capacity of 6, two wheel steps leave
+  /// the frame unchanged. After adding two more piles (7 > capacity 6),
+  /// the first visible slot still holds pile 0, whose front card is at
+  /// y = 41 + 128 - 112 = 57.
+  #[test]
+  fn wheel_while_all_piles_fit_does_not_leak_into_a_later_overflow() {
+    let (mut piles, ids) = piles_with_layers(5);
+    let mut presenter = Presenter::new(config(), geometry());
+    presenter.apply_snapshot(strip(piles.clone()));
+    settle(&mut presenter);
+
+    let before = presenter.frame(0.0);
+    presenter.on_wheel(-120);
+    presenter.on_wheel(-120);
+    let after = presenter.frame(0.016);
+
+    assert!(!after.is_animating);
+    for id in &ids {
+      assert_eq!(front_rect(&before, *id), front_rect(&after, *id));
+    }
+
+    let extra_a = Uuid::new_v4();
+    let extra_b = Uuid::new_v4();
+    piles.push(pile("6", vec![layer(extra_a)]));
+    piles.push(pile("7", vec![layer(extra_b)]));
+    presenter.apply_snapshot(strip(piles));
+    settle(&mut presenter);
+
+    let frame = presenter.frame(0.0);
+    assert_eq!(front_rect(&frame, ids[0]).y(), 57);
+  }
+
+  /// Layers of all visible piles are listed in draw order: bottom slot
+  /// first, back layers first within a pile.
+  #[test]
+  fn visible_pile_windows_lists_visible_piles_in_draw_order() {
+    let front0 = Uuid::new_v4();
+    let back0 = Uuid::new_v4();
+    let front1 = Uuid::new_v4();
+    let back1 = Uuid::new_v4();
+    let (mut piles, ids) = piles_with_layers(7);
+    piles[0] = pile("1", vec![layer(front0), layer(back0)]);
+    piles[1] = pile("2", vec![layer(front1), layer(back1)]);
+
+    let mut presenter = Presenter::new(config(), geometry());
+    presenter.apply_snapshot(strip(piles));
+    settle(&mut presenter);
+
+    // Slots 0..=5 are visible; slot 5 is drawn first (bottom-most), then
+    // slots 4..=2 (pile ids[5], ids[4], ids[3], ids[2]), then slots 1
+    // and 0 with their layers back-to-front. Pile 6 is beyond the
+    // capacity and not listed.
+    assert_eq!(
+      presenter.visible_pile_windows(),
+      vec![ids[5], ids[4], ids[3], ids[2], back1, front1, back0, front0]
+    );
+  }
+
   /// A pile's layers are emitted back-to-front, with each extra layer
   /// moved up 8 px, inward 9 px, and shrunk by 7% about the front
   /// card's center.
@@ -1396,6 +1551,7 @@ mod tests {
     assert!(frame.ops.is_empty());
     assert!(!frame.is_animating);
     assert_eq!(presenter.front_layer_windows(), Vec::<Uuid>::new());
+    assert_eq!(presenter.visible_pile_windows(), Vec::<Uuid>::new());
   }
 
   /// Whether the layer op showing the given window expects a picture.

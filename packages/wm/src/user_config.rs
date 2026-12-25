@@ -446,8 +446,7 @@ mod tests {
 
     for error in [zero, twenty_one] {
       assert!(error.contains("max_cards"));
-      assert!(error.contains('1'));
-      assert!(error.contains("20"));
+      assert!(error.contains("expected a value between 1 and 20"));
     }
   }
 

@@ -138,7 +138,10 @@ impl StripWindow {
     // SAFETY: `hwnd` refers to the window created above; the raw pointer
     // is a strong `Arc<StripWindowShared>` reference (moved into the
     // userdata) that the window procedure releases when handling
-    // `WM_NCDESTROY`.
+    // `WM_NCDESTROY`. The return value is intentionally ignored: it is
+    // the previous userdata (0 for a fresh window), and `GetLastError`
+    // is not meaningful for a 0 result without clearing it first; failure
+    // is not expected for a window created on this thread.
     unsafe {
       SetWindowLongPtrW(
         hwnd,
@@ -244,17 +247,12 @@ impl StripWindow {
     self.hwnd
   }
 
-  /// Dispatches all pending window messages and then waits up to
+  /// Dispatches all pending thread messages and then waits up to
   /// `timeout_ms` for the next message.
   ///
   /// Returns `false` once `WM_QUIT` was received (the strip thread should
   /// stop), and `true` otherwise.
-  // Kept as an instance method for API coherence with the strip window.
-  #[allow(clippy::unused_self)]
-  pub(crate) fn pump_messages(
-    &self,
-    timeout_ms: u32,
-  ) -> crate::Result<bool> {
+  pub(crate) fn pump_messages(timeout_ms: u32) -> crate::Result<bool> {
     let mut msg = MSG::default();
 
     if !Self::drain_messages(&mut msg)? {
@@ -762,11 +760,10 @@ pub(crate) fn wait_for_vsync() -> crate::Result<()> {
 
 /// Gets the `SHFILEINFOW` size, in bytes.
 #[must_use]
+#[allow(clippy::cast_possible_truncation)] // The struct size fits in
+                                           // `u32`.
 fn shfileinfo_size() -> u32 {
-  #[allow(clippy::cast_possible_truncation)]
-  // The struct size fits in `u32`.
-  let size = std::mem::size_of::<SHFILEINFOW>() as u32;
-  size
+  std::mem::size_of::<SHFILEINFOW>() as u32
 }
 
 #[cfg(test)]

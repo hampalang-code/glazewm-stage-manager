@@ -1,4 +1,4 @@
-use std::{cell::Cell, marker::PhantomData, mem::ManuallyDrop};
+use std::{cell::Cell, mem::ManuallyDrop};
 
 use windows::{
   core::{w, ComInterface, IInspectable},
@@ -101,9 +101,8 @@ impl StageD3DDevice {
 
 /// A picture that can be drawn on a [`StageCanvasFrame`].
 ///
-/// Backed by either a still GPU texture (`create_still`), a WIC-decoded
-/// icon (`picture_from_icon`), or a live capture frame surface
-/// (`picture_from_frame`).
+/// Backed by either a still GPU texture (`create_still`) or a WIC-decoded
+/// icon (`picture_from_icon`).
 pub(crate) struct PictureBitmap {
   bitmap: ID2D1Bitmap,
   /// Set when this picture owns a D3D texture fillable via
@@ -137,45 +136,6 @@ impl PictureBitmap {
   }
 }
 
-/// A picture rendered from a [`CapturedFrame`](crate::CapturedFrame),
-/// borrowing the frame.
-///
-/// The borrow keeps the captured frame (and its GPU surface) alive while
-/// the picture exists, so the picture cannot outlive the frame it was
-/// created from.
-pub(crate) struct FramePicture<'a> {
-  bitmap: PictureBitmap,
-  /// Borrows the captured frame backing the bitmap's GPU surface.
-  _frame: PhantomData<&'a super::stage_capture::CapturedFrame>,
-}
-
-impl FramePicture<'_> {
-  /// Wraps a picture rendered from a captured frame.
-  #[must_use]
-  pub(crate) fn new(bitmap: PictureBitmap) -> Self {
-    Self {
-      bitmap,
-      _frame: PhantomData,
-    }
-  }
-}
-
-impl FramePicture<'_> {
-  /// Consumes the frame picture, returning the underlying picture.
-  #[must_use]
-  pub(crate) fn into_bitmap(self) -> PictureBitmap {
-    self.bitmap
-  }
-}
-
-impl std::ops::Deref for FramePicture<'_> {
-  type Target = PictureBitmap;
-
-  fn deref(&self) -> &PictureBitmap {
-    &self.bitmap
-  }
-}
-
 /// GPU canvas bound to a strip window.
 ///
 /// Owns a D3D11 device (BGRA support, multithread protection), a
@@ -202,9 +162,9 @@ pub(crate) struct StageCanvas {
   // declaration order): composition/D2D resources are released before the
   // swap chain and the D3D device they depend on. `Drop` additionally
   // unbinds the context target and the composition tree before the fields
-  // drop. The target and visual are never read, but they must be kept
-  // alive: dropping them unbinds the composition content from the window.
-  #[allow(dead_code)]
+  // drop. The target is never read but must be kept alive (dropping it
+  // unbinds the composition content from the window); the visual is also
+  // read in `Drop` to unbind the composition tree.
   dcomp_visual: IDCompositionVisual,
   #[allow(dead_code)]
   dcomp_target: IDCompositionTarget,
@@ -326,6 +286,8 @@ impl StageCanvas {
 
     // Physical-pixel drawing: with a DPI of 96, one D2D DIP is one
     // physical pixel.
+    // SAFETY: `d2d_context` is a valid device context and the DPI values
+    // are positive and finite.
     unsafe { d2d_context.SetDpi(96.0, 96.0) };
 
     let target_bitmap = create_target_bitmap(&d2d_context, &swap_chain)?;
@@ -445,6 +407,8 @@ impl StageCanvas {
     self.width = width;
     self.height = height;
 
+    // SAFETY: `dcomp_device` is a valid composition device and no frame
+    // is open.
     unsafe { self.dcomp_device.Commit() }.map_err(map_device_lost)?;
     Ok(())
   }
@@ -495,25 +459,6 @@ impl StageCanvas {
   #[must_use]
   pub(crate) fn dpi(&self) -> f32 {
     self.dpi
-  }
-
-  /// Gets the swap chain's current buffer size, in pixels.
-  ///
-  /// Only available with the `test_utils` feature (used to verify that
-  /// `resize` actually resized the swap chain).
-  #[cfg(feature = "test_utils")]
-  #[allow(dead_code)] // Used by the smoke/test harness.
-  pub fn swap_chain_size(&self) -> crate::Result<(u32, u32)> {
-    // SAFETY: `swap_chain` is a valid swap chain and the buffer index 0
-    // always exists for a flip-sequential chain.
-    let buffer: ID3D11Texture2D = unsafe { self.swap_chain.GetBuffer(0) }?;
-
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-
-    // SAFETY: `desc` is a valid output structure.
-    unsafe { buffer.GetDesc(&raw mut desc) };
-
-    Ok((desc.Width, desc.Height))
   }
 
   /// Creates a card-sized still picture backed by its own GPU texture
@@ -603,6 +548,8 @@ impl StageCanvas {
     let wic_bitmap =
       unsafe { wic_factory.CreateBitmapFromHICON(HICON(icon.handle())) }?;
 
+    // SAFETY: `wic_bitmap` is a valid WIC bitmap and the properties
+    // outlive the call.
     let bitmap = unsafe {
       self.d2d_context.CreateBitmapFromWicBitmap(
         &wic_bitmap,
@@ -619,18 +566,6 @@ impl StageCanvas {
     .map_err(map_device_lost)?;
 
     Ok(PictureBitmap::new(bitmap, None))
-  }
-
-  /// Renders a captured frame into a picture that borrows the frame (zero
-  /// CPU copy).
-  ///
-  /// The returned [`FramePicture`] must only be drawn while `frame` is
-  /// alive.
-  pub(crate) fn picture_from_frame<'a>(
-    &self,
-    frame: &'a super::stage_capture::CapturedFrame,
-  ) -> crate::Result<FramePicture<'a>> {
-    Ok(FramePicture::new(frame.create_bitmap(&self.d2d_context)?))
   }
 
   /// Fills a still picture with the contents of a captured frame, scaling
@@ -697,6 +632,8 @@ impl StageCanvas {
       );
     }
 
+    // SAFETY: Balances the `BeginDraw` above; the error and rect pointers
+    // are null.
     let end_result = unsafe { self.d2d_context.EndDraw(None, None) };
 
     if let Some(previous) = previous_target.as_ref() {
@@ -717,6 +654,7 @@ impl StageCanvas {
 
   /// Commits `DirectComposition` state and presents the back buffer.
   fn present(&self) -> crate::Result<()> {
+    // SAFETY: `dcomp_device` is a valid composition device.
     unsafe { self.dcomp_device.Commit() }.map_err(map_device_lost)?;
 
     // SAFETY: Presenting the composition swap chain bound above.
@@ -733,6 +671,8 @@ impl StageCanvas {
     unsafe { self.d2d_context.EndDraw(None, None) }
       .map_err(map_device_lost)?;
 
+    // SAFETY: `dcomp_device` is a valid composition device; the D2D
+    // batch was ended above.
     unsafe { self.dcomp_device.Commit() }.map_err(map_device_lost)?;
 
     // SAFETY: Presenting the composition swap chain bound above.
@@ -758,6 +698,8 @@ impl StageCanvas {
       return Ok(format.clone());
     }
 
+    // SAFETY: `dwrite_factory` is a valid factory and the string literals
+    // are null-terminated.
     let format = unsafe {
       self.dwrite_factory.CreateTextFormat(
         w!("Segoe UI"),
@@ -937,6 +879,8 @@ impl StageCanvasFrame<'_> {
 
     let sigma_bytes = blur_sigma.to_ne_bytes();
 
+    // SAFETY: `effect` is a valid Gaussian blur effect; the property
+    // index and type match the float bytes.
     unsafe {
       effect.SetValue(
         D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
@@ -955,6 +899,7 @@ impl StageCanvasFrame<'_> {
     // SAFETY: `input_image` is a valid image reference.
     unsafe { effect.SetInput(0, &input_image, true) };
 
+    // SAFETY: `effect` is a valid effect whose input was set above.
     let output_image: ID2D1Image =
       unsafe { effect.GetOutput() }.map_err(|_| {
         crate::Error::Platform(
@@ -1111,6 +1056,8 @@ impl Drop for StageCanvasFrame<'_> {
 /// Pushes a rounded-rect clip layer on construction and pops it on drop.
 struct ClipLayer<'a> {
   canvas: &'a StageCanvas,
+  /// Keeps the clip geometry alive while the layer is pushed.
+  _geometry: ID2D1Geometry,
 }
 
 impl<'a> ClipLayer<'a> {
@@ -1127,21 +1074,23 @@ impl<'a> ClipLayer<'a> {
         .CreateRoundedRectangleGeometry(&to_d2d_rounded_rect(rect))
     }?;
 
-    let parameters = D2D1_LAYER_PARAMETERS {
+    // SAFETY: `geometry` is a valid geometry; the cast yields an owned
+    // `ID2D1Geometry` reference kept in `Self` for the layer's lifetime.
+    let mask: ID2D1Geometry = geometry.cast().map_err(|_| {
+      crate::Error::Platform(
+        "Failed to cast the clip geometry for the canvas layer."
+          .to_string(),
+      )
+    })?;
+
+    let mut parameters = D2D1_LAYER_PARAMETERS {
       contentBounds: D2D_RECT_F {
         left: -1_000_000.0,
         top: -1_000_000.0,
         right: 1_000_000.0,
         bottom: 1_000_000.0,
       },
-      geometricMask: ManuallyDrop::new(Some(
-        geometry.cast::<ID2D1Geometry>().map_err(|_| {
-          crate::Error::Platform(
-            "Failed to cast the clip geometry for the canvas layer."
-              .to_string(),
-          )
-        })?,
-      )),
+      geometricMask: ManuallyDrop::new(Some(mask.clone())),
       maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
       maskTransform: Matrix3x2 {
         M11: 1.0,
@@ -1156,15 +1105,23 @@ impl<'a> ClipLayer<'a> {
       layerOptions: D2D1_LAYER_OPTIONS_NONE,
     };
 
-    // SAFETY: `parameters` outlives the push/pop pair and `canvas.layer`
-    // is reused only for balanced pushes.
+    // SAFETY: `parameters` is a valid layer description whose geometric
+    // mask stays alive in `Self` until `Drop` pops the layer.
+    // `PushLayer` only reads the parameters during the call; Direct2D
+    // keeps its own reference to the mask for the pushed layer, so the
+    // extra reference held by the parameters field is released right
+    // after the call.
     unsafe {
       canvas
         .d2d_context
         .PushLayer(std::ptr::from_ref(&parameters), &canvas.layer);
+      ManuallyDrop::drop(&mut parameters.geometricMask);
     }
 
-    Ok(Self { canvas })
+    Ok(Self {
+      canvas,
+      _geometry: mask,
+    })
   }
 }
 

@@ -101,13 +101,12 @@ pub(crate) fn is_supported() -> bool {
 /// COM to be initialized on the calling thread (e.g. via `StripComInit` on
 /// the strip thread).
 ///
-/// Returns whether borderless capture was allowed; logs a warning when it
-/// was not.
+/// Logs a warning when borderless capture was not allowed.
 ///
 /// # Platform-specific
 ///
 /// This function is only available on Windows.
-pub(crate) fn request_borderless() -> crate::Result<bool> {
+pub(crate) fn request_borderless() -> crate::Result<()> {
   let operation = GraphicsCaptureAccess::RequestAccessAsync(
     GraphicsCaptureAccessKind::Borderless,
   )?;
@@ -141,15 +140,14 @@ pub(crate) fn request_borderless() -> crate::Result<bool> {
     );
   }
 
-  Ok(allowed)
+  Ok(())
 }
 
 /// The newest captured frame of a window, handed out by
 /// [`WindowCaptureSession::latest_frame`].
 ///
-/// Keeps the underlying capture frame (and its GPU texture and content
-/// size) alive while in use; dropping it releases the frame back to the
-/// capture pool.
+/// Keeps the underlying capture frame and its GPU texture alive while in
+/// use; dropping it releases the frame back to the capture pool.
 pub(crate) struct CapturedFrame {
   /// The `WinRT` frame; kept alive (never read) so the texture stays
   /// valid.
@@ -157,8 +155,6 @@ pub(crate) struct CapturedFrame {
   frame: Direct3D11CaptureFrame,
   /// The frame's GPU texture (BGRA), on the canvas device.
   texture: ID3D11Texture2D,
-  /// The frame's content size, in physical pixels.
-  size: (u32, u32),
 }
 
 // SAFETY: The frame comes from a free-threaded (`CreateFreeThreaded`)
@@ -170,12 +166,6 @@ unsafe impl Send for CapturedFrame {}
 unsafe impl Sync for CapturedFrame {}
 
 impl CapturedFrame {
-  /// Gets the frame's content size, in physical pixels.
-  #[must_use]
-  pub(crate) fn content_size(&self) -> (u32, u32) {
-    self.size
-  }
-
   /// Creates a D2D picture wrapping the frame's GPU surface (zero CPU
   /// copy).
   ///
@@ -230,10 +220,6 @@ impl CapturedFrame {
 pub(crate) struct WindowCaptureSession {
   pool: Direct3D11CaptureFramePool,
   session: GraphicsCaptureSession,
-  // The registration holds its own reference to the handler; the field
-  // only keeps the closure alive for clarity.
-  #[allow(dead_code)]
-  handler: TypedEventHandler<Direct3D11CaptureFramePool, IInspectable>,
   token: Mutex<Option<EventRegistrationToken>>,
   /// The newest frame, stored by the WGC callback thread and taken by the
   /// owner via `latest_frame`.
@@ -254,6 +240,8 @@ impl WindowCaptureSession {
     // `GraphicsCaptureItem` cannot be created for windows with
     // `WS_EX_TOOLWINDOW`/`WS_EX_NOACTIVATE` on this OS build
     // (`0x8002802B Element not found`); surface that as an error.
+    // SAFETY: The class name is a valid WinRT class name for the interop
+    // factory and COM is initialized on the calling thread.
     let interop: IGraphicsCaptureItemInterop = unsafe {
       RoGetActivationFactory::<IGraphicsCaptureItemInterop>(
         &HSTRING::from(GraphicsCaptureItem::NAME),
@@ -309,14 +297,6 @@ impl WindowCaptureSession {
           }
         };
 
-        let content_size = match frame.ContentSize() {
-          Ok(size) => size,
-          Err(err) => {
-            tracing::warn!("Strip capture ContentSize failed: {err}");
-            return Ok(());
-          }
-        };
-
         let surface = match frame.Surface() {
           Ok(surface) => surface,
           Err(err) => {
@@ -333,14 +313,7 @@ impl WindowCaptureSession {
           }
         };
 
-        let captured = CapturedFrame {
-          frame,
-          texture,
-          size: (
-            content_size.Width.max(0).cast_unsigned(),
-            content_size.Height.max(0).cast_unsigned(),
-          ),
-        };
+        let captured = CapturedFrame { frame, texture };
 
         // Replace the newest frame; dropping the previous frame releases
         // it back to the pool. The lock is never held across `on_frame`.
@@ -353,7 +326,6 @@ impl WindowCaptureSession {
         // protection; a panic in the caller's closure would unwind across
         // the `extern "system"` boundary and abort the process. Contain it
         // here instead.
-        // SAFETY: `on_frame` is a plain caller closure; no locks are held.
         if let Err(panic) =
           std::panic::catch_unwind(std::panic::AssertUnwindSafe(&on_frame))
         {
@@ -373,7 +345,6 @@ impl WindowCaptureSession {
     Ok(Self {
       pool,
       session,
-      handler,
       token: Mutex::new(Some(token)),
       slot,
     })

@@ -328,6 +328,9 @@ impl MouseListener {
       // event mask and the `CGEventType` mapping above never yields
       // `Wheel`. The event is passed through untouched.
       MouseEventKind::Wheel => {
+        // SAFETY: The event tap callback receives a valid non-null
+        // `CGEvent` pointer; returning the same event passes it through
+        // unchanged.
         return unsafe { cg_event.as_mut() };
       }
     };

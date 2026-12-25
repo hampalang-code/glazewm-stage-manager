@@ -71,7 +71,8 @@ Unbound stowed workspaces therefore appear on every monitor's strip.
 **Order.** Most recently activated workspace first; workspaces never activated in this
 session follow in config/attach order. The activation history
 (`snapshot::ActivationHistory`) lives in memory only (`WmState.stage_manager`), is updated
-by `focus_workspace`, and is pruned of workspaces that no longer exist on every sync.
+whenever a monitor's displayed workspace changes (on every sync, not only on
+`focus --workspace`), and is pruned of workspaces that no longer exist on every sync.
 After a restart the order falls back to config order.
 
 **Layers.** The workspace's non-minimized windows in focus order, at most 3;
@@ -89,8 +90,9 @@ regardless of how many piles are shown, so the tiling layout never shifts:
 reserved = edge margin (24) + on-screen width of a hovered pile + inner margin (24)
 ```
 
-in logical pixels, scaled by the monitor's scale factor (`stage_manager::reserved_width`;
-235 px at the default size and scale 1.0). A monitor whose strip is hidden, disabled or
+in logical pixels, scaled by the design unit `scale_factor * card_width / 176`
+(`stage_manager::reserved_width`; 235 px at the default size and scale 1.0, 470 px at
+`card_width: 352` and scale 1.0). A monitor whose strip is hidden, disabled or
 failed reserves nothing and the layout gets the full working area back. The reservation
 is stored on the monitor (`Monitor::set_strip_reservation`, type
 `StripReservation`) and subtracted from the monitor's working area in exactly one place
@@ -101,7 +103,8 @@ is stored on the monitor (`Monitor::set_strip_reservation`, type
 any rect is computed, and reports whether a reservation changed; in that case
 `platform_sync` queues a redraw of the whole tree.
 
-**Visual constants** (logical pixels; one table in `stage_manager::visuals`):
+**Visual constants** (logical pixels at the default `card_width` of 176; one table in
+`stage_manager::visuals`):
 
 | Item | Value |
 | --- | --- |
@@ -112,6 +115,11 @@ any rect is computed, and reports whether a reservation changed; in that case
 | Hover | tilt 7°, scale 1.06 |
 | Motion | shift spring 0.42 s with damping ratio 0.86; appear/leave 0.30 s critically damped, opacity 0 → 1, scale 0.9 → 1 |
 | Edge fade | first and last visible pile are blurred (sigma 6 px) at 0.6 opacity while more piles exist beyond them; the hovered pile is never faded |
+
+Every constant in the table (including margins, pitch, label zone, fonts, badge, close
+button, corner radius, blur sigma, and perspective distance) is multiplied by the design
+unit `scale_factor * card_width / 176`, so the whole strip scales proportionally with
+`card_width` and the monitor's scale factor.
 
 A spring's duration is its 2 % settling time.
 
@@ -201,20 +209,24 @@ Pictures come from `Windows.Graphics.Capture` on the same Direct3D11 device as t
 canvas. Every arriving frame is copied on the GPU into the window's **still** (a
 card-sized texture) and released immediately; layers always draw stills, never a held
 frame. With a single-buffer frame pool, holding a frame stops the delivery of further
-frames, so nothing holds one.
+frames, so nothing holds one. Only layers of **visible** piles are captured; layers of
+piles scrolled out of view (or while the strip is hidden) are captured when they come
+into view, and their cached stills are kept while hidden.
 
 - **Live sessions** run only for the front layers of visible piles
-  (`Presenter::front_layer_windows`), so there are never more than `max_cards` sessions;
-  each of their frames refreshes the window's still.
-- **Stills of the other layers** come from a temporary capture session started when the
-  window appears in a pile: its first frame is frozen into the still and the session is
-  closed. A session that yields no frame within 100 ms is closed and retried with
-  backoff (1 s, doubling, capped at 30 s). Nothing is captured on the WM thread and
-  nothing is captured before a workspace is stowed, so switching workspaces never waits
-  for a picture.
-- **Placeholders**: a layer without a still is drawn as a dark rounded card with the
-  window's icon (48 px, `window_icon`, resolved once with hung-window timeouts) and its
-  title. This covers windows that cannot be captured (minimized, hung, elevated, or
+  (`Presenter::front_layer_windows`), so live sessions never exceed `max_cards`; each of
+  their frames refreshes the window's still.
+- **Stills of the other layers of visible piles** come from a temporary capture session
+  started when the window comes into view: its first frame is frozen into the still and
+  the session is closed. At most one temporary still session runs at a time, so at most
+  `max_cards + 1` capture sessions exist momentarily. A session that yields no frame
+  within 100 ms is closed and retried with backoff (1 s, doubling, capped at 30 s).
+  Nothing is captured on the WM thread and nothing is captured before a workspace is
+  stowed, so switching workspaces never waits for a picture.
+- **Placeholders**: a layer without a still is drawn as a dark rounded card; only the
+  front layer shows the window's icon (48 px, `window_icon`, resolved once with
+  hung-window timeouts) and its title, while back placeholder layers are just dark
+  cards. This covers windows that cannot be captured (minimized, hung, elevated, or
   rejected by `CreateForWindow` because of their window styles) and the non-cloak hide
   methods.
 - At most 64 stills are kept; the least recently used ones are evicted and recaptured at

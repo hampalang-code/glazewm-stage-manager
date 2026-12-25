@@ -29,10 +29,9 @@ use wm_platform::{
 };
 
 use super::{
+  design_unit,
   intent::StageIntent,
-  presenter::{
-    DrawOp, Presenter, StripGeometry, BADGE_FONT_SIZE, LABEL_FONT_SIZE,
-  },
+  presenter::{DrawOp, Presenter, StripGeometry},
   reserved_width,
   snapshot::{LayerSnapshot, MonitorStrip, StageSnapshot},
   visuals,
@@ -65,16 +64,6 @@ const MAX_CAPTURE_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Maximum number of still pictures kept across all windows of a strip.
 const MAX_STILLS: usize = 64;
-
-/// Size of a placeholder card's icon, in logical pixels.
-const ICON_SIZE: f32 = 48.0;
-
-/// Gaussian blur sigma of edge-faded piles, in logical pixels.
-const BLUR_SIGMA: f32 = 6.0;
-
-/// Inset of a placeholder card's title from the card edges, in logical
-/// pixels.
-const TITLE_INSET: f32 = 8.0;
 
 /// Line height of drawn text relative to its font size.
 const LINE_HEIGHT_FACTOR: f32 = 1.3;
@@ -548,12 +537,7 @@ impl Surface {
 
     let _ = waker.set(window.waker());
 
-    let canvas = StageCanvas::new(
-      window.hwnd(),
-      u32::try_from(geometry.width)?,
-      u32::try_from(geometry.height)?,
-      geometry.scale_factor * BASE_DPI,
-    )?;
+    let canvas = Self::create_canvas(&window, &geometry)?;
 
     Ok(Self {
       canvas,
@@ -587,18 +571,27 @@ impl Surface {
       rect.height(),
     )?;
 
-    let canvas = StageCanvas::new(
-      window.hwnd(),
-      u32::try_from(geometry.width)?,
-      u32::try_from(geometry.height)?,
-      geometry.scale_factor * BASE_DPI,
-    )?;
+    let canvas = Self::create_canvas(&window, &geometry)?;
 
     Ok(Self {
       canvas,
       window,
       com,
     })
+  }
+
+  /// Creates the GPU canvas for the overlay window at the given strip
+  /// geometry.
+  fn create_canvas(
+    window: &StripWindow,
+    geometry: &StripGeometry,
+  ) -> Result<StageCanvas, Error> {
+    StageCanvas::new(
+      window.hwnd(),
+      u32::try_from(geometry.width)?,
+      u32::try_from(geometry.height)?,
+      geometry.scale_factor * BASE_DPI,
+    )
   }
 }
 
@@ -657,6 +650,7 @@ impl Retry {
   /// Backoff after `failures` consecutive failures (at least 1): 1 s,
   /// 2 s, 4 s, ... capped at `MAX_CAPTURE_BACKOFF`.
   fn after_failures(failures: u32) -> Self {
+    let failures = failures.max(1);
     let delay = CAPTURE_BACKOFF
       .saturating_mul(1_u32 << (failures - 1).min(MAX_BACKOFF_STEPS))
       .min(MAX_CAPTURE_BACKOFF);
@@ -1027,16 +1021,20 @@ impl StripState {
   ///
   /// Windows gone from the snapshot are dropped everywhere. Front layers
   /// of visible piles get live sessions whose frames refresh their
-  /// stills; every other window gets a still frozen from a temporary
-  /// capture. Captures that fail or time out back off exponentially.
+  /// stills; the other layers of visible piles get a still frozen from a
+  /// temporary capture, one at a time. Layers of piles scrolled out of
+  /// view or with the strip hidden are not captured (their stills stay
+  /// cached). Captures that fail or time out back off exponentially.
   fn reconcile_captures(&mut self) -> Result<(), Error> {
-    let front: HashSet<Uuid> =
-      self.presenter.front_layer_windows().into_iter().collect();
+    let front_windows = self.presenter.front_layer_windows();
+    let front: HashSet<Uuid> = front_windows.iter().copied().collect();
+    let visible = self.presenter.visible_pile_windows();
+    let visible_set: HashSet<Uuid> = visible.iter().copied().collect();
     let live: HashSet<Uuid> = self.layers.keys().copied().collect();
 
     self.forget_windows(&live);
-    self.retarget_sessions(&front);
-    self.start_captures(&front);
+    self.retarget_sessions(&front, &visible_set);
+    self.start_captures(&front_windows, &front, &visible);
     self.ensure_icons()?;
     self.evict_stills();
 
@@ -1065,16 +1063,23 @@ impl StripState {
     }
   }
 
-  /// Closes sessions whose window switched between being a front layer
-  /// (live capture) and anything else (still capture): the still is
-  /// already in place or captured next, so a stale session is of no use.
-  fn retarget_sessions(&mut self, front: &HashSet<Uuid>) {
+  /// Closes sessions that no longer match the capture plan: live sessions
+  /// of windows that are not front layers anymore, and still sessions of
+  /// windows that are not in a visible pile anymore (or became front
+  /// layers).
+  fn retarget_sessions(
+    &mut self,
+    front: &HashSet<Uuid>,
+    visible: &HashSet<Uuid>,
+  ) {
     let switched: Vec<Uuid> = self
       .captures
       .iter()
       .filter(|(window_id, capture)| match capture {
         Capture::Live(_) => !front.contains(window_id),
-        Capture::Still { .. } => front.contains(window_id),
+        Capture::Still { .. } => {
+          front.contains(window_id) || !visible.contains(window_id)
+        }
       })
       .map(|(window_id, _)| *window_id)
       .collect();
@@ -1084,35 +1089,55 @@ impl StripState {
     }
   }
 
-  /// Starts the missing captures: live sessions for front layers, still
-  /// captures for other windows without a still. Windows backing off
+  /// Starts the missing captures: live sessions for the front layers of
+  /// visible piles, then at most one temporary still session for the
+  /// other layers of visible piles (in draw order). Windows backing off
   /// from a failed capture are skipped until their retry is due.
-  fn start_captures(&mut self, front: &HashSet<Uuid>) {
+  fn start_captures(
+    &mut self,
+    front_windows: &[Uuid],
+    front: &HashSet<Uuid>,
+    visible: &[Uuid],
+  ) {
     let now = Instant::now();
 
-    let wanted: Vec<(Uuid, CaptureKind)> = self
-      .layers
-      .keys()
+    let retry_due = |window_id: &Uuid, backoff: &HashMap<Uuid, Retry>| {
+      backoff
+        .get(window_id)
+        .is_none_or(|retry| now >= retry.retry_at)
+    };
+
+    let live: Vec<Uuid> = front_windows
+      .iter()
+      .copied()
       .filter(|window_id| !self.captures.contains_key(window_id))
-      .filter(|window_id| {
-        self
-          .backoff
-          .get(*window_id)
-          .is_none_or(|retry| now >= retry.retry_at)
-      })
-      .filter_map(|window_id| {
-        if front.contains(window_id) {
-          Some((*window_id, CaptureKind::Live))
-        } else if !self.stills.contains_key(window_id) {
-          Some((*window_id, CaptureKind::Still))
-        } else {
-          None
-        }
-      })
+      .filter(|window_id| retry_due(window_id, &self.backoff))
       .collect();
 
-    for (window_id, kind) in wanted {
-      self.start_capture(window_id, kind);
+    for window_id in live {
+      self.start_capture(window_id, CaptureKind::Live);
+    }
+
+    // At most one temporary still session runs at a time.
+    let has_still_session = self
+      .captures
+      .values()
+      .any(|capture| matches!(capture, Capture::Still { .. }));
+
+    if has_still_session {
+      return;
+    }
+
+    let next_still = visible
+      .iter()
+      .copied()
+      .filter(|window_id| !front.contains(window_id))
+      .filter(|window_id| !self.captures.contains_key(window_id))
+      .filter(|window_id| !self.stills.contains_key(window_id))
+      .find(|window_id| retry_due(window_id, &self.backoff));
+
+    if let Some(window_id) = next_still {
+      self.start_capture(window_id, CaptureKind::Still);
     }
   }
 
@@ -1258,7 +1283,7 @@ impl StripState {
       stills: &self.stills,
       icons: &self.icons,
       layers: &self.layers,
-      scale_factor: self.strip.scale_factor,
+      unit: design_unit(&self.config, self.strip.scale_factor),
     };
 
     let mut canvas = self.surface.canvas.begin()?;
@@ -1306,16 +1331,17 @@ impl StripState {
 
   /// Waits for input or a wake: until the next vblank while animating
   /// (dispatching pending input without blocking), otherwise up to the
-  /// idle timeout. Returns whether the message loop is still running.
+  /// idle timeout or the earliest pending still-capture deadline.
+  /// Returns whether the message loop is still running.
   fn wait(&self) -> bool {
     let pumped = if self.render.animating {
       if let Err(err) = wait_for_vsync() {
         debug!("Vsync wait failed: {err}");
       }
 
-      self.surface.window.pump_messages(0)
+      StripWindow::pump_messages(0)
     } else {
-      self.surface.window.pump_messages(IDLE_WAIT_MS)
+      StripWindow::pump_messages(self.wait_timeout_ms())
     };
 
     match pumped {
@@ -1328,6 +1354,35 @@ impl StripState {
         false
       }
     }
+  }
+
+  /// Idle wait of the message loop, in milliseconds.
+  ///
+  /// While at least one still capture is pending, the wait is capped to
+  /// the earliest still timeout deadline (`started_at +
+  /// STILL_CAPTURE_TIMEOUT`, at least 1 ms) so the timeout takes effect
+  /// on time even when no frame or message arrives.
+  fn wait_timeout_ms(&self) -> u32 {
+    let now = Instant::now();
+    let earliest = self
+      .captures
+      .values()
+      .filter_map(|capture| match capture {
+        Capture::Still { started_at, .. } => {
+          Some(*started_at + STILL_CAPTURE_TIMEOUT)
+        }
+        Capture::Live(_) => None,
+      })
+      .min();
+
+    let Some(deadline) = earliest else {
+      return IDLE_WAIT_MS;
+    };
+
+    let remaining_ms = deadline.saturating_duration_since(now).as_millis();
+    let remaining_ms = u32::try_from(remaining_ms).unwrap_or(IDLE_WAIT_MS);
+
+    remaining_ms.clamp(1, IDLE_WAIT_MS)
   }
 }
 
@@ -1486,10 +1541,7 @@ fn card_size(
   scale_factor: f32,
 ) -> (u32, u32) {
   let width = (config.card_width as f32 * scale_factor).round().max(1.0);
-  let height = (width * visuals::CARD_HEIGHT as f32
-    / visuals::CARD_WIDTH as f32)
-    .round()
-    .max(1.0);
+  let height = (width * visuals::CARD_ASPECT).round().max(1.0);
 
   (width as u32, height as u32)
 }
@@ -1515,8 +1567,9 @@ struct FramePainter<'a> {
   /// Window titles by window ID.
   layers: &'a HashMap<Uuid, LayerSnapshot>,
 
-  /// DPI scale factor of the monitor.
-  scale_factor: f32,
+  /// Design unit of the strip: the monitor's scale factor multiplied by
+  /// the `card_width` ratio (see [`design_unit`]).
+  unit: f32,
 }
 
 /// Unpacked style of a `DrawOp::Layer`, minus its rectangle.
@@ -1624,11 +1677,11 @@ impl FramePainter<'_> {
     let transform = CanvasTransform::y_rotation(
       tilt_deg,
       f32::midpoint(dest.left, dest.right),
-      visuals::PERSPECTIVE_DISTANCE * self.scale_factor,
+      visuals::PERSPECTIVE_DISTANCE * self.unit,
     );
     let clip = CanvasRoundedRect::new(
       dest,
-      visuals::CORNER_RADIUS * self.scale_factor * scale,
+      visuals::CORNER_RADIUS * self.unit * scale,
     );
 
     let still = if has_picture {
@@ -1644,7 +1697,7 @@ impl FramePainter<'_> {
         Some(&transform),
         opacity,
         Some(&clip),
-        blur.then_some(BLUR_SIGMA * self.scale_factor),
+        blur.then_some(visuals::BLUR_SIGMA * self.unit),
       );
     }
 
@@ -1656,7 +1709,7 @@ impl FramePainter<'_> {
 
     if let Some(icon) = self.icons.get(window_id).and_then(Option::as_ref)
     {
-      let size = ICON_SIZE * self.scale_factor;
+      let size = visuals::ICON_SIZE * self.unit;
       let center_x = f32::midpoint(dest.left, dest.right);
       let center_y = f32::midpoint(dest.top, dest.bottom);
       let icon_dest = CanvasRect::new(
@@ -1676,8 +1729,8 @@ impl FramePainter<'_> {
       )?;
     }
 
-    let inset = TITLE_INSET * self.scale_factor;
-    let font_size = LABEL_FONT_SIZE * self.scale_factor;
+    let inset = visuals::TITLE_INSET * self.unit;
+    let font_size = visuals::LABEL_FONT_SIZE * self.unit;
     let title_rect = text_rect(
       CanvasRect::new(
         dest.left + inset,
@@ -1710,7 +1763,7 @@ impl FramePainter<'_> {
     opacity: f32,
     align_right: bool,
   ) -> Result<(), Error> {
-    let font_size = LABEL_FONT_SIZE * self.scale_factor;
+    let font_size = visuals::LABEL_FONT_SIZE * self.unit;
     let alignment = if align_right {
       CanvasTextAlign::Right
     } else {
@@ -1740,7 +1793,7 @@ impl FramePainter<'_> {
       dark_surface(opacity),
     )?;
 
-    let font_size = BADGE_FONT_SIZE * self.scale_factor;
+    let font_size = visuals::BADGE_FONT_SIZE * self.unit;
     canvas.draw_text(
       text,
       &text_rect(bounds, font_size),
@@ -2129,6 +2182,7 @@ Start-Sleep -Milliseconds 150
       })
   }
 
+  /// Parses a helper's comma-separated `x,y,width,height` rectangle.
   fn parse_rect(values: &str) -> Rect {
     let parts: Vec<i32> = values
       .split(',')

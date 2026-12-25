@@ -141,14 +141,14 @@ impl StripWindow {
 
   /// Pumps messages for the caller's frame loop.
   ///
-  /// Dispatches all pending window messages and then waits up to
+  /// Dispatches all pending thread messages and then waits up to
   /// `timeout_ms` for the next message.
   ///
   /// Returns `false` once `WM_QUIT` was received (e.g. after
   /// `PostQuitMessage`/`PostThreadMessageW(WM_QUIT)` on this thread),
   /// signaling that the strip thread should stop; `true` otherwise.
-  pub fn pump_messages(&self, timeout_ms: u32) -> crate::Result<bool> {
-    self.inner.pump_messages(timeout_ms)
+  pub fn pump_messages(timeout_ms: u32) -> crate::Result<bool> {
+    platform_impl::StripWindow::pump_messages(timeout_ms)
   }
 
   /// Removes and returns all buffered input events, in arrival order.

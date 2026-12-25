@@ -1,11 +1,7 @@
 use wm_common::StageManagerConfig;
 use wm_platform::Rect;
 
-use super::visuals;
-
-/// Maximum number of piles shown in the strip when `max_cards` is unset
-/// in the user config.
-const DEFAULT_MAX_CARDS: u32 = 6;
+use super::{design_unit, scaled, visuals};
 
 /// Wheel delta (in wheel units) required to scroll by one pile.
 ///
@@ -22,6 +18,10 @@ const WHEEL_STEP: i32 = 120;
 pub struct StripLayout {
   /// Placement of each pile of the strip, in slot order.
   pub piles: Vec<PilePlacement>,
+
+  /// Maximum number of piles the strip can show at once (at least 1 and
+  /// capped by `max_cards`).
+  pub capacity: usize,
 }
 
 /// Placement of a single pile within the strip.
@@ -56,6 +56,8 @@ pub struct Scroll {
 }
 
 impl Scroll {
+  /// Creates the scroll at the first pile with no accumulated wheel
+  /// delta.
   pub const fn start() -> Self {
     Self {
       offset: 0,
@@ -71,7 +73,10 @@ impl Scroll {
   /// whether the offset changed.
   ///
   /// The pile count is needed for the cyclic wrap and for clamping the
-  /// offset when the pile count shrinks below it.
+  /// offset when the pile count shrinks below it. Scrolling is a no-op
+  /// while the capacity covers every pile; the scroll position is then
+  /// reset to the start so a stale offset cannot leak into a later
+  /// overflow.
   // LINT: Pile counts and wheel steps are small; the signed casts here
   // are bounded and safe.
   #[allow(
@@ -79,7 +84,17 @@ impl Scroll {
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss
   )]
-  pub fn on_wheel(&mut self, delta: i32, pile_count: usize) -> bool {
+  pub fn on_wheel(
+    &mut self,
+    delta: i32,
+    pile_count: usize,
+    capacity: usize,
+  ) -> bool {
+    if capacity >= pile_count {
+      *self = Self::start();
+      return false;
+    }
+
     if pile_count <= 1 {
       return false;
     }
@@ -94,8 +109,7 @@ impl Scroll {
 
     self.wheel_delta -= steps * WHEEL_STEP;
     self.offset = (self.offset as isize + steps as isize)
-      .rem_euclid(pile_count as isize)
-      .max(0) as usize;
+      .rem_euclid(pile_count as isize) as usize;
 
     true
   }
@@ -114,6 +128,10 @@ impl StripLayout {
   /// leaving `PILE_PITCH - LABEL_HEIGHT` px clear between boxes. A
   /// pile's rest/hit rect includes its label zone, so clicking a label
   /// selects the pile.
+  ///
+  /// Every length is scaled by the design unit (see
+  /// [`super::design_unit`]), so the layout scales proportionally with
+  /// `card_width` and the monitor's scale factor.
   ///
   /// Worked example for the default visuals at scale factor 1.0 on a
   /// 1050 px strip with 7 piles: slot box = 2 * 8 (stack) + 112 (card) =
@@ -139,16 +157,17 @@ impl StripLayout {
     pile_count: usize,
     scroll: Scroll,
   ) -> Self {
-    let slot_box = slot_box(scale_factor);
-    let label_zone = scaled(visuals::LABEL_HEIGHT, scale_factor);
-    let pitch = scaled(visuals::PILE_PITCH, scale_factor);
-    let margin = scaled(visuals::EDGE_MARGIN, scale_factor);
+    let unit = design_unit(config, scale_factor);
+    let slot_box = slot_box(unit);
+    let label_zone = scaled(visuals::LABEL_HEIGHT, unit);
+    let pitch = scaled(visuals::PILE_PITCH, unit);
+    let margin = scaled(visuals::EDGE_MARGIN, unit);
 
     let fits = (strip_height - 2 * margin + pitch) / (slot_box + pitch);
 
     let capacity = fits
       .max(1)
-      .min(config.max_cards.unwrap_or(DEFAULT_MAX_CARDS) as i32)
+      .min(config.max_cards.unwrap_or(visuals::DEFAULT_MAX_CARDS) as i32)
       as usize;
 
     // Scrolling is a no-op while all piles fit in the strip.
@@ -166,8 +185,8 @@ impl StripLayout {
     let first_slot_y = (strip_height - content_height) / 2;
 
     let pile_width = scaled(
-      config.card_width as f32 + 2.0 * visuals::STACK_INWARD_PX,
-      scale_factor,
+      visuals::CARD_WIDTH as f32 + 2.0 * visuals::STACK_INWARD_PX,
+      unit,
     );
 
     let piles = (0..pile_count)
@@ -195,7 +214,7 @@ impl StripLayout {
       })
       .collect();
 
-    Self { piles }
+    Self { piles, capacity }
   }
 
   /// Pile index whose visible rect contains the given point, if any.
@@ -212,21 +231,14 @@ impl StripLayout {
 }
 
 /// Height of a slot box: the pile without decorations (3 stacked layers
-/// maximum, excluding the label zone).
+/// maximum, excluding the label zone), scaled by `unit`.
 // LINT: Constant card height; the cast is bounded and safe.
 #[allow(clippy::cast_precision_loss)]
-fn slot_box(scale_factor: f32) -> i32 {
+fn slot_box(unit: f32) -> i32 {
   scaled(
     2.0 * visuals::STACK_UP_PX + visuals::CARD_HEIGHT as f32,
-    scale_factor,
+    unit,
   )
-}
-
-/// Scales a logical pixel value and rounds to the nearest pixel.
-// LINT: Rounded to the nearest pixel before truncating.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn scaled(value: f32, scale_factor: f32) -> i32 {
-  (value * scale_factor).round() as i32
 }
 
 /// Fade indicator for the pile at the given slot.
@@ -258,15 +270,6 @@ mod tests {
     }
   }
 
-  /// Number of piles the layout shows at once (its capacity).
-  fn capacity(layout: &StripLayout) -> usize {
-    layout
-      .piles
-      .iter()
-      .filter(|placement| placement.visible)
-      .count()
-  }
-
   /// Worked example (defaults, scale factor 1.0): slot box = 2 * 8
   /// (stack) + 112 (card) = 128 px; pile pitch = 36 px; edge margins =
   /// 24 px. On a 1050 px strip, 6 piles fit between the margins:
@@ -276,7 +279,38 @@ mod tests {
     let layout =
       StripLayout::new(&enabled_config(), 1.0, 1050, 7, Scroll::start());
 
-    assert_eq!(capacity(&layout), 6);
+    assert_eq!(layout.capacity, 6);
+  }
+
+  /// A 352 px card is twice the default 176 px card, so at scale factor
+  /// 1.0 the whole layout scales by 2: slot box = 2 * 8 * 2 + 112 * 2 =
+  /// 256 px, pile pitch = 36 * 2 = 72 px, edge margins = 48 px. On a
+  /// 1050 px strip, capacity = (1050 - 96 + 72) / (256 + 72) = 3.12 →
+  /// 3; the page content is 3 * 256 + 2 * 72 = 912 px, so the first slot
+  /// starts at y = (1050 - 912) / 2 = 69 px and the visible slot ys are
+  /// 69, 397, 725. Each pile rect spans 388 px (176 * 2 + 2 * 9 * 2)
+  /// wide and 256 + 48 = 304 px tall.
+  #[test]
+  fn card_width_scales_layout_proportionally() {
+    let config = StageManagerConfig {
+      card_width: 352,
+      ..enabled_config()
+    };
+
+    let layout = StripLayout::new(&config, 1.0, 1050, 7, Scroll::start());
+
+    assert_eq!(layout.capacity, 3);
+
+    let ys: Vec<i32> = layout
+      .piles
+      .iter()
+      .take(3)
+      .map(|placement| placement.rect.y())
+      .collect();
+    assert_eq!(ys, vec![69, 397, 725]);
+
+    let first = &layout.piles[0].rect;
+    assert_eq!(first, &Rect::from_xy(48, 69, 194 * 2, 256 + 48));
   }
 
   #[test]
@@ -289,7 +323,7 @@ mod tests {
     let layout = StripLayout::new(&config, 1.0, 1050, 7, Scroll::start());
 
     // 6 piles would fit, but `max_cards` caps the capacity at 3.
-    assert_eq!(capacity(&layout), 3);
+    assert_eq!(layout.capacity, 3);
   }
 
   #[test]
@@ -299,7 +333,7 @@ mod tests {
     let layout =
       StripLayout::new(&enabled_config(), 1.0, 100, 7, Scroll::start());
 
-    assert_eq!(capacity(&layout), 1);
+    assert_eq!(layout.capacity, 1);
   }
 
   /// Worked example (defaults, scale factor 1.0, 1050 px strip, 7
@@ -394,7 +428,7 @@ mod tests {
   fn negative_wheel_scrolls_to_later_piles() {
     let mut scroll = Scroll::start();
 
-    assert!(scroll.on_wheel(-120, 7));
+    assert!(scroll.on_wheel(-120, 7, 6));
 
     let layout = StripLayout::new(&enabled_config(), 1.0, 1050, 7, scroll);
 
@@ -408,7 +442,7 @@ mod tests {
   fn positive_wheel_wraps_to_earlier_piles() {
     let mut scroll = Scroll::start();
 
-    assert!(scroll.on_wheel(120, 7));
+    assert!(scroll.on_wheel(120, 7, 6));
 
     let layout = StripLayout::new(&enabled_config(), 1.0, 1050, 7, scroll);
 
@@ -422,9 +456,9 @@ mod tests {
     let mut scroll = Scroll::start();
 
     // Touchpad deltas accumulate until a multiple of 120 is reached.
-    assert!(!scroll.on_wheel(50, 7));
-    assert!(!scroll.on_wheel(50, 7));
-    assert!(scroll.on_wheel(50, 7));
+    assert!(!scroll.on_wheel(50, 7, 6));
+    assert!(!scroll.on_wheel(50, 7, 6));
+    assert!(scroll.on_wheel(50, 7, 6));
 
     let layout = StripLayout::new(&enabled_config(), 1.0, 1050, 7, scroll);
 
@@ -436,35 +470,33 @@ mod tests {
   fn wheel_is_noop_when_all_piles_fit() {
     let mut scroll = Scroll::start();
 
-    scroll.on_wheel(-120, 5);
-    scroll.on_wheel(-120, 5);
+    // Five piles fit in the capacity of six, so wheeling twice leaves
+    // the scroll at the start.
+    scroll.on_wheel(-120, 5, 6);
+    scroll.on_wheel(-120, 5, 6);
 
-    let layout = StripLayout::new(&enabled_config(), 1.0, 1050, 5, scroll);
+    // Adding a seventh pile makes the strip overflow; the first visible
+    // slot still holds pile 0.
+    let layout = StripLayout::new(&enabled_config(), 1.0, 1050, 7, scroll);
 
-    // All 5 piles fit in the strip, so the page order is unchanged.
-    let indices: Vec<usize> = layout
-      .piles
-      .iter()
-      .map(|placement| placement.index)
-      .collect();
-    assert_eq!(indices, vec![0, 1, 2, 3, 4]);
+    assert_eq!(layout.piles[0].index, 0);
   }
 
   #[test]
   fn offset_clamps_when_pile_count_shrinks() {
     let mut scroll = Scroll::start();
 
-    // Scroll to offset 3 of 4 piles.
-    scroll.on_wheel(120, 4);
-    scroll.on_wheel(120, 4);
-    scroll.on_wheel(120, 4);
+    // Scroll to offset 3 of 4 piles (capacity 2).
+    scroll.on_wheel(120, 4, 2);
+    scroll.on_wheel(120, 4, 2);
+    scroll.on_wheel(120, 4, 2);
 
     // The pile count shrinks to 3 on a 400 px strip (capacity 2). The
     // offset is clamped from 3 to 2, so slot 0 shows pile (0 - 2) mod 3
     // = 1.
     let layout = StripLayout::new(&enabled_config(), 1.0, 400, 3, scroll);
 
-    assert_eq!(capacity(&layout), 2);
+    assert_eq!(layout.capacity, 2);
     assert_eq!(layout.piles[0].index, 1);
     assert_eq!(layout.piles[1].index, 2);
   }

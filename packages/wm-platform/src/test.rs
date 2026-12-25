@@ -35,9 +35,7 @@ pub use platform_event::*;
 #[cfg(target_os = "windows")]
 pub use stage_canvas::*;
 #[cfg(target_os = "windows")]
-pub use stage_capture::{
-  CapturedFrame, FramePicture, WindowCaptureSession,
-};
+pub use stage_capture::{CapturedFrame, WindowCaptureSession};
 #[cfg(target_os = "windows")]
 pub use stage_strip::*;
 pub use thread_bound::*;

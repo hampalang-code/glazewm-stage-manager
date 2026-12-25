@@ -19,13 +19,12 @@ pub fn is_supported() -> bool {
 /// Requires COM to be initialized on the calling thread (e.g. via
 /// `StripComInit` on the strip thread).
 ///
-/// Returns whether borderless capture was allowed; a warning is logged
-/// when it was not.
+/// Logs a warning when borderless capture was not allowed.
 ///
 /// # Platform-specific
 ///
 /// This function is only available on Windows.
-pub fn request_borderless() -> crate::Result<bool> {
+pub fn request_borderless() -> crate::Result<()> {
   platform_impl::request_borderless()
 }
 
@@ -107,9 +106,8 @@ impl WindowCaptureSession {
 /// The newest captured frame of a window, handed out by
 /// `WindowCaptureSession::latest_frame`.
 ///
-/// Keeps the underlying capture frame (and its GPU texture and content
-/// size) alive while in use; dropping it releases the frame back to the
-/// capture pool.
+/// Keeps the underlying capture frame and its GPU texture alive while in
+/// use; dropping it releases the frame back to the capture pool.
 ///
 /// # Platform-specific
 ///
@@ -119,62 +117,7 @@ pub struct CapturedFrame {
   pub(crate) inner: platform_impl::CapturedFrame,
 }
 
-impl CapturedFrame {
-  /// Gets the frame's content size, in physical pixels.
-  #[must_use]
-  pub fn content_size(&self) -> (u32, u32) {
-    self.inner.content_size()
-  }
-}
-
-/// A picture rendered from a [`CapturedFrame`], borrowing the frame.
-///
-/// The borrow keeps the captured frame (and its GPU surface) alive while
-/// the picture exists, so the picture cannot outlive the frame it was
-/// created from.
-///
-/// # Platform-specific
-///
-/// This type is only available on Windows.
-pub struct FramePicture<'a> {
-  /// The picture rendered from the frame.
-  picture: PictureBitmap,
-  /// Borrows the captured frame backing the picture's GPU surface.
-  _frame: std::marker::PhantomData<&'a CapturedFrame>,
-}
-
-impl std::ops::Deref for FramePicture<'_> {
-  type Target = PictureBitmap;
-
-  fn deref(&self) -> &PictureBitmap {
-    &self.picture
-  }
-}
-
 impl crate::StageCanvas {
-  /// Renders a captured frame into a picture that borrows the frame
-  /// (zero CPU copy).
-  ///
-  /// The returned picture must only be drawn while `frame` is alive.
-  ///
-  /// # Errors
-  ///
-  /// Returns an error when the frame surface cannot be wrapped for D2D
-  /// drawing.
-  pub fn picture_from_frame<'a>(
-    &self,
-    frame: &'a CapturedFrame,
-  ) -> crate::Result<FramePicture<'a>> {
-    let frame_picture = self.inner.picture_from_frame(&frame.inner)?;
-
-    Ok(FramePicture {
-      picture: PictureBitmap {
-        inner: frame_picture.into_bitmap(),
-      },
-      _frame: std::marker::PhantomData,
-    })
-  }
-
   /// Fills a still picture (from `StageCanvas::create_still`) with the
   /// contents of a captured frame, scaling the frame to the still's size
   /// on the GPU.
