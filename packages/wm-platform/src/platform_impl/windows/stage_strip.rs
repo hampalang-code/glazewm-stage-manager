@@ -8,10 +8,10 @@ use windows::{
   core::{w, PCWSTR},
   Win32::{
     Foundation::{
-      CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
-      WAIT_FAILED, WAIT_TIMEOUT, WPARAM,
+      CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_FAILED,
+      WAIT_TIMEOUT, WPARAM,
     },
-    Graphics::Gdi::{BeginPaint, EndPaint, ScreenToClient, PAINTSTRUCT},
+    Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT},
     Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
     System::{
       LibraryLoader::GetModuleHandleW,
@@ -22,31 +22,27 @@ use windows::{
     },
     UI::{
       Controls::WM_MOUSELEAVE,
-      Input::{
-        GetRawInputData,
-        KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
-        RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
-        RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT,
-        RIM_TYPEMOUSE,
+      Input::KeyboardAndMouse::{
+        TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
       },
       Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON},
       WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-        DispatchMessageW, GetClassLongPtrW, GetClientRect, GetCursorPos,
-        GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow,
-        MsgWaitForMultipleObjectsEx, PeekMessageW, RegisterClassW,
-        SendMessageTimeoutW, SetWindowDisplayAffinity, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, TranslateMessage, GCLP_HICON,
-        GWLP_USERDATA, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL2,
-        MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
-        RI_MOUSE_WHEEL, SEND_MESSAGE_TIMEOUT_FLAGS, SET_WINDOW_POS_FLAGS,
+        DispatchMessageW, GetClassLongPtrW, GetWindowLongPtrW,
+        GetWindowThreadProcessId, IsWindow, MsgWaitForMultipleObjectsEx,
+        PeekMessageW, PostMessageW, RegisterClassW, SendMessageTimeoutW,
+        SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, TranslateMessage, GCLP_HICON, GWLP_USERDATA, HICON,
+        HWND_TOPMOST, ICON_BIG, ICON_SMALL2, MA_NOACTIVATE, MSG,
+        MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
+        SEND_MESSAGE_TIMEOUT_FLAGS, SET_WINDOW_POS_FLAGS,
         SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
         WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-        WM_GETICON, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_QUIT,
-        WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        WM_GETICON, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+        WM_MOUSEMOVE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUIT, WNDCLASSW,
+        WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
       },
     },
   },
@@ -82,14 +78,6 @@ impl StripWindow {
   /// never takes focus (`WM_MOUSEACTIVATE` returns `MA_NOACTIVATE`), is
   /// excluded from screen captures, and buffers user input for later
   /// draining via `take_input`.
-  ///
-  /// Mouse wheel input is delivered via raw input
-  /// (`RegisterRawInputDevices` with `RIDEV_INPUTSINK` targeting this
-  /// window), which works regardless of the system wheel-routing setting.
-  /// NOTE: raw input registration is a per-process singleton per device
-  /// usage; registering the strip supersedes the event loop's own mouse
-  /// registration (`MouseListener`) until the strip is dropped (which
-  /// removes it; `MouseListener` must re-register afterwards).
   pub(crate) fn new(
     x: i32,
     y: i32,
@@ -171,9 +159,6 @@ impl StripWindow {
         "Failed to exclude strip window from screen captures: {err}"
       );
     }
-
-    // Route mouse wheel input to the strip window via raw input.
-    register_raw_input(hwnd.0, true)?;
 
     Ok(window)
   }
@@ -336,12 +321,6 @@ impl StripWindow {
 
 impl Drop for StripWindow {
   fn drop(&mut self) {
-    // Remove the raw input registration before the target window dies so
-    // the system is not left delivering `WM_INPUT` to an invalid handle.
-    if let Err(err) = register_raw_input(self.hwnd, false) {
-      tracing::warn!("Failed to unregister strip raw input: {err}");
-    }
-
     // SAFETY: `hwnd` refers to a window created by this instance; the
     // handle may already be invalid if the system destroyed it first
     // (`IsWindow` guards the call).
@@ -353,43 +332,16 @@ impl Drop for StripWindow {
   }
 }
 
-/// Registers or removes the raw mouse input registration.
+/// Wakes the strip window's message loop by posting a no-op message.
 ///
-/// With `enabled`, raw mouse input is delivered as `WM_INPUT` to
-/// `target_hwnd` even when it is not the foreground window
-/// (`RIDEV_INPUTSINK`), which works regardless of the system
-/// "scroll inactive windows" wheel-routing setting.
-///
-/// NOTE: registration is a per-process singleton per device usage; this
-/// replaces any previous mouse registration (e.g. the event loop's own).
-fn register_raw_input(
-  target_hwnd: isize,
-  enabled: bool,
-) -> crate::Result<()> {
-  let rid = RAWINPUTDEVICE {
-    usUsagePage: 0x01, // `HID_USAGE_PAGE_GENERIC`.
-    usUsage: 0x02,     // `HID_USAGE_GENERIC_MOUSE`.
-    dwFlags: if enabled {
-      RIDEV_INPUTSINK
-    } else {
-      RIDEV_REMOVE
-    },
-    hwndTarget: if enabled {
-      HWND(target_hwnd)
-    } else {
-      HWND::default()
-    },
-  };
-
-  // SAFETY: A single valid `RAWINPUTDEVICE` is passed with its size.
-  unsafe {
-    #[allow(clippy::cast_possible_truncation)]
-    RegisterRawInputDevices(
-      &[rid],
-      std::mem::size_of::<RAWINPUTDEVICE>() as u32,
-    )
-  }
-  .map_err(crate::Error::from)
+/// `pump_messages` returns promptly after the message has been dispatched,
+/// so the owner can notice work queued by another thread (e.g. a new
+/// snapshot or a capture frame arrival).
+pub(crate) fn wake_strip_window(hwnd: isize) -> crate::Result<()> {
+  // SAFETY: `PostMessageW` is safe for any handle; a destroyed window
+  // simply fails the call, which is reported as an error.
+  unsafe { PostMessageW(HWND(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) }
+    .map_err(crate::Error::from)
 }
 
 /// Registers the strip window class exactly once per process.
@@ -542,19 +494,10 @@ unsafe extern "system" fn strip_window_proc(
       LRESULT(0)
     }
 
-    // Mouse wheel events arrive via raw input (`WM_INPUT`);
-    // `WM_MOUSEWHEEL` is deliberately not handled so a notch can never be
-    // delivered twice.
-    WM_INPUT => {
-      if let Err(err) = handle_wm_input(hwnd, lparam, &shared) {
-        tracing::warn!("Failed to handle WM_INPUT message: {err}");
-      }
-
-      // `DefWindowProc` must run for `WM_INPUT` so the system can clean up
-      // the raw input buffer.
-      DefWindowProcW(hwnd, msg, wparam, lparam)
-    }
-
+    // Mouse wheel input is not handled here: raw input registration is a
+    // per-process singleton and belongs to the event loop's
+    // `MouseListener` (see `mouse_listener.rs`), which routes wheel deltas
+    // to the strip regardless of the system wheel-routing setting.
     WM_NCDESTROY => {
       // Take ownership of the strong reference stored in the userdata and
       // release it, clearing the userdata first so the pointer is never
@@ -575,114 +518,6 @@ unsafe extern "system" fn strip_window_proc(
 
     _ => DefWindowProcW(hwnd, msg, wparam, lparam),
   }
-}
-
-/// Handles a raw input message, buffering wheel events that happened with
-/// the cursor inside the strip window.
-///
-/// Wheel delivery relies on raw input only: the `WM_MOUSEWHEEL` window
-/// message is deliberately not handled (it depends on the system
-/// wheel-routing setting and would double-deliver notches).
-/// Kept fallible: `GetRawInputData` can fail.
-#[allow(clippy::unnecessary_wraps)]
-fn handle_wm_input(
-  hwnd: HWND,
-  lparam: LPARAM,
-  shared: &StripWindowShared,
-) -> crate::Result<()> {
-  let mut raw_input: RAWINPUT = unsafe { std::mem::zeroed() };
-  #[allow(clippy::cast_possible_truncation)]
-  let mut raw_input_size = std::mem::size_of::<RAWINPUT>() as u32;
-
-  // SAFETY: `raw_input` is a valid output buffer with its size; the
-  // `WM_INPUT` `lparam` holds the raw input handle.
-  let result_size = unsafe {
-    GetRawInputData(
-      HRAWINPUT(lparam.0),
-      RID_INPUT,
-      Some(std::ptr::from_mut(&mut raw_input).cast()),
-      &raw mut raw_input_size,
-      raw_input_header_size(),
-    )
-  };
-
-  #[allow(clippy::cast_possible_truncation)]
-  if result_size == 0
-    || raw_input_size == u32::MAX
-    || raw_input.header.dwType != RIM_TYPEMOUSE.0
-  {
-    return Ok(());
-  }
-
-  // SAFETY: The header type is `RIM_TYPEMOUSE`, so `data.mouse` is valid.
-  let mouse = unsafe { &raw_input.data.mouse };
-  let button_flags =
-    u32::from(unsafe { mouse.Anonymous.Anonymous.usButtonFlags });
-
-  // Vertical wheel only; horizontal touchpad deltas are ignored.
-  if button_flags & RI_MOUSE_WHEEL == 0 {
-    return Ok(());
-  }
-
-  // SAFETY: The `RAWMOUSE` union is accessed per its `usButtonFlags`
-  // field, which is valid for wheel events.
-  let delta = i32::from(unsafe {
-    i16::from_ne_bytes(
-      mouse.Anonymous.Anonymous.usButtonData.to_ne_bytes(),
-    )
-  });
-
-  let Ok(cursor) = cursor_position() else {
-    return Ok(());
-  };
-
-  let Some(local) = cursor_in_client(hwnd, cursor) else {
-    return Ok(());
-  };
-
-  push_input(
-    shared,
-    StripInput::Wheel {
-      delta,
-      x: local.x,
-      y: local.y,
-    },
-  );
-  Ok(())
-}
-
-/// Gets the current cursor position in physical screen coordinates.
-fn cursor_position() -> crate::Result<POINT> {
-  let mut point = POINT { x: 0, y: 0 };
-  // SAFETY: `point` is a valid output position.
-  unsafe { GetCursorPos(&raw mut point) }.map_err(crate::Error::from)?;
-  Ok(point)
-}
-
-/// Converts a screen position into `hwnd`-local coordinates, returning
-/// `None` when the position lies outside the window's client area.
-fn cursor_in_client(hwnd: HWND, screen: POINT) -> Option<POINT> {
-  let mut local = screen;
-
-  // SAFETY: `local` is a valid in/out point for the conversion.
-  unsafe { ScreenToClient(hwnd, &raw mut local) };
-
-  let mut client_rect = RECT::default();
-
-  // SAFETY: `client_rect` is a valid output rect.
-  unsafe {
-    let _ = GetClientRect(hwnd, &raw mut client_rect);
-  }
-
-  if local.x < client_rect.left
-    || local.x >= client_rect.right
-    || local.y < client_rect.top
-    || local.y >= client_rect.bottom
-  {
-    return None;
-  }
-
-  Some(local)
 }
 
 /// Buffers a single input event, tolerating a poisoned lock.
@@ -917,15 +752,6 @@ pub(crate) fn wait_for_vsync() -> crate::Result<()> {
   // SAFETY: `DwmFlush` has no side effects beyond the wait.
   unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }
     .map_err(crate::Error::from)
-}
-
-/// Gets the `RAWINPUTHEADER` size, in bytes.
-#[must_use]
-fn raw_input_header_size() -> u32 {
-  #[allow(clippy::cast_possible_truncation)]
-  // The header size fits in `u32`.
-  let size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
-  size
 }
 
 /// Gets the `SHFILEINFOW` size, in bytes.

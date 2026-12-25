@@ -100,6 +100,22 @@ fn main() -> anyhow::Result<()> {
   }
 }
 
+/// Mouse events the window manager listens for.
+///
+/// Wheel events are always enabled: they drive the Stage Manager strip
+/// when the cursor is over it. Move events are only needed for
+/// `general.focus_follows_cursor`.
+fn mouse_event_kinds(focus_follows_cursor: bool) -> Vec<MouseEventKind> {
+  let mut kinds =
+    vec![MouseEventKind::LeftButtonUp, MouseEventKind::Wheel];
+
+  if focus_follows_cursor {
+    kinds.push(MouseEventKind::Move);
+  }
+
+  kinds
+}
+
 #[allow(clippy::too_many_lines)]
 async fn start_wm(
   config_path: Option<PathBuf>,
@@ -155,11 +171,7 @@ async fn start_wm(
   let mut window_listener = WindowListener::new(dispatcher)?;
   let mut display_listener = DisplayListener::new(dispatcher)?;
   let mut mouse_listener = MouseListener::new(
-    if config.value.general.focus_follows_cursor {
-      &[MouseEventKind::Move, MouseEventKind::LeftButtonUp]
-    } else {
-      &[MouseEventKind::LeftButtonUp]
-    },
+    &mouse_event_kinds(config.value.general.focus_follows_cursor),
     dispatcher,
   )?;
   let mut keybinding_listener = KeybindingListener::new(
@@ -264,11 +276,9 @@ async fn start_wm(
           );
 
           mouse_listener.set_enabled_events(
-            if config.value.general.focus_follows_cursor {
-              &[MouseEventKind::Move, MouseEventKind::LeftButtonUp]
-            } else {
-              &[MouseEventKind::LeftButtonUp]
-            },
+            &mouse_event_kinds(
+              config.value.general.focus_follows_cursor,
+            ),
           )?;
         }
 

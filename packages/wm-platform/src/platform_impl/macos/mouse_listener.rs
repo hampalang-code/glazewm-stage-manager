@@ -218,6 +218,8 @@ impl MouseListener {
         MouseEventKind::RightButtonUp => {
           mask |= 1u64 << u64::from(CGEventType::RightMouseUp.0);
         }
+        // Wheel events are not emitted on macOS.
+        MouseEventKind::Wheel => {}
       }
     }
 
@@ -322,6 +324,12 @@ impl MouseListener {
         pressed_buttons: data.pressed_buttons,
         window_below_cursor,
       },
+      // Never produced on macOS: scroll-wheel events are not part of the
+      // event mask and the `CGEventType` mapping above never yields
+      // `Wheel`. The event is passed through untouched.
+      MouseEventKind::Wheel => {
+        return unsafe { cg_event.as_mut() };
+      }
     };
 
     if should_emit {

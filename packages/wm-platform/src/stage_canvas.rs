@@ -413,10 +413,7 @@ impl Canvas<'_> {
   /// Draws single-line text inside `rect` with the system UI font and the
   /// given font size, in physical pixels.
   ///
-  /// DirectWrite applies per-run font fallback (including CJK glyphs). On
-  /// machines where the Windows font cache service is disabled
-  /// (DirectWrite glyph rendering would block indefinitely there), text is
-  /// rendered via GDI instead.
+  /// DirectWrite applies per-run font fallback (including CJK glyphs).
   ///
   /// # Errors
   ///

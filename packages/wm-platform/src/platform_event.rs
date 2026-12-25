@@ -156,7 +156,7 @@ impl PressedButtons {
       MouseEventKind::LeftButtonUp => self.left = false,
       MouseEventKind::RightButtonDown => self.right = true,
       MouseEventKind::RightButtonUp => self.right = false,
-      MouseEventKind::Move => {}
+      MouseEventKind::Move | MouseEventKind::Wheel => {}
     }
   }
 }
@@ -190,6 +190,21 @@ pub enum MouseEvent {
     button: MouseButton,
     pressed_buttons: PressedButtons,
   },
+
+  /// The mouse wheel was scrolled vertically.
+  ///
+  /// # Platform-specific
+  ///
+  /// - **Windows**: Sourced from raw input (`RAWMOUSE.usButtonData`), so
+  ///   it is delivered regardless of the system wheel-routing setting.
+  /// - **macOS**: Not emitted.
+  Wheel {
+    position: Point,
+    pressed_buttons: PressedButtons,
+    /// Vertical wheel delta in Windows wheel units (120 per notch,
+    /// positive scrolls up).
+    delta: i32,
+  },
 }
 
 impl MouseEvent {
@@ -201,7 +216,8 @@ impl MouseEvent {
     match self {
       Self::Move { position, .. }
       | Self::ButtonDown { position, .. }
-      | Self::ButtonUp { position, .. } => position,
+      | Self::ButtonUp { position, .. }
+      | Self::Wheel { position, .. } => position,
     }
   }
 
@@ -216,6 +232,9 @@ impl MouseEvent {
         pressed_buttons, ..
       }
       | Self::ButtonUp {
+        pressed_buttons, ..
+      }
+      | Self::Wheel {
         pressed_buttons, ..
       } => pressed_buttons,
     }

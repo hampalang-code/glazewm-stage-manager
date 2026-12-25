@@ -10,6 +10,9 @@ pub enum MouseEventKind {
   LeftButtonUp,
   RightButtonDown,
   RightButtonUp,
+  /// A vertical mouse wheel notch or touchpad delta, in Windows wheel
+  /// units (120 per notch). Emitted on Windows only.
+  Wheel,
 }
 
 /// A listener for system-wide mouse events.

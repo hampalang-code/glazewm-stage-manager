@@ -33,15 +33,6 @@ pub enum StripInput {
     /// Y coordinate, in physical pixels from the window's top edge.
     y: i32,
   },
-  /// The mouse wheel was scrolled.
-  Wheel {
-    /// Wheel delta, a multiple of 120 (positive scrolls up).
-    delta: i32,
-    /// X coordinate, in physical pixels from the window's left edge.
-    x: i32,
-    /// Y coordinate, in physical pixels from the window's top edge.
-    y: i32,
-  },
 }
 
 /// Initializes COM (multithreaded apartment) on the current thread.
@@ -166,6 +157,38 @@ impl StripWindow {
   #[must_use]
   pub fn take_input(&self) -> Vec<StripInput> {
     self.inner.take_input()
+  }
+
+  /// Creates a `Send + Sync` handle that wakes the window's message loop.
+  ///
+  /// The handle is safe to call from any thread (e.g. a capture callback)
+  /// and is a no-op once the window has been destroyed.
+  #[must_use]
+  pub fn waker(&self) -> StripWaker {
+    StripWaker { hwnd: self.hwnd() }
+  }
+}
+
+/// A `Send + Sync` handle that wakes a [`StripWindow`]'s message loop.
+///
+/// Waking posts a no-op message so a thread blocked in
+/// `StripWindow::pump_messages` returns promptly and can process work
+/// queued by another thread (a new snapshot, a captured frame, a wheel
+/// delta or shutdown).
+#[derive(Clone, Copy, Debug)]
+pub struct StripWaker {
+  /// Raw window handle of the strip window.
+  hwnd: isize,
+}
+
+impl StripWaker {
+  /// Wakes the strip window's message loop.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when the window has already been destroyed.
+  pub fn wake(&self) -> crate::Result<()> {
+    platform_impl::wake_strip_window(self.hwnd)
   }
 }
 

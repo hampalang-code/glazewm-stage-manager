@@ -16,8 +16,9 @@ use windows::Win32::{
       RID_INPUT, RIM_TYPEMOUSE,
     },
     WindowsAndMessaging::{
-      GetCursorPos, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
-      RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, WM_INPUT,
+      GetCursorPos, RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN,
+      RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN,
+      RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL, WM_INPUT,
     },
   },
 };
@@ -193,24 +194,15 @@ impl MouseListener {
     }
 
     // Map button flags to a `MouseEventKind`.
-    let event_kind = {
-      let button_flags = u32::from(unsafe {
-        raw_input.data.mouse.Anonymous.Anonymous.usButtonFlags
-      });
+    //
+    // SAFETY: The header type is `RIM_TYPEMOUSE`, so `data.mouse` and its
+    // anonymous button-flags field are valid.
+    let button_flags =
+      unsafe { raw_input.data.mouse.Anonymous.Anonymous.usButtonFlags };
 
-      // Button flags indicate a transition in mouse button state.
-      // Ref: https://learn.microsoft.com/en-us/windows/win32/api/ntddmou/ns-ntddmou-mouse_input_data#members
-      if button_flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0 {
-        MouseEventKind::LeftButtonDown
-      } else if button_flags & RI_MOUSE_LEFT_BUTTON_UP != 0 {
-        MouseEventKind::LeftButtonUp
-      } else if button_flags & RI_MOUSE_RIGHT_BUTTON_DOWN != 0 {
-        MouseEventKind::RightButtonDown
-      } else if button_flags & RI_MOUSE_RIGHT_BUTTON_UP != 0 {
-        MouseEventKind::RightButtonUp
-      } else {
-        MouseEventKind::Move
-      }
+    let Some(event_kind) = Self::event_kind(u32::from(button_flags))
+    else {
+      return Ok(());
     };
 
     if !enabled_events.contains(&event_kind) {
@@ -261,6 +253,18 @@ impl MouseListener {
         pressed_buttons: callback_data.pressed,
         window_below_cursor: None,
       },
+      MouseEventKind::Wheel => {
+        // SAFETY: The union is accessed through its `usButtonFlags` tag
+        // (`RI_MOUSE_WHEEL`), for which `usButtonData` is valid.
+        let button_data =
+          unsafe { raw_input.data.mouse.Anonymous.Anonymous.usButtonData };
+
+        MouseEvent::Wheel {
+          position: Self::cursor_pos()?,
+          pressed_buttons: callback_data.pressed,
+          delta: Self::wheel_delta(button_data),
+        }
+      }
     };
 
     let _ = callback_data.event_tx.send(mouse_event);
@@ -270,6 +274,38 @@ impl MouseListener {
     }
 
     Ok(())
+  }
+
+  /// Maps raw mouse button flags to the [`MouseEventKind`] they announce.
+  ///
+  /// Returns `None` for events that are ignored (horizontal wheel).
+  fn event_kind(button_flags: u32) -> Option<MouseEventKind> {
+    // Button flags indicate a transition in mouse button state.
+    // Ref: https://learn.microsoft.com/en-us/windows/win32/api/ntddmou/ns-ntddmou-mouse_input_data#members
+    let event_kind = if button_flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0 {
+      MouseEventKind::LeftButtonDown
+    } else if button_flags & RI_MOUSE_LEFT_BUTTON_UP != 0 {
+      MouseEventKind::LeftButtonUp
+    } else if button_flags & RI_MOUSE_RIGHT_BUTTON_DOWN != 0 {
+      MouseEventKind::RightButtonDown
+    } else if button_flags & RI_MOUSE_RIGHT_BUTTON_UP != 0 {
+      MouseEventKind::RightButtonUp
+    } else if button_flags & RI_MOUSE_HWHEEL != 0 {
+      // Horizontal wheel (e.g. touchpad two-finger swipe) is ignored.
+      return None;
+    } else if button_flags & RI_MOUSE_WHEEL != 0 {
+      MouseEventKind::Wheel
+    } else {
+      MouseEventKind::Move
+    };
+
+    Some(event_kind)
+  }
+
+  /// Converts a raw wheel `usButtonData` value into a signed wheel delta
+  /// in Windows wheel units (120 per notch, positive scrolls up).
+  fn wheel_delta(button_data: u16) -> i32 {
+    i32::from(i16::from_ne_bytes(button_data.to_ne_bytes()))
   }
 
   /// Gets the current cursor position.
@@ -322,5 +358,46 @@ impl Drop for MouseListener {
     if let Err(err) = self.terminate() {
       tracing::warn!("Failed to terminate mouse listener: {}", err);
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use windows::Win32::UI::WindowsAndMessaging::{
+    RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_WHEEL,
+  };
+
+  use super::MouseListener;
+  use crate::mouse_listener::MouseEventKind;
+
+  #[test]
+  fn vertical_wheel_flag_maps_to_wheel_event() {
+    assert_eq!(
+      MouseListener::event_kind(RI_MOUSE_WHEEL),
+      Some(MouseEventKind::Wheel)
+    );
+  }
+
+  #[test]
+  fn horizontal_wheel_flag_is_ignored() {
+    assert_eq!(MouseListener::event_kind(RI_MOUSE_HWHEEL), None);
+  }
+
+  #[test]
+  fn button_flags_take_precedence_over_wheel_flag() {
+    assert_eq!(
+      MouseListener::event_kind(
+        RI_MOUSE_WHEEL | RI_MOUSE_LEFT_BUTTON_DOWN
+      ),
+      Some(MouseEventKind::LeftButtonDown)
+    );
+  }
+
+  #[test]
+  fn wheel_delta_is_read_as_signed_value() {
+    // One notch up, and one notch down (stored as the two's complement of
+    // 120 in the raw `u16`).
+    assert_eq!(MouseListener::wheel_delta(120), 120);
+    assert_eq!(MouseListener::wheel_delta(0xFF88), -120);
   }
 }
