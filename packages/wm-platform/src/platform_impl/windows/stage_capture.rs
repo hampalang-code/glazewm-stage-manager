@@ -114,7 +114,7 @@ pub(crate) fn request_borderless() -> crate::Result<bool> {
 
   // Poll the (agile) async operation instead of blocking on a completion
   // event so this is safe from any apartment, with a bounded wait.
-  let deadline = Instant::now() + Duration::from_secs(10);
+  let deadline = Instant::now() + Duration::from_secs(2);
 
   let status = loop {
     let status = operation.Status()?;
@@ -301,20 +301,36 @@ impl WindowCaptureSession {
         // One `TryGetNextFrame` per `FrameArrived` event: on this OS build
         // it blocks when the pool is empty, so a drain loop would
         // deadlock.
-        let Ok(frame) = pool.TryGetNextFrame() else {
-          return Ok(());
+        let frame = match pool.TryGetNextFrame() {
+          Ok(frame) => frame,
+          Err(err) => {
+            tracing::debug!("Strip capture TryGetNextFrame failed: {err}");
+            return Ok(());
+          }
         };
 
-        let Ok(content_size) = frame.ContentSize() else {
-          return Ok(());
+        let content_size = match frame.ContentSize() {
+          Ok(size) => size,
+          Err(err) => {
+            tracing::warn!("Strip capture ContentSize failed: {err}");
+            return Ok(());
+          }
         };
 
-        let Ok(surface) = frame.Surface() else {
-          return Ok(());
+        let surface = match frame.Surface() {
+          Ok(surface) => surface,
+          Err(err) => {
+            tracing::warn!("Strip capture Surface failed: {err}");
+            return Ok(());
+          }
         };
 
-        let Ok(texture) = frame_texture(&surface) else {
-          return Ok(());
+        let texture = match frame_texture(&surface) {
+          Ok(texture) => texture,
+          Err(err) => {
+            tracing::warn!("Strip capture frame texture failed: {err}");
+            return Ok(());
+          }
         };
 
         let captured = CapturedFrame {
@@ -333,7 +349,18 @@ impl WindowCaptureSession {
         }
 
         // SAFETY: `on_frame` is a plain caller closure; no locks are held.
-        on_frame();
+        // The `TypedEventHandler` thunk invokes the closure without unwind
+        // protection; a panic in the caller's closure would unwind across
+        // the `extern "system"` boundary and abort the process. Contain it
+        // here instead.
+        // SAFETY: `on_frame` is a plain caller closure; no locks are held.
+        if let Err(panic) =
+          std::panic::catch_unwind(std::panic::AssertUnwindSafe(&on_frame))
+        {
+          tracing::error!(
+            "The stage strip capture wake callback panicked: {panic:?}"
+          );
+        }
 
         Ok(())
       },

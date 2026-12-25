@@ -116,7 +116,7 @@ impl WindowCaptureSession {
 /// This type is only available on Windows.
 pub struct CapturedFrame {
   /// Inner platform-specific captured frame.
-  inner: platform_impl::CapturedFrame,
+  pub(crate) inner: platform_impl::CapturedFrame,
 }
 
 impl CapturedFrame {
@@ -127,9 +127,33 @@ impl CapturedFrame {
   }
 }
 
+/// A picture rendered from a [`CapturedFrame`], borrowing the frame.
+///
+/// The borrow keeps the captured frame (and its GPU surface) alive while
+/// the picture exists, so the picture cannot outlive the frame it was
+/// created from.
+///
+/// # Platform-specific
+///
+/// This type is only available on Windows.
+pub struct FramePicture<'a> {
+  /// The picture rendered from the frame.
+  picture: PictureBitmap,
+  /// Borrows the captured frame backing the picture's GPU surface.
+  _frame: std::marker::PhantomData<&'a CapturedFrame>,
+}
+
+impl std::ops::Deref for FramePicture<'_> {
+  type Target = PictureBitmap;
+
+  fn deref(&self) -> &PictureBitmap {
+    &self.picture
+  }
+}
+
 impl crate::StageCanvas {
-  /// Creates a picture directly from a captured frame's GPU surface (zero
-  /// CPU copy).
+  /// Renders a captured frame into a picture that borrows the frame
+  /// (zero CPU copy).
   ///
   /// The returned picture must only be drawn while `frame` is alive.
   ///
@@ -137,12 +161,17 @@ impl crate::StageCanvas {
   ///
   /// Returns an error when the frame surface cannot be wrapped for D2D
   /// drawing.
-  pub fn picture_from_frame(
+  pub fn picture_from_frame<'a>(
     &self,
-    frame: &CapturedFrame,
-  ) -> crate::Result<PictureBitmap> {
-    Ok(PictureBitmap {
-      inner: self.inner.picture_from_frame(&frame.inner)?,
+    frame: &'a CapturedFrame,
+  ) -> crate::Result<FramePicture<'a>> {
+    let frame_picture = self.inner.picture_from_frame(&frame.inner)?;
+
+    Ok(FramePicture {
+      picture: PictureBitmap {
+        inner: frame_picture.into_bitmap(),
+      },
+      _frame: std::marker::PhantomData,
     })
   }
 
@@ -155,8 +184,8 @@ impl crate::StageCanvas {
   ///
   /// # Errors
   ///
-  /// Returns an error when `still` is not a fillable still picture or the
-  /// GPU copy fails.
+  /// Returns an error when `still` is not a fillable still picture or
+  /// the GPU copy fails.
   pub fn copy_frame_into_still(
     &self,
     frame: &CapturedFrame,

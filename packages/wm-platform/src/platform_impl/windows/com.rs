@@ -158,31 +158,34 @@ impl Drop for ComInit {
 /// Fails with `RPC_E_CHANGED_MODE` if the thread is already initialized
 /// with the conflicting apartment model.
 pub(crate) struct ComMta {
-  /// Whether `CoInitializeEx` needs to be balanced by `CoUninitialize`.
-  initialized: bool,
+  /// Marks the guard as not `Send`/`Sync`: `CoUninitialize` must run on
+  /// the thread that called `CoInitializeEx`.
+  _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl ComMta {
   /// Initializes COM (MTA) on the current thread.
+  ///
+  /// `S_FALSE` (already initialized with the same model) is reported as
+  /// success by the bindings; `CoUninitialize` must still be called to
+  /// balance it, which the `Drop` implementation always does.
   pub(crate) fn new() -> crate::Result<Self> {
     // SAFETY: Standard per-thread COM initialization; no invalid
     // arguments.
-    match unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) } {
-      Ok(()) => Ok(Self { initialized: true }),
-      // `S_FALSE` means already initialized with the same model on this
-      // thread; `CoUninitialize` must still be called to balance it.
-      Err(err) if err.code().0 == 1 => Ok(Self { initialized: true }),
-      Err(err) => Err(crate::Error::Windows(err)),
-    }
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+      .map_err(crate::Error::Windows)?;
+
+    Ok(Self {
+      _not_send: std::marker::PhantomData,
+    })
   }
 }
 
 impl Drop for ComMta {
   fn drop(&mut self) {
-    if self.initialized {
-      // SAFETY: Balances the successful `CoInitializeEx` from `new`.
-      unsafe { CoUninitialize() };
-    }
+    // SAFETY: Balances the successful `CoInitializeEx` from `new`
+    // (including the `S_FALSE` case, which must be balanced too).
+    unsafe { CoUninitialize() };
   }
 }
 

@@ -1,11 +1,11 @@
-use std::{cell::Cell, mem::ManuallyDrop};
+use std::{cell::Cell, marker::PhantomData, mem::ManuallyDrop};
 
 use windows::{
   core::{w, ComInterface, IInspectable},
   Foundation::Numerics::Matrix3x2,
   Graphics::DirectX::Direct3D11::IDirect3DDevice,
   Win32::{
-    Foundation::{COLORREF, D2DERR_RECREATE_TARGET, HWND, RECT},
+    Foundation::{D2DERR_RECREATE_TARGET, HWND},
     Graphics::{
       Direct2D::{
         CLSID_D2D1GaussianBlur,
@@ -62,30 +62,14 @@ use windows::{
         DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
         DXGI_USAGE_RENDER_TARGET_OUTPUT,
       },
-      Gdi::{
-        CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC,
-        DeleteObject, DrawTextW, GdiFlush, SelectObject, SetBkMode,
-        SetTextColor, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER,
-        BI_RGB, DEFAULT_CHARSET, DIB_RGB_COLORS, DRAW_TEXT_FORMAT,
-        DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, HBITMAP,
-        HFONT, HGDIOBJ, TRANSPARENT,
-      },
-      Imaging::{CLSID_WICImagingFactory, IWICImagingFactory},
+      Imaging::IWICImagingFactory,
     },
-    System::{
-      Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
-      Services::{
-        CloseServiceHandle, OpenSCManagerW, OpenServiceW,
-        QueryServiceStatusEx, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO,
-        SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS_PROCESS,
-      },
-      WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice,
-    },
+    System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice,
     UI::WindowsAndMessaging::HICON,
   },
 };
 
-use super::{com::ComMta, stage_capture::CapturedFrame};
+use super::stage_strip::OwnedIcon;
 use crate::{
   CanvasColor, CanvasRect, CanvasRoundedRect, CanvasTextAlign,
   CanvasTransform,
@@ -97,32 +81,19 @@ use crate::{
 /// protection enabled, and D3D11 interfaces are free-threaded by design.
 #[derive(Clone)]
 pub(crate) struct StageD3DDevice {
-  // The accessors are consumed by the capture module
-  // (`WindowCaptureSession`).
-  #[allow(dead_code)]
-  d3d_device: ID3D11Device,
-  #[allow(dead_code)]
   winrt_device: IDirect3DDevice,
 }
 
-// SAFETY: `ID3D11Device` is free-threaded and created with
-// `SetMultithreadProtected(true)`; `IDirect3DDevice` is an agile `WinRT`
-// wrapper over the same device.
+// SAFETY: `IDirect3DDevice` is an agile WinRT wrapper over a D3D11 device
+// created with `SetMultithreadProtected(true)`; both interfaces are
+// free-threaded by design.
 unsafe impl Send for StageD3DDevice {}
 unsafe impl Sync for StageD3DDevice {}
 
 impl StageD3DDevice {
-  /// Gets the underlying D3D11 device.
-  #[must_use]
-  #[allow(dead_code)] // Used by the capture module.
-  pub(crate) fn d3d_device(&self) -> &ID3D11Device {
-    &self.d3d_device
-  }
-
   /// Gets the `WinRT` device wrapper used by Windows Graphics Capture
   /// frame pools.
   #[must_use]
-  #[allow(dead_code)] // Used by the capture module.
   pub(crate) fn winrt_device(&self) -> &IDirect3DDevice {
     &self.winrt_device
   }
@@ -131,13 +102,12 @@ impl StageD3DDevice {
 /// A picture that can be drawn on a [`StageCanvasFrame`].
 ///
 /// Backed by either a still GPU texture (`create_still`), a WIC-decoded
-/// icon (`picture_from_icon`), or a live capture frame surface (see the
-/// capture methods on `wm_platform::StageCanvas`).
+/// icon (`picture_from_icon`), or a live capture frame surface
+/// (`picture_from_frame`).
 pub(crate) struct PictureBitmap {
   bitmap: ID2D1Bitmap,
   /// Set when this picture owns a D3D texture fillable via
   /// `copy_frame_into_still`.
-  #[allow(dead_code)] // Read via `still_texture` by the capture module.
   still_texture: Option<ID3D11Texture2D>,
 }
 
@@ -162,9 +132,47 @@ impl PictureBitmap {
 
   /// Gets the backing D3D texture for still pictures.
   #[must_use]
-  #[allow(dead_code)] // Used by the capture module.
   pub(crate) fn still_texture(&self) -> Option<&ID3D11Texture2D> {
     self.still_texture.as_ref()
+  }
+}
+
+/// A picture rendered from a [`CapturedFrame`](crate::CapturedFrame),
+/// borrowing the frame.
+///
+/// The borrow keeps the captured frame (and its GPU surface) alive while
+/// the picture exists, so the picture cannot outlive the frame it was
+/// created from.
+pub(crate) struct FramePicture<'a> {
+  bitmap: PictureBitmap,
+  /// Borrows the captured frame backing the bitmap's GPU surface.
+  _frame: PhantomData<&'a super::stage_capture::CapturedFrame>,
+}
+
+impl FramePicture<'_> {
+  /// Wraps a picture rendered from a captured frame.
+  #[must_use]
+  pub(crate) fn new(bitmap: PictureBitmap) -> Self {
+    Self {
+      bitmap,
+      _frame: PhantomData,
+    }
+  }
+}
+
+impl FramePicture<'_> {
+  /// Consumes the frame picture, returning the underlying picture.
+  #[must_use]
+  pub(crate) fn into_bitmap(self) -> PictureBitmap {
+    self.bitmap
+  }
+}
+
+impl std::ops::Deref for FramePicture<'_> {
+  type Target = PictureBitmap;
+
+  fn deref(&self) -> &PictureBitmap {
+    &self.bitmap
   }
 }
 
@@ -176,43 +184,43 @@ impl PictureBitmap {
 /// `DirectWrite` factory.
 ///
 /// All methods must be called on the thread that created the canvas (the
-/// strip thread), with COM initialized (see `wm_platform::StripComInit`).
+/// strip thread), which must have COM initialized (see
+/// `wm_platform::StripComInit`). The canvas must be dropped before the
+/// window it is bound to.
 pub(crate) struct StageCanvas {
   dpi: f32,
   width: u32,
   height: u32,
   in_frame: bool,
 
-  d3d_device: ID3D11Device,
-  d3d_context: ID3D11DeviceContext,
-  winrt_device: IDirect3DDevice,
-  swap_chain: IDXGISwapChain1,
-  dcomp_device: IDCompositionDevice,
-  // The target and visual are never read, but they must be kept alive:
-  // dropping them unbinds the composition content from the window.
-  #[allow(dead_code)]
-  dcomp_target: IDCompositionTarget,
+  /// Set when a resize or device failure left the canvas unusable;
+  /// `begin` then fails with [`crate::Error::DeviceLost`] so the caller
+  /// rebuilds.
+  failed: bool,
+
+  // Fields are declared in release order (Rust drops fields in
+  // declaration order): composition/D2D resources are released before the
+  // swap chain and the D3D device they depend on. `Drop` additionally
+  // unbinds the context target and the composition tree before the fields
+  // drop. The target and visual are never read, but they must be kept
+  // alive: dropping them unbinds the composition content from the window.
   #[allow(dead_code)]
   dcomp_visual: IDCompositionVisual,
-  d2d_factory: ID2D1Factory1,
-  d2d_context: ID2D1DeviceContext,
+  #[allow(dead_code)]
+  dcomp_target: IDCompositionTarget,
+  dcomp_device: IDCompositionDevice,
   target_bitmap: Option<ID2D1Bitmap1>,
   layer: ID2D1Layer,
+  d2d_context: ID2D1DeviceContext,
+  d2d_factory: ID2D1Factory1,
+  swap_chain: IDXGISwapChain1,
+  winrt_device: IDirect3DDevice,
+  d3d_context: ID3D11DeviceContext,
+  d3d_device: ID3D11Device,
+
   dwrite_factory: IDWriteFactory,
   /// `IDWriteTextFormat` cache, keyed by font size in pixels.
   text_formats: Vec<(f32, IDWriteTextFormat)>,
-  /// Backend used by `draw_text` (see `TextBackend`).
-  text_backend: TextBackend,
-}
-
-/// How `draw_text` renders glyphs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TextBackend {
-  /// DirectWrite (system UI font with per-run fallback, including CJK).
-  DirectWrite,
-  /// GDI fallback for machines where DirectWrite glyph rendering blocks
-  /// (the font cache service is disabled and cannot be demand-started).
-  Gdi,
 }
 
 impl StageCanvas {
@@ -228,10 +236,6 @@ impl StageCanvas {
     height: u32,
     dpi: f32,
   ) -> crate::Result<Self> {
-    // The caller normally holds a `ComMta` (via `StripComInit`) on this
-    // thread already; this is a cheap no-op in that case.
-    let _com_scope = ComMta::new()?;
-
     let (d3d_device, d3d_context) = create_d3d_device()?;
 
     // The same device later backs capture frame pools, so it must be
@@ -254,6 +258,8 @@ impl StageCanvas {
     })?;
 
     let winrt_device: IDirect3DDevice = {
+      // SAFETY: `dxgi_device` is a valid device; the call only wraps it
+      // for WinRT interop.
       let inspectable: IInspectable =
         unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }?;
 
@@ -265,6 +271,7 @@ impl StageCanvas {
       })?
     };
 
+    // SAFETY: Creating a DXGI factory has no invalid parameters.
     let dxgi_factory: IDXGIFactory2 = unsafe { CreateDXGIFactory1() }
       .map_err(|_| {
         crate::Error::Platform(
@@ -273,6 +280,8 @@ impl StageCanvas {
         )
       })?;
 
+    // SAFETY: `swap_chain_desc` describes a valid composition swap chain
+    // and `d3d_device` is a valid device.
     let swap_chain = unsafe {
       dxgi_factory.CreateSwapChainForComposition(
         &d3d_device,
@@ -281,10 +290,17 @@ impl StageCanvas {
       )
     }?;
 
+    // SAFETY: `dxgi_device` is a valid device for
+    // `DCompositionCreateDevice`.
     let dcomp_device: IDCompositionDevice =
       unsafe { DCompositionCreateDevice(&dxgi_device) }?;
+    // SAFETY: `hwnd` is a valid top-level window and `dcomp_device` a
+    // valid device; a window can host exactly one `DCompositionTarget` and
+    // this is its first.
     let dcomp_target =
       unsafe { dcomp_device.CreateTargetForHwnd(HWND(hwnd), true) }?;
+    // SAFETY: `dcomp_device` is a valid device; visual creation has no
+    // failure-worthy parameters.
     let dcomp_visual = unsafe { dcomp_device.CreateVisual() }?;
 
     // SAFETY: All interfaces were created above and are used in dependency
@@ -295,10 +311,15 @@ impl StageCanvas {
       dcomp_device.Commit()?;
     }
 
+    // SAFETY: Creating a single-threaded D2D factory has no invalid
+    // parameters; all D2D use is on this thread.
     let d2d_factory: ID2D1Factory1 = unsafe {
       D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
     }?;
+    // SAFETY: `dxgi_device` is a valid DXGI device for the D2D device.
     let d2d_device = unsafe { d2d_factory.CreateDevice(&dxgi_device) }?;
+    // SAFETY: `d2d_device` is a valid D2D device; the options value is a
+    // valid "no options" value.
     let d2d_context = unsafe {
       d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
     }?;
@@ -316,10 +337,15 @@ impl StageCanvas {
     })?;
 
     // SAFETY: `target_bitmap` wraps the swap chain's back buffer.
-    unsafe { d2d_context.SetTarget(&target_image) };
+    unsafe {
+      d2d_context.SetTarget(&target_image);
+    }
 
+    // SAFETY: Layer creation has no failure-worthy parameters.
     let layer = unsafe { d2d_context.CreateLayer(None) }?;
 
+    // SAFETY: Creating a shared DirectWrite factory has no invalid
+    // parameters.
     let dwrite_factory: IDWriteFactory =
       unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }?;
 
@@ -328,20 +354,20 @@ impl StageCanvas {
       width,
       height,
       in_frame: false,
-      d3d_device,
-      d3d_context,
-      winrt_device,
-      swap_chain,
-      dcomp_device,
-      dcomp_target,
+      failed: false,
       dcomp_visual,
-      d2d_factory,
-      d2d_context,
+      dcomp_target,
+      dcomp_device,
       target_bitmap: Some(target_bitmap),
       layer,
+      d2d_context,
+      d2d_factory,
+      swap_chain,
+      winrt_device,
+      d3d_context,
+      d3d_device,
       dwrite_factory,
       text_formats: Vec::new(),
-      text_backend: select_text_backend(),
     };
 
     // Present once so the window shows transparent content instead of an
@@ -375,11 +401,16 @@ impl StageCanvas {
       ));
     }
 
-    // Release the back buffer reference before resizing the swap chain.
+    // Release every reference to the back buffers before resizing: the
+    // canvas's target bitmap AND the device context's bound target
+    // (otherwise `ResizeBuffers` fails with `DXGI_ERROR_INVALID_CALL`).
     self.target_bitmap = None;
 
+    // SAFETY: Releasing the context's target is valid outside a frame.
+    unsafe { self.d2d_context.SetTarget(Option::<&ID2D1Image>::None) };
+
     // SAFETY: No frames are open and no bitmap holds a buffer reference.
-    unsafe {
+    if let Err(err) = unsafe {
       self.swap_chain.ResizeBuffers(
         0,
         width,
@@ -387,17 +418,26 @@ impl StageCanvas {
         DXGI_FORMAT_UNKNOWN,
         0,
       )
+    } {
+      // The context has no bound target now; the canvas cannot render
+      // until it is rebuilt.
+      self.failed = true;
+      return Err(map_device_lost(err));
     }
-    .map_err(map_device_lost)?;
 
     let target_bitmap =
-      create_target_bitmap(&self.d2d_context, &self.swap_chain)?;
+      match create_target_bitmap(&self.d2d_context, &self.swap_chain) {
+        Ok(bitmap) => bitmap,
+        Err(err) => {
+          self.failed = true;
+          return Err(err);
+        }
+      };
 
-    let target_image: ID2D1Image = target_bitmap.cast().map_err(|_| {
-      crate::Error::Platform(
-        "Failed to cast the canvas target bitmap for drawing.".to_string(),
-      )
-    })?;
+    let target_image: ID2D1Image =
+      target_bitmap.cast().inspect_err(|_| {
+        self.failed = true;
+      })?;
 
     // SAFETY: `target_bitmap` wraps the swap chain's new back buffer.
     unsafe { self.d2d_context.SetTarget(&target_image) };
@@ -412,9 +452,19 @@ impl StageCanvas {
   /// Starts a frame on the back buffer.
   ///
   /// All drawing happens on the returned `StageCanvasFrame`; finish it
-  /// with `end_and_present`. Dropping the frame without finishing abandons
-  /// the drawing operations.
+  /// with `end_and_present`. Dropping the frame without finishing ends the
+  /// D2D batch (the drawn operations are submitted) without presenting.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`crate::Error::DeviceLost`] when a previous resize failed or
+  /// the GPU device was removed; returns an error when a frame is already
+  /// open.
   pub(crate) fn begin(&mut self) -> crate::Result<StageCanvasFrame<'_>> {
+    if self.failed {
+      return Err(crate::Error::DeviceLost);
+    }
+
     if self.in_frame {
       return Err(crate::Error::Platform(
         "The strip canvas already has an open frame.".to_string(),
@@ -437,7 +487,6 @@ impl StageCanvas {
   #[must_use]
   pub(crate) fn d3d_device(&self) -> StageD3DDevice {
     StageD3DDevice {
-      d3d_device: self.d3d_device.clone(),
       winrt_device: self.winrt_device.clone(),
     }
   }
@@ -446,6 +495,25 @@ impl StageCanvas {
   #[must_use]
   pub(crate) fn dpi(&self) -> f32 {
     self.dpi
+  }
+
+  /// Gets the swap chain's current buffer size, in pixels.
+  ///
+  /// Only available with the `test_utils` feature (used to verify that
+  /// `resize` actually resized the swap chain).
+  #[cfg(feature = "test_utils")]
+  #[allow(dead_code)] // Used by the smoke/test harness.
+  pub fn swap_chain_size(&self) -> crate::Result<(u32, u32)> {
+    // SAFETY: `swap_chain` is a valid swap chain and the buffer index 0
+    // always exists for a flip-sequential chain.
+    let buffer: ID3D11Texture2D = unsafe { self.swap_chain.GetBuffer(0) }?;
+
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+
+    // SAFETY: `desc` is a valid output structure.
+    unsafe { buffer.GetDesc(&raw mut desc) };
+
+    Ok((desc.Width, desc.Height))
   }
 
   /// Creates a card-sized still picture backed by its own GPU texture
@@ -478,14 +546,15 @@ impl StageCanvas {
 
     let mut texture: Option<ID3D11Texture2D> = None;
 
-    // SAFETY: Out-parameters are correctly initialized.
+    // SAFETY: The out-parameter is correctly initialized.
     unsafe {
       self.d3d_device.CreateTexture2D(
         std::ptr::from_ref(&desc),
         None,
         Some(std::ptr::from_mut(&mut texture)),
       )
-    }?;
+    }
+    .map_err(map_device_lost)?;
 
     let texture = texture.ok_or_else(|| {
       crate::Error::Platform(
@@ -499,38 +568,40 @@ impl StageCanvas {
       )
     })?;
 
-    // `TARGET` only: the still is drawn to in `copy_frame_into_still` and
-    // drawn from in `draw_picture` (`CANNOT_DRAW` would forbid the
-    // latter).
     let properties = bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET);
 
+    // SAFETY: `surface` is a valid DXGI surface and `properties` outlives
+    // the call.
     let bitmap = unsafe {
       self.d2d_context.CreateBitmapFromDxgiSurface(
         &surface,
         Some(std::ptr::from_ref(&properties)),
       )
-    }?;
+    }
+    .map_err(map_device_lost)?;
 
     Ok(PictureBitmap::new(bitmap.cast()?, Some(texture)))
   }
 
-  /// Creates a picture from an `HICON` handle (e.g. an app icon for a
+  /// Creates a picture from an icon handle (e.g. an app icon for a
   /// placeholder card).
   pub(crate) fn picture_from_icon(
     &self,
-    hicon: isize,
+    icon: &OwnedIcon,
   ) -> crate::Result<PictureBitmap> {
+    // SAFETY: An in-proc WIC factory with a valid class identifier; the
+    // strip thread has COM initialized.
     let wic_factory: IWICImagingFactory = unsafe {
-      CoCreateInstance(
-        &CLSID_WICImagingFactory,
+      windows::Win32::System::Com::CoCreateInstance(
+        &windows::Win32::Graphics::Imaging::CLSID_WICImagingFactory,
         None,
-        CLSCTX_INPROC_SERVER,
+        windows::Win32::System::Com::CLSCTX_INPROC_SERVER,
       )
     }?;
 
-    // SAFETY: `hicon` is a caller-provided icon handle.
+    // SAFETY: `icon` is a caller-provided icon handle.
     let wic_bitmap =
-      unsafe { wic_factory.CreateBitmapFromHICON(HICON(hicon)) }?;
+      unsafe { wic_factory.CreateBitmapFromHICON(HICON(icon.handle())) }?;
 
     let bitmap = unsafe {
       self.d2d_context.CreateBitmapFromWicBitmap(
@@ -544,9 +615,104 @@ impl StageCanvas {
           dpiY: 96.0,
         }),
       )
-    }?;
+    }
+    .map_err(map_device_lost)?;
 
     Ok(PictureBitmap::new(bitmap, None))
+  }
+
+  /// Renders a captured frame into a picture that borrows the frame (zero
+  /// CPU copy).
+  ///
+  /// The returned [`FramePicture`] must only be drawn while `frame` is
+  /// alive.
+  pub(crate) fn picture_from_frame<'a>(
+    &self,
+    frame: &'a super::stage_capture::CapturedFrame,
+  ) -> crate::Result<FramePicture<'a>> {
+    Ok(FramePicture::new(frame.create_bitmap(&self.d2d_context)?))
+  }
+
+  /// Fills a still picture with the contents of a captured frame, scaling
+  /// the frame to the still's size on the GPU.
+  ///
+  /// Must not be called while a frame is open (`begin`).
+  pub(crate) fn copy_frame_into_still(
+    &self,
+    frame: &super::stage_capture::CapturedFrame,
+    still: &PictureBitmap,
+  ) -> crate::Result<()> {
+    let Some(texture) = still.still_texture() else {
+      return Err(crate::Error::Platform(
+        "Cannot copy a frame into a picture that is not a still."
+          .to_string(),
+      ));
+    };
+
+    if self.in_frame {
+      return Err(crate::Error::Platform(
+        "Cannot copy a frame into a still while a canvas frame is open."
+          .to_string(),
+      ));
+    }
+
+    let mut texture_desc = D3D11_TEXTURE2D_DESC::default();
+
+    // SAFETY: `texture_desc` is a valid output structure.
+    unsafe { texture.GetDesc(&raw mut texture_desc) };
+
+    #[allow(clippy::cast_precision_loss)]
+    // Texture sizes fit well within `f32` precision.
+    let dest_rect = D2D_RECT_F {
+      left: 0.0,
+      top: 0.0,
+      right: texture_desc.Width as f32,
+      bottom: texture_desc.Height as f32,
+    };
+
+    // SAFETY: The frame stays alive for the duration of this call, and the
+    // wrapping bitmap is dropped before this function returns.
+    let frame_bitmap = frame.create_bitmap(&self.d2d_context)?;
+
+    let still_image: ID2D1Image = still.bitmap().cast().map_err(|_| {
+      crate::Error::Platform(
+        "Failed to cast the still picture for the frame copy.".to_string(),
+      )
+    })?;
+
+    let previous_target = self.target_bitmap.clone();
+
+    // SAFETY: `still_image` is a render-target-capable bitmap (still
+    // textures are created with `BIND_RENDER_TARGET`), and the original
+    // target is restored below.
+    unsafe {
+      self.d2d_context.SetTarget(&still_image);
+      self.d2d_context.BeginDraw();
+      self.d2d_context.DrawBitmap(
+        frame_bitmap.bitmap(),
+        Some(std::ptr::from_ref(&dest_rect)),
+        1.0,
+        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        None,
+      );
+    }
+
+    let end_result = unsafe { self.d2d_context.EndDraw(None, None) };
+
+    if let Some(previous) = previous_target.as_ref() {
+      let previous_image: ID2D1Image = previous.cast().map_err(|_| {
+        crate::Error::Platform(
+          "Failed to restore the canvas target after the frame copy."
+            .to_string(),
+        )
+      })?;
+
+      // SAFETY: `previous_image` wraps the canvas back buffer.
+      unsafe { self.d2d_context.SetTarget(&previous_image) };
+    }
+
+    end_result.map_err(map_device_lost)?;
+    Ok(())
   }
 
   /// Commits `DirectComposition` state and presents the back buffer.
@@ -607,97 +773,6 @@ impl StageCanvas {
     self.text_formats.push((font_size_px, format.clone()));
     Ok(format)
   }
-
-  /// Creates a picture directly from a captured frame's GPU surface (zero
-  /// CPU copy).
-  ///
-  /// The returned picture must only be used while `frame` is alive.
-  pub(crate) fn picture_from_frame(
-    &self,
-    frame: &CapturedFrame,
-  ) -> crate::Result<PictureBitmap> {
-    frame.create_bitmap(&self.d2d_context)
-  }
-
-  /// Fills a still picture with the contents of a captured frame, scaling
-  /// the frame to the still's size on the GPU.
-  ///
-  /// Must not be called while a frame is open (`begin`).
-  pub(crate) fn copy_frame_into_still(
-    &self,
-    frame: &CapturedFrame,
-    still: &PictureBitmap,
-  ) -> crate::Result<()> {
-    let Some(texture) = still.still_texture() else {
-      return Err(crate::Error::Platform(
-        "Cannot copy a frame into a picture that is not a still."
-          .to_string(),
-      ));
-    };
-
-    if self.in_frame {
-      return Err(crate::Error::Platform(
-        "Cannot copy a frame into a still while a canvas frame is open."
-          .to_string(),
-      ));
-    }
-
-    let mut texture_desc = D3D11_TEXTURE2D_DESC::default();
-
-    // SAFETY: `texture_desc` is a valid output structure.
-    unsafe { texture.GetDesc(&raw mut texture_desc) };
-
-    // SAFETY: The frame stays alive for the duration of this call, and the
-    // wrapping bitmap is dropped before this function returns.
-    let frame_bitmap = frame.create_bitmap(&self.d2d_context)?;
-
-    let still_image: ID2D1Image = still.bitmap().cast().map_err(|_| {
-      crate::Error::Platform(
-        "Failed to cast the still picture for the frame copy.".to_string(),
-      )
-    })?;
-
-    let dest_rect = D2D_RECT_F {
-      left: 0.0,
-      top: 0.0,
-      #[allow(clippy::cast_precision_loss)] // Texture sizes fit well within `f32` precision.
-      right: texture_desc.Width as f32,
-      #[allow(clippy::cast_precision_loss)] // Texture sizes fit well within `f32` precision.
-      bottom: texture_desc.Height as f32,
-    };
-
-    // SAFETY: `still_image` is a render-target-capable bitmap (still
-    // textures are created with `BIND_RENDER_TARGET`), and the original
-    // target is restored below.
-    unsafe {
-      self.d2d_context.SetTarget(&still_image);
-      self.d2d_context.BeginDraw();
-      self.d2d_context.DrawBitmap(
-        frame_bitmap.bitmap(),
-        Some(std::ptr::from_ref(&dest_rect)),
-        1.0,
-        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-        None,
-      );
-    }
-
-    let end_result = unsafe { self.d2d_context.EndDraw(None, None) };
-
-    if let Some(previous) = self.target_bitmap.as_ref() {
-      let previous_image: ID2D1Image = previous.cast().map_err(|_| {
-        crate::Error::Platform(
-          "Failed to restore the canvas target after the frame copy."
-            .to_string(),
-        )
-      })?;
-
-      // SAFETY: `previous_image` wraps the canvas back buffer.
-      unsafe { self.d2d_context.SetTarget(&previous_image) };
-    }
-
-    end_result.map_err(map_device_lost)?;
-    Ok(())
-  }
 }
 
 impl Drop for StageCanvas {
@@ -705,14 +780,38 @@ impl Drop for StageCanvas {
     if self.in_frame {
       self.in_frame = false;
 
-      // SAFETY: Abandons the open frame so the device context is not left
-      // mid-draw when the canvas is destroyed.
+      // SAFETY: Balances the open `BeginDraw` so the batch is submitted
+      // before the context is torn down.
       unsafe {
         let _ = self.d2d_context.EndDraw(None, None);
       }
     }
 
-    // Unbind all GPU state before the device is released.
+    // Release the device context's target binding first so the swap chain
+    // buffers can be freed cleanly.
+    //
+    // SAFETY: Setting no target is valid outside a frame.
+    unsafe {
+      self.d2d_context.SetTarget(Option::<&ID2D1Image>::None);
+    }
+
+    // Unbind the composition tree from the window and apply the empty
+    // tree.
+    //
+    // SAFETY: `dcomp_visual`/`dcomp_device` are the valid objects created
+    // in `new`; clearing content and committing an empty tree is valid on
+    // an open (non-frame) composition device.
+    unsafe {
+      let _ = self
+        .dcomp_visual
+        .SetContent(Option::<&windows::core::IUnknown>::None);
+      let _ = self.dcomp_device.Commit();
+    }
+
+    // Unbind all GPU state before the device is released. The fields then
+    // drop in declaration order (see the struct): composition resources
+    // first, the D3D device last.
+    //
     // SAFETY: Clearing the immediate context's state is always valid.
     unsafe { self.d3d_context.ClearState() };
   }
@@ -753,6 +852,8 @@ impl StageCanvasFrame<'_> {
     rect: &CanvasRoundedRect,
     color: CanvasColor,
   ) -> crate::Result<()> {
+    // SAFETY: A solid color brush with no extra properties is always
+    // valid.
     let brush = unsafe {
       self
         .canvas
@@ -760,7 +861,7 @@ impl StageCanvasFrame<'_> {
         .CreateSolidColorBrush(&to_d2d_color(color), None)
     }?;
 
-    // SAFETY: Valid while a frame is open.
+    // SAFETY: Valid while a frame is open; the brush was created above.
     unsafe {
       self
         .canvas
@@ -772,8 +873,8 @@ impl StageCanvasFrame<'_> {
   }
 
   /// Draws a picture into `dest` with an optional 4x4 perspective
-  /// `transform` (e.g. the 22-degree card tilt), `opacity`, and an
-  /// optional rounded-rect `clip`.
+  /// `transform` (e.g. the 22-degree card tilt), `opacity`, an optional
+  /// rounded-rect `clip`, and an optional Gaussian `blur` sigma.
   pub(crate) fn draw_picture(
     &mut self,
     picture: &PictureBitmap,
@@ -781,6 +882,7 @@ impl StageCanvasFrame<'_> {
     transform: Option<&CanvasTransform>,
     opacity: f32,
     clip: Option<&CanvasRoundedRect>,
+    blur: Option<f32>,
   ) -> crate::Result<()> {
     // SAFETY: The clip layer is popped by its `Drop` before this function
     // returns.
@@ -788,14 +890,22 @@ impl StageCanvasFrame<'_> {
       .map(|rect| ClipLayer::push(&*self.canvas, rect))
       .transpose()?;
 
+    // A blurred picture is rendered through the Gaussian blur effect into
+    // an intermediate bitmap first (`DrawImage` cannot apply the 4x4
+    // perspective transform), then drawn like an unblurred picture.
+    let source: ID2D1Bitmap = match blur {
+      Some(sigma) => self.render_blurred(picture, sigma)?,
+      None => picture.bitmap().clone(),
+    };
+
     let transform4 = transform.map(to_d2d_matrix);
     let dest_rect = to_d2d_rect(dest);
 
-    // SAFETY: Valid while a frame is open; the picture bitmap stays alive
+    // SAFETY: Valid while a frame is open; the source bitmap stays alive
     // for the duration of the call.
     unsafe {
       self.canvas.d2d_context.DrawBitmap2(
-        picture.bitmap(),
+        &source,
         Some(std::ptr::from_ref(&dest_rect)),
         opacity,
         D2D1_INTERPOLATION_MODE_LINEAR,
@@ -807,93 +917,17 @@ impl StageCanvasFrame<'_> {
     Ok(())
   }
 
-  /// Draws single-line text inside `rect` with the system UI font
-  /// (DirectWrite applies per-run font fallback, including CJK glyphs).
-  pub(crate) fn draw_text(
-    &mut self,
-    text: &str,
-    rect: &CanvasRect,
-    font_size_px: f32,
-    color: CanvasColor,
-    alignment: CanvasTextAlign,
-  ) -> crate::Result<()> {
-    match self.canvas.text_backend {
-      TextBackend::DirectWrite => self.draw_text_direct_write(
-        text,
-        rect,
-        font_size_px,
-        color,
-        alignment,
-      ),
-      TextBackend::Gdi => draw_text_gdi(
-        &self.canvas.d2d_context,
-        text,
-        rect,
-        font_size_px,
-        color,
-        alignment,
-      ),
-    }
-  }
-
-  /// Renders text via DirectWrite.
-  fn draw_text_direct_write(
-    &mut self,
-    text: &str,
-    rect: &CanvasRect,
-    font_size_px: f32,
-    color: CanvasColor,
-    alignment: CanvasTextAlign,
-  ) -> crate::Result<()> {
-    let format = self.canvas.text_format(font_size_px)?;
-    let utf16: Vec<u16> = text.encode_utf16().collect();
-
-    let layout: IDWriteTextLayout = unsafe {
-      self.canvas.dwrite_factory.CreateTextLayout(
-        &utf16,
-        &format,
-        rect.width(),
-        rect.height(),
-      )
-    }?;
-
-    unsafe { layout.SetTextAlignment(to_dwrite_alignment(alignment))? };
-
-    let brush = unsafe {
-      self
-        .canvas
-        .d2d_context
-        .CreateSolidColorBrush(&to_d2d_color(color), None)
-    }?;
-
-    // SAFETY: Valid while a frame is open.
-    unsafe {
-      self.canvas.d2d_context.DrawTextLayout(
-        D2D_POINT_2F {
-          x: rect.left,
-          y: rect.top,
-        },
-        &layout,
-        &brush,
-        D2D1_DRAW_TEXT_OPTIONS_NONE,
-      );
-    }
-
-    Ok(())
-  }
-
-  /// Draws a picture with a Gaussian blur (e.g. for faded edge piles) at
-  /// the given offset, in physical pixels.
+  /// Renders a Gaussian-blurred copy of `picture` into an intermediate
+  /// bitmap of the picture's pixel size and returns it.
   ///
-  /// The picture is drawn at its native size; only the position can be
-  /// set.
-  pub(crate) fn draw_picture_blurred(
-    &mut self,
+  /// Must be called while a frame is open: the intermediate render
+  /// switches the device context target and restores it before returning.
+  fn render_blurred(
+    &self,
     picture: &PictureBitmap,
-    offset_x: f32,
-    offset_y: f32,
     blur_sigma: f32,
-  ) -> crate::Result<()> {
+  ) -> crate::Result<ID2D1Bitmap> {
+    // SAFETY: The Gaussian blur class identifier is a valid D2D effect.
     let effect: ID2D1Effect = unsafe {
       self
         .canvas
@@ -928,19 +962,118 @@ impl StageCanvasFrame<'_> {
         )
       })?;
 
-    let offset = D2D_POINT_2F {
-      x: offset_x,
-      y: offset_y,
-    };
+    // SAFETY: Plain pixel-size query on a valid bitmap.
+    let pixel_size = unsafe { picture.bitmap().GetPixelSize() };
 
-    // SAFETY: Valid while a frame is open.
+    // The intermediate carries `TARGET` (we render into it) but not
+    // `CANNOT_DRAW` (we draw from it afterwards).
+    let properties = bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET);
+
+    // SAFETY: `properties` describes a valid premultiplied format with the
+    // `TARGET` option; no source data is passed (pitch is unused).
+    let intermediate: ID2D1Bitmap1 = unsafe {
+      self.canvas.d2d_context.CreateBitmap2(
+        D2D_SIZE_U {
+          width: pixel_size.width,
+          height: pixel_size.height,
+        },
+        None,
+        0, // Pitch is unused without source data.
+        std::ptr::from_ref(&properties),
+      )
+    }
+    .map_err(map_device_lost)?;
+
+    let intermediate_image: ID2D1Image =
+      intermediate.cast().map_err(|_| {
+        crate::Error::Platform(
+          "Failed to cast the blur intermediate bitmap.".to_string(),
+        )
+      })?;
+
+    let previous_target = self.canvas.target_bitmap.clone();
+
+    // SAFETY: The intermediate is a render-target-capable bitmap and the
+    // original target is restored before returning.
     unsafe {
+      self.canvas.d2d_context.SetTarget(&intermediate_image);
+      self.canvas.d2d_context.Clear(Some(&D2D1_COLOR_F {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+      }));
       self.canvas.d2d_context.DrawImage(
         &output_image,
-        Some(std::ptr::from_ref(&offset)),
+        None,
         None,
         D2D1_INTERPOLATION_MODE_LINEAR,
         D2D1_COMPOSITE_MODE_SOURCE_OVER,
+      );
+
+      if let Some(previous) = previous_target.as_ref() {
+        let previous_image: ID2D1Image =
+          previous.cast().map_err(|_| {
+            crate::Error::Platform(
+              "Failed to restore the canvas target after blurring."
+                .to_string(),
+            )
+          })?;
+        self.canvas.d2d_context.SetTarget(&previous_image);
+      }
+    }
+
+    let bitmap: ID2D1Bitmap = intermediate.cast()?;
+    Ok(bitmap)
+  }
+
+  /// Draws single-line text inside `rect` with the system UI font
+  /// (DirectWrite applies per-run font fallback, including CJK glyphs).
+  pub(crate) fn draw_text(
+    &mut self,
+    text: &str,
+    rect: &CanvasRect,
+    font_size_px: f32,
+    color: CanvasColor,
+    alignment: CanvasTextAlign,
+  ) -> crate::Result<()> {
+    let format = self.canvas.text_format(font_size_px)?;
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+
+    // SAFETY: `format` is a valid text format; `utf16` is a valid UTF-16
+    // string of the given length.
+    let layout: IDWriteTextLayout = unsafe {
+      self.canvas.dwrite_factory.CreateTextLayout(
+        &utf16,
+        &format,
+        rect.width(),
+        rect.height(),
+      )
+    }?;
+
+    // SAFETY: `layout` is a valid text layout.
+    unsafe { layout.SetTextAlignment(to_dwrite_alignment(alignment))? };
+
+    // SAFETY: A solid color brush with no extra properties is always
+    // valid.
+    let brush = unsafe {
+      self
+        .canvas
+        .d2d_context
+        .CreateSolidColorBrush(&to_d2d_color(color), None)
+    }?;
+
+    // SAFETY: Valid while a frame is open; layout and brush were created
+    // above.
+    unsafe {
+      self.canvas.d2d_context.DrawTextLayout(
+        D2D_POINT_2F {
+          x: rect.left,
+          y: rect.top,
+        },
+        &layout,
+        &brush,
+        D2D1_DRAW_TEXT_OPTIONS_NONE,
       );
     }
 
@@ -966,8 +1099,8 @@ impl Drop for StageCanvasFrame<'_> {
     if !self.ended.get() {
       self.canvas.in_frame = false;
 
-      // SAFETY: Abandons the open frame so the device context is not left
-      // mid-draw.
+      // SAFETY: Balances the open `BeginDraw`; the drawn operations are
+      // submitted to the device context without presenting.
       unsafe {
         let _ = self.canvas.d2d_context.EndDraw(None, None);
       }
@@ -986,6 +1119,8 @@ impl<'a> ClipLayer<'a> {
     canvas: &'a StageCanvas,
     rect: &CanvasRoundedRect,
   ) -> crate::Result<Self> {
+    // SAFETY: `to_d2d_rounded_rect` always produces a valid geometry
+    // description.
     let geometry: ID2D1RoundedRectangleGeometry = unsafe {
       canvas
         .d2d_factory
@@ -1047,7 +1182,8 @@ fn create_d3d_device() -> crate::Result<(ID3D11Device, ID3D11DeviceContext)>
   let mut device: Option<ID3D11Device> = None;
   let mut context: Option<ID3D11DeviceContext> = None;
 
-  // SAFETY: Out-parameters are correctly initialized.
+  // SAFETY: The out-parameters are correctly initialized; the feature
+  // levels and flags are valid constants.
   unsafe {
     D3D11CreateDevice(
       None,
@@ -1082,6 +1218,7 @@ fn create_target_bitmap(
   context: &ID2D1DeviceContext,
   swap_chain: &IDXGISwapChain1,
 ) -> crate::Result<ID2D1Bitmap1> {
+  // SAFETY: Buffer index 0 always exists for a flip-sequential chain.
   let buffer: ID3D11Texture2D = unsafe { swap_chain.GetBuffer(0) }?;
   let surface: IDXGISurface = buffer.cast().map_err(|_| {
     crate::Error::Platform(
@@ -1101,7 +1238,8 @@ fn create_target_bitmap(
       &surface,
       Some(std::ptr::from_ref(&properties)),
     )
-  }?;
+  }
+  .map_err(map_device_lost)?;
 
   Ok(bitmap)
 }
@@ -1214,272 +1352,6 @@ fn to_dwrite_alignment(
     CanvasTextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
     CanvasTextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
   }
-}
-
-/// Picks the text backend for a new canvas.
-fn select_text_backend() -> TextBackend {
-  if is_font_cache_running() {
-    TextBackend::DirectWrite
-  } else {
-    tracing::warn!(
-      "The Windows font cache service is not running; DirectWrite glyph \
-       rendering would block. Falling back to GDI-rendered text."
-    );
-    TextBackend::Gdi
-  }
-}
-
-/// Whether the Windows font cache service is running.
-///
-/// DirectWrite glyph rendering connects to the font cache service and
-/// blocks indefinitely when the service is disabled and cannot be
-/// demand-started (seen on hardened configurations); callers should fall
-/// back to GDI text in that case.
-fn is_font_cache_running() -> bool {
-  // SAFETY: Read-only service control manager queries without side
-  // effects.
-  unsafe {
-    // If the service control manager cannot be queried, assume the default
-    // (DirectWrite) backend works.
-    let Ok(scm) = OpenSCManagerW(None, None, SC_MANAGER_CONNECT) else {
-      return true;
-    };
-
-    let service = OpenServiceW(scm, w!("FontCache"), SERVICE_QUERY_STATUS);
-
-    let Ok(service) = service else {
-      // Service not installed: DirectWrite does not require it.
-      let _ = CloseServiceHandle(scm);
-      return true;
-    };
-
-    let mut status = SERVICE_STATUS_PROCESS::default();
-    let mut bytes_needed = 0u32;
-
-    // SAFETY: `status` is a POD structure reinterpreted as its byte
-    // representation for the query, and fully initialized either way.
-    let result = QueryServiceStatusEx(
-      service,
-      SC_STATUS_PROCESS_INFO,
-      Some(std::slice::from_raw_parts_mut(
-        std::ptr::from_mut(&mut status).cast::<u8>(),
-        std::mem::size_of::<SERVICE_STATUS_PROCESS>(),
-      )),
-      &raw mut bytes_needed,
-    );
-
-    let _ = CloseServiceHandle(service);
-    let _ = CloseServiceHandle(scm);
-
-    result.is_ok() && status.dwCurrentState == SERVICE_RUNNING
-  }
-}
-
-/// Renders `text` via GDI into a cleared 32bpp DIB and returns the
-/// premultiplied BGRA pixels, their stride, and the DIB size, in pixels.
-///
-/// Fallback for machines where DirectWrite glyph rendering is unavailable
-/// (see `is_font_cache_running`): GDI renders through win32k and does not
-/// depend on the font cache service. Anti-aliased white text is drawn onto
-/// the cleared DIB, and the coverage in the red channel is converted into
-/// premultiplied alpha with the requested color and opacity.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn render_text_gdi(
-  text: &str,
-  font_size_px: f32,
-  color: CanvasColor,
-  alignment: CanvasTextAlign,
-  width_px: i32,
-  height_px: i32,
-) -> crate::Result<(Vec<u8>, u32)> {
-  // SAFETY: Scratch font released via `DeleteObject` below.
-  let font: HFONT = unsafe {
-    CreateFontW(
-      #[allow(clippy::cast_possible_wrap)] // Font sizes fit in `i32`.
-      -(font_size_px.round() as i32),
-      0,
-      0,
-      0,
-      400, // `FW_NORMAL`.
-      0,
-      0,
-      0,
-      u32::from(DEFAULT_CHARSET.0),
-      0, // `OUT_DEFAULT_PRECIS`.
-      0, // `CLIP_DEFAULT_PRECIS`.
-      u32::from(ANTIALIASED_QUALITY.0),
-      0, // `DEFAULT_PITCH | FF_DONTCARE`.
-      w!("Segoe UI"),
-    )
-  };
-
-  let mut bi = BITMAPINFO::default();
-  bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-  bi.bmiHeader.biWidth = width_px;
-  bi.bmiHeader.biHeight = -height_px; // top-down rows
-  bi.bmiHeader.biPlanes = 1;
-  bi.bmiHeader.biBitCount = 32;
-  bi.bmiHeader.biCompression = BI_RGB.0;
-
-  let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-
-  // SAFETY: `bits` receives the DIB pixel buffer, released via
-  // `DeleteObject` below.
-  let dib: HBITMAP = unsafe {
-    CreateDIBSection(
-      None,
-      std::ptr::from_ref(&bi),
-      DIB_RGB_COLORS,
-      std::ptr::from_mut(&mut bits),
-      None,
-      0,
-    )
-  }?;
-
-  if bits.is_null() {
-    // SAFETY: `dib` was created above.
-    unsafe {
-      let _ = DeleteObject(dib);
-    }
-    return Err(crate::Error::Platform(
-      "Failed to allocate the GDI text bitmap.".to_string(),
-    ));
-  }
-
-  // SAFETY: Memory DC released via `DeleteDC` below.
-  let mem_dc = unsafe { CreateCompatibleDC(None) };
-  let prev_bitmap = unsafe { SelectObject(mem_dc, HGDIOBJ(dib.0)) };
-  let prev_font = unsafe { SelectObject(mem_dc, HGDIOBJ(font.0)) };
-
-  // SAFETY: All handles are valid scratch GDI objects.
-  unsafe {
-    let _ = SetBkMode(mem_dc, TRANSPARENT);
-    // White text on the cleared (black) DIB: the rendered intensity is the
-    // glyph coverage, extracted during post-processing below.
-    let _ = SetTextColor(mem_dc, COLORREF(0x00FF_FFFF));
-
-    let mut text_rect = RECT {
-      left: 0,
-      top: 0,
-      right: width_px,
-      bottom: height_px,
-    };
-    let mut utf16: Vec<u16> = text.encode_utf16().collect();
-    let _ = DrawTextW(
-      mem_dc,
-      &mut utf16,
-      &raw mut text_rect,
-      DRAW_TEXT_FORMAT(
-        (DT_SINGLELINE.0 | DT_NOPREFIX.0)
-          | match alignment {
-            CanvasTextAlign::Left => DT_LEFT.0,
-            CanvasTextAlign::Center => DT_CENTER.0,
-            CanvasTextAlign::Right => DT_RIGHT.0,
-          },
-      ),
-    );
-    let _ = GdiFlush();
-  }
-
-  let stride = (width_px as usize * 4 + 3) & !3;
-  let mut pixels = vec![0u8; stride * height_px as usize];
-
-  // SAFETY: `bits` points at the DIB's pixel buffer of exactly
-  // `stride * height_px` bytes.
-  unsafe {
-    std::ptr::copy_nonoverlapping(
-      bits as *const u8,
-      pixels.as_mut_ptr(),
-      stride * height_px as usize,
-    );
-  }
-
-  // SAFETY: All scratch handles are released in pairs below.
-  unsafe {
-    SelectObject(mem_dc, prev_bitmap);
-    SelectObject(mem_dc, prev_font);
-    let _ = DeleteObject(font);
-    let _ = DeleteObject(dib);
-    let _ = DeleteDC(mem_dc);
-  }
-
-  // Convert the white-on-black coverage into premultiplied BGRA with the
-  // requested color and opacity; the coverage lives in the red channel
-  // (byte 2) of the BGRA DIB.
-  let color_opacity = color.a;
-  for pixel in pixels.as_chunks_mut::<4>().0 {
-    let coverage = f32::from(pixel[2]) / 255.0;
-    let alpha = color_opacity * coverage;
-    pixel[0] = (color.b * 255.0 * alpha).round() as u8;
-    pixel[1] = (color.g * 255.0 * alpha).round() as u8;
-    pixel[2] = (color.r * 255.0 * alpha).round() as u8;
-    pixel[3] = (255.0 * alpha).round() as u8;
-  }
-
-  Ok((pixels, stride as u32))
-}
-
-/// Draws `text` at `rect` by rendering it via GDI (see `render_text_gdi`)
-/// and drawing the resulting bitmap.
-fn draw_text_gdi(
-  context: &ID2D1DeviceContext,
-  text: &str,
-  rect: &CanvasRect,
-  font_size_px: f32,
-  color: CanvasColor,
-  alignment: CanvasTextAlign,
-) -> crate::Result<()> {
-  #[allow(clippy::cast_possible_truncation)] // Bitmap sizes fit in `i32`.
-  let (width_px, height_px) =
-    (rect.width().ceil() as i32, rect.height().ceil() as i32);
-  let (width_px, height_px) = (width_px.max(1), height_px.max(1));
-
-  let (pixels, stride) = render_text_gdi(
-    text,
-    font_size_px,
-    color,
-    alignment,
-    width_px,
-    height_px,
-  )?;
-
-  let properties = D2D1_BITMAP_PROPERTIES {
-    pixelFormat: D2D1_PIXEL_FORMAT {
-      format: DXGI_FORMAT_B8G8R8A8_UNORM,
-      alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-    },
-    dpiX: 96.0,
-    dpiY: 96.0,
-  };
-
-  let dest_rect = to_d2d_rect(rect);
-
-  // SAFETY: `pixels` holds `stride * height_px` premultiplied BGRA bytes;
-  // the bitmap is consumed by `DrawBitmap` before this function returns.
-  let bitmap: ID2D1Bitmap = unsafe {
-    context.CreateBitmap(
-      D2D_SIZE_U {
-        width: width_px.cast_unsigned(),
-        height: height_px.cast_unsigned(),
-      },
-      Some(pixels.as_ptr().cast()),
-      stride,
-      std::ptr::from_ref(&properties),
-    )
-  }?;
-
-  // SAFETY: Valid while a frame is open.
-  unsafe {
-    context.DrawBitmap(
-      &bitmap,
-      Some(std::ptr::from_ref(&dest_rect)),
-      1.0,
-      D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-      None,
-    );
-  }
-
-  Ok(())
 }
 
 /// Maps D3D/D2D device-removal errors to a distinguishable error.

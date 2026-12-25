@@ -42,7 +42,9 @@ pub use single_instance::*;
 #[cfg(target_os = "windows")]
 pub use stage_canvas::*;
 #[cfg(target_os = "windows")]
-pub use stage_capture::{CapturedFrame, WindowCaptureSession};
+pub use stage_capture::{
+  CapturedFrame, FramePicture, WindowCaptureSession,
+};
 #[cfg(target_os = "windows")]
 pub use stage_strip::*;
 pub use thread_bound::*;

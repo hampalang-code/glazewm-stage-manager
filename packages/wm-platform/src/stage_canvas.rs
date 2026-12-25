@@ -217,8 +217,6 @@ pub struct PictureBitmap {
 #[derive(Clone)]
 pub struct StageD3DDevice {
   /// Inner platform-specific device.
-  #[allow(dead_code)]
-  // Consumed by the capture module (`WindowCaptureSession::start`).
   pub(crate) inner: platform_impl::StageD3DDevice,
 }
 
@@ -301,6 +299,14 @@ impl StageCanvas {
     }
   }
 
+  /// Gets the swap chain's current buffer size, in pixels.
+  ///
+  /// Only available with the `test_utils` feature (resize verification).
+  #[cfg(feature = "test_utils")]
+  pub fn swap_chain_size(&self) -> crate::Result<(u32, u32)> {
+    self.inner.swap_chain_size()
+  }
+
   /// Gets the DPI value the canvas was created with.
   #[must_use]
   pub fn dpi(&self) -> f32 {
@@ -326,7 +332,7 @@ impl StageCanvas {
     })
   }
 
-  /// Creates a picture from an `HICON` handle (e.g. an app icon for a
+  /// Creates a picture from an icon handle (e.g. an app icon for a
   /// placeholder card).
   ///
   /// # Errors
@@ -334,10 +340,10 @@ impl StageCanvas {
   /// Returns an error when the icon cannot be decoded.
   pub fn picture_from_icon(
     &self,
-    hicon: isize,
+    icon: &crate::OwnedIcon,
   ) -> crate::Result<PictureBitmap> {
     Ok(PictureBitmap {
-      inner: self.inner.picture_from_icon(hicon)?,
+      inner: self.inner.picture_from_icon(&icon.inner)?,
     })
   }
 }
@@ -376,12 +382,15 @@ impl Canvas<'_> {
   }
 
   /// Draws a picture into `dest` with an optional 4x4 perspective
-  /// `transform` (e.g. a 22-degree card tilt), `opacity`, and an optional
-  /// rounded-rect `clip`.
+  /// `transform` (e.g. a 22-degree card tilt), `opacity`, an optional
+  /// rounded-rect `clip`, and an optional Gaussian `blur` sigma in
+  /// physical pixels (for blurred/faded edge piles; the transform, clip
+  /// and opacity apply to the blurred result).
   ///
   /// # Errors
   ///
-  /// Returns an error when the clip geometry cannot be created.
+  /// Returns an error when the clip geometry, blur effect, or blur
+  /// intermediate bitmap cannot be created.
   pub fn draw_picture(
     &mut self,
     picture: &PictureBitmap,
@@ -389,10 +398,16 @@ impl Canvas<'_> {
     transform: Option<&CanvasTransform>,
     opacity: f32,
     clip: Option<&CanvasRoundedRect>,
+    blur: Option<f32>,
   ) -> crate::Result<()> {
-    self
-      .inner
-      .draw_picture(&picture.inner, dest, transform, opacity, clip)
+    self.inner.draw_picture(
+      &picture.inner,
+      dest,
+      transform,
+      opacity,
+      clip,
+      blur,
+    )
   }
 
   /// Draws single-line text inside `rect` with the system UI font and the
@@ -417,30 +432,6 @@ impl Canvas<'_> {
     self
       .inner
       .draw_text(text, rect, font_size_px, color, alignment)
-  }
-
-  /// Draws a picture with a Gaussian blur at the given offset, in physical
-  /// pixels.
-  ///
-  /// The picture is drawn at its native size; only the position can be
-  /// set. Useful for blurred/faded edge piles.
-  ///
-  /// # Errors
-  ///
-  /// Returns an error when the blur effect cannot be created.
-  pub fn draw_picture_blurred(
-    &mut self,
-    picture: &PictureBitmap,
-    offset_x: f32,
-    offset_y: f32,
-    blur_sigma: f32,
-  ) -> crate::Result<()> {
-    self.inner.draw_picture_blurred(
-      &picture.inner,
-      offset_x,
-      offset_y,
-      blur_sigma,
-    )
   }
 
   /// Ends the frame, commits the composition tree, and presents the back

@@ -61,7 +61,11 @@ pub enum StripInput {
 /// This type is only available on Windows.
 pub struct StripComInit {
   /// Inner platform-specific COM initialization.
+  /// Marks the guard as not `Send`: `CoUninitialize` must run on the
+  /// thread that called `CoInitializeEx`.
   _inner: platform_impl::ComMta,
+  /// Marker to ensure not `Send`.
+  _marker: std::marker::PhantomData<*const ()>,
 }
 
 impl StripComInit {
@@ -69,6 +73,7 @@ impl StripComInit {
   pub fn new() -> crate::Result<Self> {
     Ok(Self {
       _inner: platform_impl::ComMta::new()?,
+      _marker: std::marker::PhantomData,
     })
   }
 }
@@ -162,4 +167,67 @@ impl StripWindow {
   pub fn take_input(&self) -> Vec<StripInput> {
     self.inner.take_input()
   }
+}
+
+/// Waits until the next Desktop Window Manager composition refresh.
+///
+/// Thin wrapper over `DwmFlush` for the runtime's frame pacing while
+/// animating; blocks the calling thread until the next vblank-aligned
+/// DWM update.
+///
+/// Must NOT be called on the WM's main event-loop thread (it would
+/// stall message pumping there); call it on the strip thread.
+///
+/// # Platform-specific
+///
+/// This function is only available on Windows.
+pub fn wait_for_vsync() -> crate::Result<()> {
+  platform_impl::wait_for_vsync()
+}
+
+/// An `HICON` handle with ownership tracked.
+///
+/// Icons obtained from the shell are owned by the `OwnedIcon` and the
+/// underlying icon is destroyed on drop; icons obtained from a window or
+/// its window class are borrowed by the handle and are NOT destroyed on
+/// drop (the owning window/class keeps them alive). Create the
+/// `PictureBitmap` from the icon promptly: a borrowed handle may be
+/// destroyed by the owning application at any time.
+///
+/// `Send`/`Sync`: `HICON` is a process-wide handle usable from any
+/// thread.
+///
+/// # Platform-specific
+///
+/// This type is only available on Windows.
+pub struct OwnedIcon {
+  /// Inner platform-specific icon handle.
+  pub(crate) inner: platform_impl::OwnedIcon,
+}
+
+/// Gets an `HICON` for a top-level window, for placeholder rendering
+/// (icon + title cards).
+///
+/// Resolution order: the window's big icon (`WM_GETICON` + `ICON_BIG`),
+/// its small icon (`ICON_SMALL2`), the class icon
+/// (`GetClassLongPtrW(GCLP_HICON)`), then the owning process's
+/// executable icon (`SHGetFileInfoW`). Window/class icons are borrowed;
+/// shell-derived icons are owned and destroyed on drop, so repeated
+/// calls for the same window never leak handles.
+///
+/// `WM_GETICON` is sent with a hung-window timeout, so a blocked target
+/// window can never stall the strip thread.
+///
+/// # Errors
+///
+/// Returns an error when the window has no icon and its executable icon
+/// cannot be resolved.
+///
+/// # Platform-specific
+///
+/// This function is only available on Windows.
+pub fn window_icon(hwnd: isize) -> crate::Result<OwnedIcon> {
+  Ok(OwnedIcon {
+    inner: platform_impl::window_icon(hwnd)?,
+  })
 }
