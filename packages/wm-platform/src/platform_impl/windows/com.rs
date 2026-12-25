@@ -6,6 +6,7 @@ use windows::{
     System::Com::{
       CoCreateInstance, CoInitializeEx, CoUninitialize, IServiceProvider,
       CLSCTX_ALL, CLSCTX_SERVER, COINIT_APARTMENTTHREADED,
+      COINIT_MULTITHREADED,
     },
     UI::Shell::{ITaskbarList2, TaskbarList},
   },
@@ -140,6 +141,48 @@ impl Drop for ComInit {
     drop(self.service_provider.take());
 
     unsafe { CoUninitialize() };
+  }
+}
+
+/// Initializes COM on the current thread with the multithreaded apartment
+/// (MTA) model.
+///
+/// Unlike [`ComInit`] (apartment-threaded, bound to the main event loop
+/// thread), this helper is meant for dedicated worker threads such as the
+/// stage strip thread: an MTA never requires message pumping, so blocking
+/// waits (`MsgWaitForMultipleObjectsEx`) and Windows Graphics Capture's
+/// free-threaded frame pools work without an STA pump. `WinRT` activation
+/// (e.g. the WGC factory) requires an initialized apartment, which this
+/// provides for the strip thread.
+///
+/// Fails with `RPC_E_CHANGED_MODE` if the thread is already initialized
+/// with the conflicting apartment model.
+pub(crate) struct ComMta {
+  /// Whether `CoInitializeEx` needs to be balanced by `CoUninitialize`.
+  initialized: bool,
+}
+
+impl ComMta {
+  /// Initializes COM (MTA) on the current thread.
+  pub(crate) fn new() -> crate::Result<Self> {
+    // SAFETY: Standard per-thread COM initialization; no invalid
+    // arguments.
+    match unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) } {
+      Ok(()) => Ok(Self { initialized: true }),
+      // `S_FALSE` means already initialized with the same model on this
+      // thread; `CoUninitialize` must still be called to balance it.
+      Err(err) if err.code().0 == 1 => Ok(Self { initialized: true }),
+      Err(err) => Err(crate::Error::Windows(err)),
+    }
+  }
+}
+
+impl Drop for ComMta {
+  fn drop(&mut self) {
+    if self.initialized {
+      // SAFETY: Balances the successful `CoInitializeEx` from `new`.
+      unsafe { CoUninitialize() };
+    }
   }
 }
 

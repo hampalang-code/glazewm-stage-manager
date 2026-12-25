@@ -13,6 +13,10 @@ mod mouse_listener;
 mod native_window;
 mod platform_event;
 mod platform_impl;
+#[cfg(target_os = "windows")]
+mod stage_canvas;
+#[cfg(target_os = "windows")]
+mod stage_strip;
 mod thread_bound;
 mod window_listener;
 
@@ -25,6 +29,10 @@ pub use models::*;
 pub use mouse_listener::*;
 pub use native_window::*;
 pub use platform_event::*;
+#[cfg(target_os = "windows")]
+pub use stage_canvas::*;
+#[cfg(target_os = "windows")]
+pub use stage_strip::*;
 pub use thread_bound::*;
 pub use window_listener::*;
 

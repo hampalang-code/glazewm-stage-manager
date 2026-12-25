@@ -74,6 +74,10 @@ pub enum Error {
 
   #[error("Keybinding is empty")]
   InvalidKeybinding,
+
+  #[error("GPU device lost; the context must be recreated")]
+  #[cfg(target_os = "windows")]
+  DeviceLost,
 }
 
 #[derive(Debug, thiserror::Error)]
