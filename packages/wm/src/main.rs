@@ -39,6 +39,7 @@ mod events;
 mod ipc_server;
 mod models;
 mod pending_sync;
+mod stage_manager;
 mod sys_tray;
 mod traits;
 mod user_config;

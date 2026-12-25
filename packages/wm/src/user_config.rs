@@ -28,7 +28,8 @@ pub struct UserConfig {
 
   /// Hashmap of window rule event types (e.g. `WindowRuleEvent::Manage`)
   /// and the corresponding window rules of that type.
-  window_rules_by_event: HashMap<WindowRuleEvent, Vec<WindowRuleConfig>>,
+  pub(crate) window_rules_by_event:
+    HashMap<WindowRuleEvent, Vec<WindowRuleConfig>>,
 }
 
 impl UserConfig {
@@ -376,5 +377,96 @@ impl UserConfig {
         true
       }
     })
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use wm_common::{ParsedConfig, StripSide};
+
+  #[test]
+  fn stage_manager_section_defaults_when_missing() {
+    let config = serde_yaml::from_str::<ParsedConfig>("{}").unwrap();
+
+    let stage_manager = config.stage_manager;
+    assert!(!stage_manager.enabled);
+    assert_eq!(stage_manager.side, StripSide::Left);
+    assert_eq!(stage_manager.card_width, 176);
+    assert_eq!(stage_manager.max_cards, None);
+  }
+
+  #[test]
+  fn stage_manager_section_parses_explicit_values() {
+    let config = serde_yaml::from_str::<ParsedConfig>(
+      "stage_manager: { enabled: true, side: right, card_width: 300, max_cards: 4 }",
+    )
+    .unwrap();
+
+    let stage_manager = config.stage_manager;
+    assert!(stage_manager.enabled);
+    assert_eq!(stage_manager.side, StripSide::Right);
+    assert_eq!(stage_manager.card_width, 300);
+    assert_eq!(stage_manager.max_cards, Some(4));
+  }
+
+  #[test]
+  fn stage_manager_card_width_out_of_range_is_rejected() {
+    let below = serde_yaml::from_str::<ParsedConfig>(
+      "stage_manager: { card_width: 63 }",
+    )
+    .unwrap_err()
+    .to_string();
+
+    let above = serde_yaml::from_str::<ParsedConfig>(
+      "stage_manager: { card_width: 1025 }",
+    )
+    .unwrap_err()
+    .to_string();
+
+    for error in [below, above] {
+      assert!(error.contains("card_width"));
+      assert!(error.contains("64"));
+      assert!(error.contains("1024"));
+    }
+  }
+
+  #[test]
+  fn stage_manager_max_cards_out_of_range_is_rejected() {
+    let zero = serde_yaml::from_str::<ParsedConfig>(
+      "stage_manager: { max_cards: 0 }",
+    )
+    .unwrap_err()
+    .to_string();
+
+    let twenty_one = serde_yaml::from_str::<ParsedConfig>(
+      "stage_manager: { max_cards: 21 }",
+    )
+    .unwrap_err()
+    .to_string();
+
+    for error in [zero, twenty_one] {
+      assert!(error.contains("max_cards"));
+      assert!(error.contains('1'));
+      assert!(error.contains("20"));
+    }
+  }
+
+  #[test]
+  fn stage_manager_validation_boundaries_are_accepted() {
+    let config = serde_yaml::from_str::<ParsedConfig>(
+      "stage_manager: { card_width: 64, max_cards: 1 }",
+    )
+    .unwrap();
+
+    assert_eq!(config.stage_manager.card_width, 64);
+    assert_eq!(config.stage_manager.max_cards, Some(1));
+
+    let config = serde_yaml::from_str::<ParsedConfig>(
+      "stage_manager: { card_width: 1024, max_cards: 20 }",
+    )
+    .unwrap();
+
+    assert_eq!(config.stage_manager.card_width, 1024);
+    assert_eq!(config.stage_manager.max_cards, Some(20));
   }
 }

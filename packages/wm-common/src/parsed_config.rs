@@ -13,10 +13,51 @@ pub struct ParsedConfig {
   pub gaps: GapsConfig,
   pub general: GeneralConfig,
   pub keybindings: Vec<KeybindingConfig>,
+  pub stage_manager: StageManagerConfig,
   pub window_behavior: WindowBehaviorConfig,
   pub window_effects: WindowEffectsConfig,
   pub window_rules: Vec<WindowRuleConfig>,
   pub workspaces: Vec<WorkspaceConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, rename_all(serialize = "camelCase"))]
+pub struct StageManagerConfig {
+  /// Whether the stage manager side strip is enabled.
+  pub enabled: bool,
+
+  /// Side of the screen that the strip is docked to.
+  pub side: StripSide,
+
+  /// Width of a pile card in logical pixels.
+  #[serde(deserialize_with = "deserialize_card_width")]
+  pub card_width: u32,
+
+  /// Maximum number of piles shown in the strip at once. Defaults to as
+  /// many piles as fit on the monitor.
+  #[serde(deserialize_with = "deserialize_max_cards")]
+  pub max_cards: Option<u32>,
+}
+
+impl Default for StageManagerConfig {
+  fn default() -> Self {
+    StageManagerConfig {
+      enabled: false,
+      side: StripSide::default(),
+      card_width: 176,
+      max_cards: None,
+    }
+  }
+}
+
+#[derive(
+  Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum StripSide {
+  #[default]
+  Left,
+  Right,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -470,5 +511,94 @@ where
   #[cfg(not(target_os = "macos"))]
   {
     Ok(method)
+  }
+}
+
+/// Helper function for deserializing [`StageManagerConfig.card_width`].
+///
+/// Validates that the width is between 64 and 1024 logical pixels.
+fn deserialize_card_width<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+  D: serde::de::Deserializer<'de>,
+{
+  const MIN_CARD_WIDTH: u32 = 64;
+  const MAX_CARD_WIDTH: u32 = 1024;
+
+  let card_width = u32::deserialize(deserializer)?;
+
+  if (MIN_CARD_WIDTH..=MAX_CARD_WIDTH).contains(&card_width) {
+    Ok(card_width)
+  } else {
+    Err(serde::de::Error::custom(format!(
+      "invalid value for `stage_manager.card_width`: expected a value between {MIN_CARD_WIDTH} and {MAX_CARD_WIDTH}."
+    )))
+  }
+}
+
+/// Helper function for deserializing [`StageManagerConfig.max_cards`].
+///
+/// Validates that the count is between 1 and 20 when present.
+fn deserialize_max_cards<'de, D>(
+  deserializer: D,
+) -> Result<Option<u32>, D::Error>
+where
+  D: serde::de::Deserializer<'de>,
+{
+  const MIN_MAX_CARDS: u32 = 1;
+  const MAX_MAX_CARDS: u32 = 20;
+
+  let max_cards = Option::<u32>::deserialize(deserializer)?;
+
+  if let Some(max_cards) = max_cards {
+    if !(MIN_MAX_CARDS..=MAX_MAX_CARDS).contains(&max_cards) {
+      return Err(serde::de::Error::custom(format!(
+        "invalid value for `stage_manager.max_cards`: expected a value between {MIN_MAX_CARDS} and {MAX_MAX_CARDS}."
+      )));
+    }
+  }
+
+  Ok(max_cards)
+}
+
+impl StageManagerConfig {
+  /// User-facing warning for an incompatible hide method.
+  ///
+  /// Window pictures in the stage manager strip require windows to be
+  /// cloaked; hidden windows (via `general.hide_method`) cannot be
+  /// captured. Returns `Some` with the warning message only when the
+  /// stage manager is enabled and the hide method is not
+  /// [`HideMethod::Cloak`].
+  #[must_use]
+  pub fn hide_method_warning(
+    &self,
+    hide_method: &HideMethod,
+  ) -> Option<String> {
+    if self.enabled && *hide_method != HideMethod::Cloak {
+      Some(String::from(
+        "Stage Manager window pictures require `general.hide_method: 'cloak'`.",
+      ))
+    } else {
+      None
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{HideMethod, StageManagerConfig};
+
+  #[test]
+  fn hide_method_warning_depends_on_enabled_and_hide_method() {
+    let enabled = StageManagerConfig {
+      enabled: true,
+      ..StageManagerConfig::default()
+    };
+
+    let warning = enabled.hide_method_warning(&HideMethod::Hide);
+    assert!(warning.is_some_and(|message| message.contains("cloak")));
+
+    let disabled = StageManagerConfig::default();
+    assert!(disabled.hide_method_warning(&HideMethod::Hide).is_none());
+    assert!(enabled.hide_method_warning(&HideMethod::Cloak).is_none());
   }
 }

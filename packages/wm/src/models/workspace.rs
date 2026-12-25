@@ -111,12 +111,11 @@ impl Workspace {
       1.
     };
 
-    // Get the delta between the monitor's bounds and its working area.
+    // Get the delta between the monitor's bounds and its working area
+    // minus any stage manager strip reservation.
     let monitor_bounds = monitor.native_properties().bounds;
-    let working_area_delta = monitor
-      .native_properties()
-      .working_area
-      .delta(&monitor_bounds);
+    let working_area_delta =
+      monitor.reserved_working_area().delta(&monitor_bounds);
 
     Ok(
       monitor_bounds
