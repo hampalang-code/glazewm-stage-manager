@@ -23,10 +23,15 @@ pub fn platform_sync(
   config: &UserConfig,
 ) -> anyhow::Result<()> {
   // Sync the stage manager first, so the strip reservations apply to the
-  // rects computed below.
-  state
+  // rects computed below. A changed reservation re-lays out every window.
+  if state
     .stage_manager
-    .sync(&state.root_container, &config.value.stage_manager);
+    .sync(&state.root_container, &config.value.stage_manager)
+  {
+    state
+      .pending_sync
+      .queue_container_to_redraw(state.root_container.clone());
+  }
 
   let focused_container =
     state.focused_container().context("No focused container.")?;

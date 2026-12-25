@@ -118,9 +118,8 @@ struct MonitorStripThread {
   /// overlay window exists.
   waker: Arc<OnceLock<StripWaker>>,
 
-  /// Join handle of the thread; `None` if the thread could not be
-  /// spawned.
-  join: Option<JoinHandle<()>>,
+  /// Join handle of the thread.
+  join: JoinHandle<()>,
 }
 
 impl MonitorStripThread {
@@ -138,23 +137,27 @@ impl MonitorStripThread {
     }
   }
 
+  /// Whether the thread has exited.
+  fn is_finished(&self) -> bool {
+    self.join.is_finished()
+  }
+
   /// Sends `Shutdown`, wakes the thread, and joins it until `deadline`.
   ///
   /// A thread that did not finish by then is logged and left to exit on
   /// its own instead of blocking the WM thread.
-  fn stop(&mut self, deadline: Instant) {
+  fn stop(self, deadline: Instant) {
     self.send(StripCommand::Shutdown);
 
-    let Some(join) = self.join.take() else {
-      return;
-    };
+    let Self {
+      device_name, join, ..
+    } = self;
 
     while !join.is_finished() {
       if Instant::now() >= deadline {
         warn!(
-          "Stage strip thread for monitor {} did not stop in time; \
-           leaving it to exit on its own.",
-          self.device_name
+          "Stage strip thread for monitor {device_name} did not stop in \
+           time; leaving it to exit on its own."
         );
         return;
       }
@@ -164,8 +167,7 @@ impl MonitorStripThread {
 
     if let Err(panic) = join.join() {
       warn!(
-        "Stage strip thread for monitor {} panicked: {panic:?}",
-        self.device_name
+        "Stage strip thread for monitor {device_name} panicked: {panic:?}"
       );
     }
   }
@@ -175,7 +177,9 @@ impl MonitorStripThread {
 ///
 /// Threads are keyed by monitor device name: a thread starts when a
 /// monitor appears in a snapshot and stops when the monitor disappears.
-/// Unchanged snapshots are not forwarded.
+/// Unchanged snapshots are not forwarded. A monitor whose thread failed
+/// to start or exited on its own gets no strip until the config is
+/// reloaded.
 pub(super) struct StageRuntime {
   /// Config the strips were started with.
   config: StageManagerConfig,
@@ -185,6 +189,9 @@ pub(super) struct StageRuntime {
 
   /// Last snapshot forwarded per monitor.
   last: HashMap<String, MonitorStrip>,
+
+  /// Monitors whose strip thread could not start or exited on its own.
+  failed: HashSet<String>,
 
   /// Sender cloned into every strip thread for reporting intents.
   intent_tx: UnboundedSender<StageIntent>,
@@ -202,6 +209,7 @@ impl StageRuntime {
       config,
       strips: Vec::new(),
       last: HashMap::new(),
+      failed: HashSet::new(),
       intent_tx,
     }
   }
@@ -211,15 +219,26 @@ impl StageRuntime {
     &self.config
   }
 
+  /// Whether the strip of the monitor with the given device name failed
+  /// and is disabled.
+  pub(super) fn has_failed(&self, device_name: &str) -> bool {
+    self.failed.contains(device_name)
+  }
+
   /// Reconciles the strip threads with a new snapshot.
   ///
   /// Threads of monitors that disappeared are stopped (joined with a
   /// bounded wait); new monitors get a thread; unchanged monitor strips
   /// are not forwarded.
-  pub(super) fn update(&mut self, snapshot: StageSnapshot) {
-    self.stop_removed_threads(&snapshot);
+  pub(super) fn update(&mut self, snapshot: &StageSnapshot) {
+    self.reap_dead_threads();
+    self.stop_removed_threads(snapshot);
 
-    for strip in snapshot.monitors {
+    for strip in &snapshot.monitors {
+      if self.failed.contains(&strip.device_name) {
+        continue;
+      }
+
       let existing = self
         .strips
         .iter()
@@ -227,22 +246,53 @@ impl StageRuntime {
 
       match existing {
         Some(index) => {
-          if self.last.get(&strip.device_name) == Some(&strip) {
+          if self.last.get(&strip.device_name) == Some(strip) {
             continue;
           }
 
           self.strips[index].send(StripCommand::Snapshot(strip.clone()));
-          self.last.insert(strip.device_name.clone(), strip);
+          self.last.insert(strip.device_name.clone(), strip.clone());
         }
-        None => self.spawn(strip),
+        None => self.spawn(strip.clone()),
       }
     }
   }
 
-  /// Starts the strip thread of a monitor with its first snapshot.
+  /// Forgets the strip threads that exited on their own (a failed start
+  /// or a panic) and disables the strip of their monitor, so the monitor
+  /// gets its full working area back instead of a reserved but empty
+  /// strip.
+  ///
+  /// The thread logs why it exited before returning; this only records
+  /// the consequence once.
+  fn reap_dead_threads(&mut self) {
+    let mut index = 0;
+
+    while let Some(thread) = self.strips.get(index) {
+      let is_dead = thread.is_finished();
+
+      if !is_dead {
+        index += 1;
+        continue;
+      }
+
+      let thread = self.strips.swap_remove(index);
+      self.last.remove(&thread.device_name);
+
+      error!(
+        "The stage strip for monitor {} is gone; the monitor has no \
+         strip until the config is reloaded.",
+        thread.device_name
+      );
+
+      self.failed.insert(thread.device_name);
+    }
+  }
+
+  /// Starts the strip thread of a monitor with its first snapshot. A
+  /// monitor whose thread cannot be spawned is disabled.
   fn spawn(&mut self, strip: MonitorStrip) {
     let device_name = strip.device_name.clone();
-    let last = strip.clone();
     info!("Starting stage strip for monitor {device_name}.");
 
     let (tx, cmd_rx) = mpsc::channel();
@@ -250,21 +300,35 @@ impl StageRuntime {
     let intent_tx = self.intent_tx.clone();
     let thread_waker = Arc::clone(&waker);
     let config = self.config.clone();
+    let initial = strip.clone();
 
-    let join = thread::Builder::new()
+    let spawned = thread::Builder::new()
       .name("stage-strip".to_string())
       .spawn(move || {
-        run_strip_thread(config, strip, &cmd_rx, &intent_tx, thread_waker);
-      })
-      .map_err(|err| {
+        run_strip_thread(
+          config,
+          initial,
+          &cmd_rx,
+          &intent_tx,
+          thread_waker,
+        );
+      });
+
+    let join = match spawned {
+      Ok(join) => join,
+      Err(err) => {
         warn!(
           "Failed to spawn the stage strip thread for monitor \
-           {device_name}: {err}"
+           {device_name}: {err}. The monitor has no strip until the \
+           config is reloaded."
         );
-      })
-      .ok();
 
-    self.last.insert(device_name.clone(), last);
+        self.failed.insert(device_name);
+        return;
+      }
+    };
+
+    self.last.insert(device_name.clone(), strip);
     self.strips.push(MonitorStripThread {
       device_name,
       tx,
@@ -288,7 +352,7 @@ impl StageRuntime {
         continue;
       }
 
-      let mut thread = self.strips.swap_remove(index);
+      let thread = self.strips.swap_remove(index);
       info!(
         "Stopping stage strip for removed monitor {}.",
         thread.device_name
@@ -326,12 +390,10 @@ impl StageRuntime {
   pub(super) fn shutdown(mut self) {
     let deadline = Instant::now() + SHUTDOWN_BUDGET;
 
-    for thread in &mut self.strips {
+    // The threads are stopped (or leaked); `Drop` must not signal again.
+    for thread in self.strips.drain(..) {
       thread.stop(deadline);
     }
-
-    // The threads are stopped (or leaked); `Drop` must not signal again.
-    self.strips.clear();
   }
 }
 
@@ -1269,8 +1331,6 @@ impl StripState {
   }
 }
 
-/// Schedules the next capture attempt of a window after a failure,
-/// doubling the backoff of the previous failure (capped).
 /// Schedules the next capture attempt of a window after a failure,
 /// doubling the backoff of the previous failure (capped).
 fn schedule_retry(backoff: &mut HashMap<Uuid, Retry>, window_id: Uuid) {

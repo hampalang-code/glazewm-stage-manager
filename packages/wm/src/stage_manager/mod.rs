@@ -15,7 +15,7 @@ use wm_platform::stage_capture;
 use wm_platform::Point;
 
 use crate::{
-  models::RootContainer,
+  models::{Monitor, RootContainer},
   stage_manager::{
     intent::StageIntent,
     snapshot::{build_snapshot, ActivationHistory, StageSnapshot},
@@ -87,7 +87,11 @@ impl StageManager {
     self.activation_history.record(workspace_id);
   }
 
-  /// Activation history of workspaces, used when building snapshots.
+  /// Activation history of workspaces, as used when building snapshots.
+  ///
+  /// Only for tests that build snapshots directly; the runtime is fed
+  /// through [`StageManager::sync`].
+  #[cfg(test)]
   pub fn activation_history(&self) -> &ActivationHistory {
     &self.activation_history
   }
@@ -170,8 +174,11 @@ impl StageManager {
   /// Call before any layout is computed (e.g. as the first statement of
   /// `platform_sync`) so the reservations affect the rects computed from
   /// the same tree state. Monitors with a visible strip reserve the strip
-  /// width; all other monitors, and all monitors while no strip runs,
-  /// are unreserved so the layout gets the full working area.
+  /// width; all other monitors (hidden strip, failed strip, no strip at
+  /// all) are unreserved so the layout gets the full working area.
+  ///
+  /// Returns whether any monitor's reserved working area changed, in
+  /// which case every window has to be laid out again.
   ///
   /// Workspaces that no longer exist are pruned from the activation
   /// history.
@@ -180,7 +187,7 @@ impl StageManager {
     root: &RootContainer,
     #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
     config: &StageManagerConfig,
-  ) {
+  ) -> bool {
     let live_workspace_ids = root
       .descendants()
       .filter_map(|container| {
@@ -192,31 +199,20 @@ impl StageManager {
 
     #[cfg(target_os = "windows")]
     {
-      let snapshot =
-        build_snapshot(root, self.activation_history(), config);
-      self.sync_runtime(root, snapshot, config);
+      let history = &self.activation_history;
+
+      let Some(runtime) = &mut self.runtime else {
+        return clear_reservations(root);
+      };
+
+      let snapshot = build_snapshot(root, history, config);
+      runtime.update(&snapshot);
+
+      apply_reservations(root, &snapshot, config, runtime)
     }
 
     #[cfg(not(target_os = "windows"))]
-    clear_reservations(root);
-  }
-
-  /// Forwards the snapshot to the strip runtime and applies the
-  /// reservations derived from it; clears all reservations when no
-  /// runtime is running.
-  #[cfg(target_os = "windows")]
-  fn sync_runtime(
-    &mut self,
-    root: &RootContainer,
-    snapshot: StageSnapshot,
-    config: &StageManagerConfig,
-  ) {
-    if let Some(runtime) = &mut self.runtime {
-      apply_reservations(root, &snapshot, config);
-      runtime.update(snapshot);
-    } else {
-      clear_reservations(root);
-    }
+    clear_reservations(root)
   }
 
   /// Hides the strips while the WM is paused and shows them again on
@@ -268,35 +264,66 @@ impl StageManager {
 }
 
 /// Reserves the strip width on every monitor with a visible strip in the
-/// snapshot, and clears the reservation of all other monitors.
+/// snapshot, and clears the reservation of all other monitors. Monitors
+/// whose strip failed are never reserved.
+///
+/// Returns whether any monitor's reserved working area changed.
 #[cfg(target_os = "windows")]
 fn apply_reservations(
   root: &RootContainer,
   snapshot: &StageSnapshot,
   config: &StageManagerConfig,
-) {
+  runtime: &runtime::StageRuntime,
+) -> bool {
+  let mut changed = false;
+
   for monitor in root.monitors() {
     let device_name = monitor.native_properties().device_name;
 
-    let reservation = snapshot
-      .monitors
-      .iter()
-      .find(|strip| strip.device_name == device_name)
+    let reservation = (!runtime.has_failed(&device_name))
+      .then(|| {
+        snapshot
+          .monitors
+          .iter()
+          .find(|strip| strip.device_name == device_name)
+      })
+      .flatten()
       .filter(|strip| strip.is_visible)
       .map(|strip| StripReservation {
         side: config.side,
         width: reserved_width(config, strip.scale_factor),
       });
 
-    monitor.set_strip_reservation(reservation);
+    changed |= set_reservation(&monitor, reservation);
   }
+
+  changed
 }
 
 /// Clears the strip reservation of every monitor.
-fn clear_reservations(root: &RootContainer) {
+///
+/// Returns whether any monitor's reserved working area changed.
+fn clear_reservations(root: &RootContainer) -> bool {
+  let mut changed = false;
+
   for monitor in root.monitors() {
-    monitor.set_strip_reservation(None);
+    changed |= set_reservation(&monitor, None);
   }
+
+  changed
+}
+
+/// Sets the reservation of a monitor; returns whether its reserved
+/// working area changed.
+fn set_reservation(
+  monitor: &Monitor,
+  reservation: Option<StripReservation>,
+) -> bool {
+  let before = monitor.reserved_working_area();
+
+  monitor.set_strip_reservation(reservation);
+
+  before != monitor.reserved_working_area()
 }
 
 /// Visual constants of the stage manager strip, all in logical pixels and
