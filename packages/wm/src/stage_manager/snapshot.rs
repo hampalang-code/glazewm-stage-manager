@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use uuid::Uuid;
 use wm_common::StageManagerConfig;
 use wm_platform::{Rect, WindowId};
@@ -29,6 +31,17 @@ impl ActivationHistory {
   pub fn record(&mut self, workspace_id: Uuid) {
     self.workspace_ids.retain(|id| *id != workspace_id);
     self.workspace_ids.insert(0, workspace_id);
+  }
+
+  /// Forgets workspaces that are not in `live_workspace_ids`, so the
+  /// history does not grow forever as workspaces are destroyed.
+  pub fn prune(
+    &mut self,
+    live_workspace_ids: impl IntoIterator<Item = Uuid>,
+  ) {
+    let live: HashSet<Uuid> = live_workspace_ids.into_iter().collect();
+
+    self.workspace_ids.retain(|id| live.contains(id));
   }
 
   /// Position of the workspace in the activation history.

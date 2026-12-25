@@ -14,7 +14,7 @@ use std::io::IsTerminal;
 use std::{env, path::PathBuf, process, time::Duration};
 
 use anyhow::{Context, Error};
-use tokio::{process::Command, signal};
+use tokio::{process::Command, signal, sync::mpsc};
 use tracing::Level;
 use tracing_subscriber::{
   fmt::{self, writer::MakeWriterExt},
@@ -30,8 +30,8 @@ use wm_platform::{
 };
 
 use crate::{
-  ipc_server::IpcServer, sys_tray::SystemTray, user_config::UserConfig,
-  wm::WindowManager,
+  ipc_server::IpcServer, stage_manager::intent::StageIntent,
+  sys_tray::SystemTray, user_config::UserConfig, wm::WindowManager,
 };
 
 mod commands;
@@ -144,6 +144,10 @@ async fn start_wm(
   let mut tray = SystemTray::new(&config.path, dispatcher.clone())?;
 
   let mut wm = WindowManager::new(&mut config, dispatcher.clone())?;
+
+  // Intents emitted by the stage manager strips (e.g. focusing a pile's
+  // workspace) are processed like tray commands.
+  let mut stage_intent_rx = wm.state.stage_manager.take_intent_rx();
 
   let mut ipc_server = IpcServer::start().await?;
 
@@ -295,6 +299,14 @@ async fn start_wm(
           &mut config,
         ).map(|_| ())
       },
+      Some(intent) = recv_stage_intent(&mut stage_intent_rx) => {
+        tracing::debug!("Received stage manager intent: {:?}", intent);
+
+        let (command, subject_container_id) = intent.to_command();
+
+        wm.process_commands(&vec![command], subject_container_id, &mut config)
+          .map(|_| ())
+      },
     };
 
     if let Err(err) = res {
@@ -307,6 +319,20 @@ async fn start_wm(
   wm.cleanup(&mut config, &mut ipc_server);
 
   Ok(())
+}
+
+/// Receives the next stage manager intent, or waits forever when there
+/// is no receiver (it is handed out exactly once).
+///
+/// On platforms without strip runtime the receiver exists but never
+/// fires, so the select arm simply stays pending.
+async fn recv_stage_intent(
+  intent_rx: &mut Option<mpsc::UnboundedReceiver<StageIntent>>,
+) -> Option<StageIntent> {
+  match intent_rx {
+    Some(intent_rx) => intent_rx.recv().await,
+    None => std::future::pending().await,
+  }
 }
 
 /// Initialize logging with the specified verbosity level.

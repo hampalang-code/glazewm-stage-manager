@@ -27,6 +27,9 @@ pub fn reload_config(
   // Re-evaluate user config file and set its values in state.
   config.reload()?;
 
+  // Reconcile the stage manager strips with the reloaded config.
+  state.stage_manager.apply_config(&config.value);
+
   // Re-run window rules on all active windows.
   for window in state.windows() {
     window.set_done_window_rules(Vec::new());

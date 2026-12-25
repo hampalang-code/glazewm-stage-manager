@@ -7,6 +7,10 @@ pub fn toggle_pause(state: &mut WmState) {
   let is_paused = !state.is_paused;
   state.is_paused = is_paused;
 
+  // The stage manager strip hides while paused; its reservations are
+  // kept.
+  state.stage_manager.set_paused(is_paused);
+
   // Redraw full container tree on unpause.
   if !is_paused {
     state

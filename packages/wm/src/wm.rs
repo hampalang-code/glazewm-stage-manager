@@ -811,5 +811,12 @@ impl WindowManager {
         tracing::warn!("{:?}", err);
       }
     }
+
+    // Stop the stage manager strips and release their reservations, so
+    // windows are restored to their unreserved rects on drop.
+    self
+      .state
+      .stage_manager
+      .shutdown(&self.state.root_container);
   }
 }

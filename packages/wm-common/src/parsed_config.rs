@@ -20,7 +20,7 @@ pub struct ParsedConfig {
   pub workspaces: Vec<WorkspaceConfig>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all(serialize = "camelCase"))]
 pub struct StageManagerConfig {
   /// Whether the stage manager side strip is enabled.

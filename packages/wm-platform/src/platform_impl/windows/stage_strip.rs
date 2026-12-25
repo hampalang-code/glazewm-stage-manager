@@ -4,6 +4,10 @@ use std::{
   sync::{Arc, Mutex, Once, PoisonError},
 };
 
+#[cfg(not(feature = "test_utils"))]
+use windows::Win32::UI::WindowsAndMessaging::SetWindowDisplayAffinity;
+#[cfg(not(feature = "test_utils"))]
+use windows::Win32::UI::WindowsAndMessaging::WDA_EXCLUDEFROMCAPTURE;
 use windows::{
   core::{w, PCWSTR},
   Win32::{
@@ -31,16 +35,15 @@ use windows::{
         DispatchMessageW, GetClassLongPtrW, GetWindowLongPtrW,
         GetWindowThreadProcessId, IsWindow, MsgWaitForMultipleObjectsEx,
         PeekMessageW, PostMessageW, RegisterClassW, SendMessageTimeoutW,
-        SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, TranslateMessage, GCLP_HICON, GWLP_USERDATA, HICON,
-        HWND_TOPMOST, ICON_BIG, ICON_SMALL2, MA_NOACTIVATE, MSG,
-        MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
-        SEND_MESSAGE_TIMEOUT_FLAGS, SET_WINDOW_POS_FLAGS,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+        GCLP_HICON, GWLP_USERDATA, HICON, HWND_TOPMOST, ICON_BIG,
+        ICON_SMALL2, MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE,
+        QS_ALLINPUT, SEND_MESSAGE_TIMEOUT_FLAGS, SET_WINDOW_POS_FLAGS,
         SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-        WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-        WM_GETICON, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-        WM_MOUSEMOVE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUIT, WNDCLASSW,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_GETICON,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+        WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUIT, WNDCLASSW,
         WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
         WS_EX_TOPMOST, WS_POPUP,
       },
@@ -151,6 +154,9 @@ impl StripWindow {
 
     // Excluding the strip from captures is best-effort: failure leaves the
     // strip fully functional (it would merely appear in screenshots).
+    // Test utilities capture the strip in screenshots, so the exclusion
+    // is skipped when the `test_utils` feature is enabled.
+    #[cfg(not(feature = "test_utils"))]
     // SAFETY: `hwnd` refers to the window created above.
     if let Err(err) =
       unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }

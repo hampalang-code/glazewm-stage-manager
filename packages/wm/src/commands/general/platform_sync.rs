@@ -22,6 +22,12 @@ pub fn platform_sync(
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
+  // Sync the stage manager first, so the strip reservations apply to the
+  // rects computed below.
+  state
+    .stage_manager
+    .sync(&state.root_container, &config.value.stage_manager);
+
   let focused_container =
     state.focused_container().context("No focused container.")?;
 

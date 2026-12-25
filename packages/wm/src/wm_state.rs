@@ -111,6 +111,10 @@ impl WmState {
     &mut self,
     config: &mut UserConfig,
   ) -> anyhow::Result<()> {
+    // Start the stage manager strips before the first layout sync, so the
+    // strip reservations apply to the initial window positions.
+    self.stage_manager.apply_config(&config.value);
+
     // Get the originally focused window when the WM was started.
     let focused_window = self.dispatcher.focused_window().ok();
 

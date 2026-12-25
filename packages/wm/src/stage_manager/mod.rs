@@ -1,18 +1,27 @@
-// LINT: `dead_code` must be deleted entirely once the strip presenter
-// and event loop (later units) consume this API. Until then, items
-// without a production consumer (e.g. `StageIntent`, `reserved_width`)
-// are pinned by tests and would otherwise be flagged as dead code.
-#![allow(dead_code)]
-
 pub mod intent;
 pub mod layout;
 pub mod presenter;
+#[cfg(target_os = "windows")]
+mod runtime;
 pub mod snapshot;
 pub mod spring;
 
-use snapshot::ActivationHistory;
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tracing::{info, warn};
 use uuid::Uuid;
-use wm_common::{StageManagerConfig, StripSide};
+use wm_common::{ParsedConfig, StageManagerConfig, StripSide};
+#[cfg(target_os = "windows")]
+use wm_platform::stage_capture;
+use wm_platform::Point;
+
+use crate::{
+  models::RootContainer,
+  stage_manager::{
+    intent::StageIntent,
+    snapshot::{build_snapshot, ActivationHistory, StageSnapshot},
+  },
+  traits::CommonGetters,
+};
 
 /// Width reserved by the stage manager strip on a monitor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,15 +34,51 @@ pub struct StripReservation {
 }
 
 /// State of the stage manager.
-#[derive(Debug, Default)]
+///
+/// Owns the workspace activation history, the channel through which the
+/// strips report user intents to the WM event loop, and (on Windows) the
+/// runtime that drives one strip thread per monitor.
+///
+/// # Platform-specific
+///
+/// - **Windows**: Strips are rendered by the strip runtime on dedicated
+///   threads.
+/// - **macOS**: The stage manager is unsupported; reservations are never
+///   applied and nothing is spawned.
 pub struct StageManager {
+  /// Most to least recently activated workspaces.
   activation_history: ActivationHistory,
+
+  /// Sender kept alive by the stage manager so the receiver never
+  /// closes; cloned into every strip thread.
+  intent_tx: UnboundedSender<StageIntent>,
+
+  /// Receiver of strip intents, handed out once to the WM event loop.
+  intent_rx: Option<UnboundedReceiver<StageIntent>>,
+
+  /// Strip threads of all monitors, when the stage manager is enabled.
+  #[cfg(target_os = "windows")]
+  runtime: Option<runtime::StageRuntime>,
+}
+
+impl Default for StageManager {
+  fn default() -> Self {
+    Self::new()
+  }
 }
 
 impl StageManager {
   /// Creates the stage manager state with an empty activation history.
   pub fn new() -> Self {
-    Self::default()
+    let (intent_tx, intent_rx) = mpsc::unbounded_channel();
+
+    Self {
+      activation_history: ActivationHistory::new(),
+      intent_tx,
+      intent_rx: Some(intent_rx),
+      #[cfg(target_os = "windows")]
+      runtime: None,
+    }
   }
 
   /// Records a workspace activation, making it the most recently
@@ -45,6 +90,212 @@ impl StageManager {
   /// Activation history of workspaces, used when building snapshots.
   pub fn activation_history(&self) -> &ActivationHistory {
     &self.activation_history
+  }
+
+  /// Hands out the receiver of the intents emitted by the strips.
+  ///
+  /// Returns `None` once the receiver was already handed out.
+  pub fn take_intent_rx(
+    &mut self,
+  ) -> Option<UnboundedReceiver<StageIntent>> {
+    self.intent_rx.take()
+  }
+
+  /// Reconciles the strip runtime with the user config.
+  ///
+  /// Call on startup and after every config reload. An unchanged stage
+  /// manager config keeps the running strips; a changed one stops them
+  /// and starts new ones on the next [`StageManager::sync`]. Logs the
+  /// `hide_method` warning of the config when it applies.
+  ///
+  /// # Platform-specific
+  ///
+  /// - **Windows**: Strips run when the stage manager is enabled and
+  ///   window capture is supported (Windows 11 or newer).
+  /// - **macOS**: A warning is logged when the stage manager is enabled.
+  #[cfg_attr(not(target_os = "windows"), allow(clippy::unused_self))]
+  pub fn apply_config(&mut self, config: &ParsedConfig) {
+    if let Some(warning) = config
+      .stage_manager
+      .hide_method_warning(&config.general.hide_method)
+    {
+      warn!("{warning}");
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+      let stage_manager = &config.stage_manager;
+
+      if self
+        .runtime
+        .as_ref()
+        .is_some_and(|runtime| runtime.config() == stage_manager)
+      {
+        return;
+      }
+
+      if let Some(runtime) = self.runtime.take() {
+        info!("Stopping stage manager strips because the config changed.");
+        runtime.shutdown();
+      }
+
+      if !stage_manager.enabled {
+        return;
+      }
+
+      if !stage_capture::is_supported() {
+        warn!(
+          "The Stage Manager requires Windows 11 or newer; the strip is \
+           disabled."
+        );
+        return;
+      }
+
+      info!("Starting stage manager strips.");
+      self.runtime = Some(runtime::StageRuntime::new(
+        stage_manager.clone(),
+        self.intent_tx.clone(),
+      ));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    if config.stage_manager.enabled {
+      warn!("The Stage Manager is only supported on Windows 11.");
+    }
+  }
+
+  /// Feeds the strips with a snapshot of the container tree and applies
+  /// the strip reservations to the monitors.
+  ///
+  /// Call before any layout is computed (e.g. as the first statement of
+  /// `platform_sync`) so the reservations affect the rects computed from
+  /// the same tree state. Monitors with a visible strip reserve the strip
+  /// width; all other monitors, and all monitors while no strip runs,
+  /// are unreserved so the layout gets the full working area.
+  ///
+  /// Workspaces that no longer exist are pruned from the activation
+  /// history.
+  pub fn sync(
+    &mut self,
+    root: &RootContainer,
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+    config: &StageManagerConfig,
+  ) {
+    let live_workspace_ids = root
+      .descendants()
+      .filter_map(|container| {
+        container.as_workspace().map(CommonGetters::id)
+      })
+      .collect::<Vec<_>>();
+
+    self.activation_history.prune(live_workspace_ids);
+
+    #[cfg(target_os = "windows")]
+    {
+      let snapshot =
+        build_snapshot(root, self.activation_history(), config);
+      self.sync_runtime(root, snapshot, config);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    clear_reservations(root);
+  }
+
+  /// Forwards the snapshot to the strip runtime and applies the
+  /// reservations derived from it; clears all reservations when no
+  /// runtime is running.
+  #[cfg(target_os = "windows")]
+  fn sync_runtime(
+    &mut self,
+    root: &RootContainer,
+    snapshot: StageSnapshot,
+    config: &StageManagerConfig,
+  ) {
+    if let Some(runtime) = &mut self.runtime {
+      apply_reservations(root, &snapshot, config);
+      runtime.update(snapshot);
+    } else {
+      clear_reservations(root);
+    }
+  }
+
+  /// Hides the strips while the WM is paused and shows them again on
+  /// unpause.
+  ///
+  /// Strip reservations are left untouched.
+  #[cfg_attr(
+    not(target_os = "windows"),
+    allow(unused_variables, clippy::unused_self)
+  )]
+  pub fn set_paused(&mut self, paused: bool) {
+    #[cfg(target_os = "windows")]
+    if let Some(runtime) = &mut self.runtime {
+      runtime.set_paused(paused);
+    }
+  }
+
+  /// Stops every strip thread and clears the reservations of all
+  /// monitors.
+  ///
+  /// Call on WM exit before windows are restored, so that they are
+  /// restored to their unreserved rects. Bounded by the runtime's
+  /// shutdown budget; never blocks on a hung strip.
+  #[cfg_attr(not(target_os = "windows"), allow(clippy::unused_self))]
+  pub fn shutdown(&mut self, root: &RootContainer) {
+    #[cfg(target_os = "windows")]
+    if let Some(runtime) = self.runtime.take() {
+      info!("Stopping stage manager strips.");
+      runtime.shutdown();
+    }
+
+    clear_reservations(root);
+  }
+
+  /// Forwards a wheel event at the given screen position to the strips.
+  ///
+  /// Each strip applies the delta only when the position lies inside its
+  /// own overlay window.
+  #[cfg_attr(
+    not(target_os = "windows"),
+    allow(unused_variables, clippy::unused_self)
+  )]
+  pub fn forward_wheel(&mut self, position: &Point, delta: i32) {
+    #[cfg(target_os = "windows")]
+    if let Some(runtime) = &mut self.runtime {
+      runtime.forward_wheel(position.x, position.y, delta);
+    }
+  }
+}
+
+/// Reserves the strip width on every monitor with a visible strip in the
+/// snapshot, and clears the reservation of all other monitors.
+#[cfg(target_os = "windows")]
+fn apply_reservations(
+  root: &RootContainer,
+  snapshot: &StageSnapshot,
+  config: &StageManagerConfig,
+) {
+  for monitor in root.monitors() {
+    let device_name = monitor.native_properties().device_name;
+
+    let reservation = snapshot
+      .monitors
+      .iter()
+      .find(|strip| strip.device_name == device_name)
+      .filter(|strip| strip.is_visible)
+      .map(|strip| StripReservation {
+        side: config.side,
+        width: reserved_width(config, strip.scale_factor),
+      });
+
+    monitor.set_strip_reservation(reservation);
+  }
+}
+
+/// Clears the strip reservation of every monitor.
+fn clear_reservations(root: &RootContainer) {
+  for monitor in root.monitors() {
+    monitor.set_strip_reservation(None);
   }
 }
 

@@ -20,9 +20,6 @@ const WHEEL_STEP: i32 = 120;
 /// Presenters mirror the layout for strips docked to the right side.
 #[derive(Clone, Debug)]
 pub struct StripLayout {
-  /// Number of piles visible at once.
-  pub capacity: usize,
-
   /// Placement of each pile of the strip, in slot order.
   pub piles: Vec<PilePlacement>,
 }
@@ -198,7 +195,7 @@ impl StripLayout {
       })
       .collect();
 
-    Self { capacity, piles }
+    Self { piles }
   }
 
   /// Pile index whose visible rect contains the given point, if any.
@@ -261,6 +258,15 @@ mod tests {
     }
   }
 
+  /// Number of piles the layout shows at once (its capacity).
+  fn capacity(layout: &StripLayout) -> usize {
+    layout
+      .piles
+      .iter()
+      .filter(|placement| placement.visible)
+      .count()
+  }
+
   /// Worked example (defaults, scale factor 1.0): slot box = 2 * 8
   /// (stack) + 112 (card) = 128 px; pile pitch = 36 px; edge margins =
   /// 24 px. On a 1050 px strip, 6 piles fit between the margins:
@@ -270,7 +276,7 @@ mod tests {
     let layout =
       StripLayout::new(&enabled_config(), 1.0, 1050, 7, Scroll::start());
 
-    assert_eq!(layout.capacity, 6);
+    assert_eq!(capacity(&layout), 6);
   }
 
   #[test]
@@ -283,7 +289,7 @@ mod tests {
     let layout = StripLayout::new(&config, 1.0, 1050, 7, Scroll::start());
 
     // 6 piles would fit, but `max_cards` caps the capacity at 3.
-    assert_eq!(layout.capacity, 3);
+    assert_eq!(capacity(&layout), 3);
   }
 
   #[test]
@@ -293,7 +299,7 @@ mod tests {
     let layout =
       StripLayout::new(&enabled_config(), 1.0, 100, 7, Scroll::start());
 
-    assert_eq!(layout.capacity, 1);
+    assert_eq!(capacity(&layout), 1);
   }
 
   /// Worked example (defaults, scale factor 1.0, 1050 px strip, 7
@@ -458,7 +464,7 @@ mod tests {
     // = 1.
     let layout = StripLayout::new(&enabled_config(), 1.0, 400, 3, scroll);
 
-    assert_eq!(layout.capacity, 2);
+    assert_eq!(capacity(&layout), 2);
     assert_eq!(layout.piles[0].index, 1);
     assert_eq!(layout.piles[1].index, 2);
   }

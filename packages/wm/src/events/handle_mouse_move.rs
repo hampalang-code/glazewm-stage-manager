@@ -24,6 +24,15 @@ pub fn handle_mouse_move(
     return Ok(());
   }
 
+  // Wheel events only drive the stage manager strip.
+  if let MouseEvent::Wheel {
+    position, delta, ..
+  } = event
+  {
+    state.stage_manager.forward_wheel(position, *delta);
+    return Ok(());
+  }
+
   // On macOS, detect when a window drag operation has ended by listening
   // to the release of left click.
   //
