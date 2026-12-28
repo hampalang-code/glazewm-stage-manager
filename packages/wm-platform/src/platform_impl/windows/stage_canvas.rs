@@ -49,7 +49,9 @@ use windows::{
         DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT,
         DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_TEXT_ALIGNMENT_TRAILING,
+        DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
+        DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP,
       },
       Dxgi::{
         Common::{
@@ -974,6 +976,10 @@ impl StageCanvasFrame<'_> {
 
   /// Draws single-line text inside `rect` with the system UI font
   /// (DirectWrite applies per-run font fallback, including CJK glyphs).
+  ///
+  /// The text never wraps: line breaks are flattened to spaces, and text
+  /// wider than `rect` is trimmed at the character level with an ellipsis
+  /// (`…`). `rect` is expected to be one line tall.
   pub(crate) fn draw_text(
     &mut self,
     text: &str,
@@ -983,7 +989,11 @@ impl StageCanvasFrame<'_> {
     alignment: CanvasTextAlign,
   ) -> crate::Result<()> {
     let format = self.canvas.text_format(font_size_px)?;
-    let utf16: Vec<u16> = text.encode_utf16().collect();
+    let single_line: String = text
+      .chars()
+      .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
+      .collect();
+    let utf16: Vec<u16> = single_line.encode_utf16().collect();
 
     // SAFETY: `format` is a valid text format; `utf16` is a valid UTF-16
     // string of the given length.
@@ -996,8 +1006,26 @@ impl StageCanvasFrame<'_> {
       )
     }?;
 
+    // SAFETY: `layout` is a valid text layout; the trimming options
+    // outlive the call and the ellipsis sign is a valid inline object.
+    let trimming_sign = unsafe {
+      self
+        .canvas
+        .dwrite_factory
+        .CreateEllipsisTrimmingSign(&format)
+    }?;
+    let trimming = DWRITE_TRIMMING {
+      granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+      delimiter: 0,
+      delimiterCount: 0,
+    };
+
     // SAFETY: `layout` is a valid text layout.
-    unsafe { layout.SetTextAlignment(to_dwrite_alignment(alignment))? };
+    unsafe {
+      layout.SetTextAlignment(to_dwrite_alignment(alignment))?;
+      layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+      layout.SetTrimming(&raw const trimming, &trimming_sign)?;
+    }
 
     // SAFETY: A solid color brush with no extra properties is always
     // valid.

@@ -38,6 +38,12 @@ pub fn request_borderless() -> crate::Result<()> {
 /// without blocking. Closing (`close` or `Drop`) removes the handler and
 /// stops the session in bounded time.
 ///
+/// Each session disables the Windows Graphics Capture indicator border
+/// with `SetIsBorderRequired(false)` before it starts, after the
+/// once-per-process borderless capability request (`request_borderless`);
+/// when disabling fails, a warning is logged once and the session keeps
+/// capturing with the border visible.
+///
 /// Note: `Windows.Graphics.Capture` cannot capture windows with
 /// `WS_EX_TOOLWINDOW` or `WS_EX_NOACTIVATE` styles;
 /// `WindowCaptureSession::start` returns an error for those (callers
@@ -62,6 +68,11 @@ impl WindowCaptureSession {
   /// `on_frame` is invoked on a WGC thread whenever a new frame is
   /// available; it should be cheap (e.g. post a message to the strip
   /// window) and must not call back into this session.
+  ///
+  /// The capture indicator border is disabled for the session before it
+  /// starts; the borderless capability itself is requested once per
+  /// process elsewhere. If disabling the border fails, a warning is
+  /// logged once and capture continues with the border visible.
   ///
   /// # Errors
   ///

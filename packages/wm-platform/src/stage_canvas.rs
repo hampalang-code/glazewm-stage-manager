@@ -403,6 +403,8 @@ impl Canvas<'_> {
   /// Draws single-line text inside `rect` with the system UI font and the
   /// given font size, in physical pixels.
   ///
+  /// Text never wraps: line breaks are flattened to spaces, and text that
+  /// does not fit on one line is truncated with an ellipsis (`…`).
   /// DirectWrite applies per-run font fallback (including CJK glyphs).
   ///
   /// # Errors

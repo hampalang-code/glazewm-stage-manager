@@ -1,5 +1,5 @@
 use std::{
-  sync::{Arc, Mutex},
+  sync::{Arc, Mutex, Once},
   time::{Duration, Instant},
 };
 
@@ -216,6 +216,12 @@ impl CapturedFrame {
 /// (the pool is deliberately not recreated, which would hang on this OS
 /// build while a handler is registered).
 ///
+/// Each session disables the Windows Graphics Capture indicator border
+/// with `SetIsBorderRequired(false)` before it starts (the borderless
+/// capability itself is requested once per process by
+/// `request_borderless`). If disabling fails, a warning is logged once and
+/// the session keeps capturing with the border visible.
+///
 /// No policy lives here: the caller decides which windows to capture.
 pub(crate) struct WindowCaptureSession {
   pool: Direct3D11CaptureFramePool,
@@ -340,6 +346,22 @@ impl WindowCaptureSession {
 
     let token = pool.FrameArrived(&handler)?;
     let session = pool.CreateCaptureSession(&item)?;
+
+    // Disable the yellow capture indicator border per session. The
+    // process-wide borderless capability is requested once by the caller
+    // (`request_borderless`); when the capability is denied or the
+    // property is unsupported, capture still works and the border stays.
+    if let Err(err) = session.SetIsBorderRequired(false) {
+      static BORDER_WARNED: Once = Once::new();
+
+      BORDER_WARNED.call_once(|| {
+        tracing::warn!(
+          "Could not disable the Windows Graphics Capture border; the \
+           capture indicator border stays visible: {err}"
+        );
+      });
+    }
+
     session.StartCapture()?;
 
     Ok(Self {
