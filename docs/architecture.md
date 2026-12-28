@@ -13,15 +13,19 @@
 
 The Stage Manager shows the *minimized* windows of the workspace currently displayed on
 each monitor as a strip of app cards at a screen edge. A card groups all minimized windows
-of one application, shows up to three of them as stacked layers with the application icon
-at its bottom-left corner, and carries the front window's title. Each window has a still
-picture captured while it was displayed, so the user can see and restore a minimized
-window (or all windows of an application) without leaving the keyboard-driven tiling
-model.
+of one application — or of several applications the user grouped by dragging one card onto
+another — shows up to three of them as stacked layers with the application icon at its
+bottom-left corner, and carries the front window's title. Each window has a still picture
+captured while it was displayed, so the user can see and restore a minimized window (or all
+windows of a card) without leaving the keyboard-driven tiling model.
 
 - **Stage**: the workspace currently displayed on a monitor.
-- **Card**: one application's minimized windows in a monitor's displayed workspace, shown
-  in the strip. Keyed by the application's process name (`app_key`).
+- **Card**: the minimized windows of one application, or of a **group** of applications, in
+  a monitor's displayed workspace, shown in the strip. Keyed by its sorted application
+  keys (`app_keys`: one entry for a single application, several for a group).
+- **Group**: a set of at least two applications that share one card. Groups live only in
+  memory (`AppGroups`), are created by dragging a card onto another and removed by
+  ungrouping or when one of their applications has no window in the tree anymore.
 - **Layer**: one minimized window drawn inside a card. Up to three layers are drawn, back
   to front; layer 0 is the front layer (the most recently minimized window).
 - **Minimize order**: the most-recently-minimized-first order of windows, kept in memory
@@ -31,9 +35,9 @@ model.
 - **Strip**: the region reserved at a monitor's screen edge that shows the cards.
 - **Snapshot**: the immutable description of what every strip shows, built on the WM
   thread from the container tree.
-- **Intent**: a user action on a card (`RestoreWindows` or `CloseWindows`), sent back to
-  the WM thread as commands.
-- **Presenter**: the pure state machine (hover, scroll, animations) that turns
+- **Intent**: a user action on a card (`SwitchToCard`, `CloseWindows`, `GroupCards` or
+  `UngroupCard`), sent back to the WM thread where `apply_intent` runs it.
+- **Presenter**: the pure state machine (hover, scroll, drag, animations) that turns
   snapshots, input and elapsed time into draw instructions and intents.
 - **Still**: a card-sized GPU texture holding a window picture.
 
@@ -55,9 +59,10 @@ Top-level section of the user config (`ParsedConfig.stage_manager`), defined in
 | `max_cards` | int | unset | 1–20 | Maximum number of visible cards. When unset, as many cards as fit, at most 6. |
 
 Cards are applications: the minimized windows of a monitor's displayed workspace are
-grouped by the cached native process name (`process_name`), so no configuration key
-controls the grouping. Out-of-range values are rejected when the config file is read.
-Unknown keys are ignored, as everywhere else in the config.
+grouped by the cached native process name (`process_name`). The only exception is a
+**group** the user created by dragging cards onto each other (§3); groups live in memory
+only, so no configuration key controls the grouping. Out-of-range values are rejected
+when the config file is read. Unknown keys are ignored, as everywhere else in the config.
 
 ### 3. Behaviour
 
@@ -73,17 +78,35 @@ unit tests at the module's interfaces.
 
 Minimized windows are grouped by application (`process_name` of the window's cached
 native properties). All minimized windows of the same application in the workspace form
-one `CardSnapshot { app_key, windows }`; `windows` keeps every minimized window of the
-application, most recently minimized first, and the first window is the front layer.
+one card, unless the application belongs to a **group** (see below): then every minimized
+window of all the group's applications forms one card together, regardless of their
+application. Each card is a `CardSnapshot { app_keys, windows }`: `app_keys` is the sorted
+list of the card's applications (one entry, the `process_name`, for a single application;
+the whole group for a group card) and identifies the card across snapshots; `windows`
+keeps every minimized window of the card, most recently minimized first, and the first
+window is the front layer. Every `CardWindowSnapshot` carries the `app_key` of its own
+window.
+
+**Groups.** Groups are kept in memory by `StageManager` (`groups::AppGroups`: a list of
+sorted, pairwise disjoint application-key sets with at least two entries). A group is
+created by dropping a dragged card onto another card (`GroupCards`; existing groups that
+contain any of the applications are merged into it, so grouping is idempotent) and
+removed by ungrouping a card (`UngroupCard`) or on the next `StageManager::sync` once one
+of its applications has no window in the container tree anymore (`prune`). An application
+whose windows are all visible **stays** in its group and rejoins the group card the next
+time one of its windows is minimized; a group card only lists the applications of its
+group that currently have minimized windows in `app_keys` (so the presenter treats a card
+whose application set changed as a new card). Groups are not persisted: after a restart
+every card is a single application again.
 
 **Order.** Most recently minimized first. The minimize order (`snapshot::MinimizeOrder`)
 lives in memory only (`WmState.stage_manager`), is updated whenever a window becomes
 minimized (`handle_window_minimized`), and is pruned on every sync to windows that are
 still `WindowState::Minimized`. Windows never recorded (e.g. already minimized at WM
 startup) come after recorded ones in focus order. After a restart the order falls back to
-focus order. Cards are ordered by the most recently minimized window of each application
-(first occurrence while walking the ordered minimized windows); windows inside a card
-follow the same order.
+focus order. Cards are ordered by the most recently minimized window of each card (first
+occurrence while walking the ordered minimized windows); windows inside a card follow the
+same order.
 
 **Card layers.** The presenter draws at most three layers per card (windows beyond the
 first three stay in the snapshot and count for restore/close, but produce no drawing
@@ -100,6 +123,16 @@ card_height, card_width, card_height)`. Layers are emitted back to front (index 
 each carrying its own window's `has_picture` and a `is_front` flag (true only for depth
 0). Every layer is drawn with the card's tilt about its **own outer edge**, so a stack
 fans out towards the stage.
+
+**Group cards.** A group card is drawn like any other card from its windows: up to three
+stacked layers in minimize order (whatever application they belong to), the title of the
+front window as label, and one app icon per application of the card that has minimized
+windows — at most three, at the front window of each application, the front window's
+application at the corner and every following one 62 % of an icon width further towards
+the stage, drawn back to front so the first application's icon is on top. Its close
+button and `Close all windows` close every window of every application of the card; a
+click on it restores every window of the group and keeps the visible windows of every
+application of the group (see *Stage switch*).
 
 **Live windows.** The displayed workspace's non-minimized windows, in focus order; the
 runtime keeps a live capture session for each so its still is ready when the window is
@@ -141,10 +174,11 @@ any rect is computed, and reports whether a reservation changed; in that case
 | Strip layout | slot box 130 px tall (112 + 2 × 8.96 = 129.92 → 130, room for the three-layer stack), 36 px gap whose first 24 px hold the label |
 | Margins | 24 px from the screen edge, 24 px to tiled windows |
 | Hover | upright (tilt 0°), scale 1.06 |
+| Drag | starts after 8 logical px of movement with the left button down; dragged card upright at scale 1.08, drawn last under the cursor; the drop target's layers are flagged and a light-blue card surface is drawn behind them as a 2 px rim (`DROP_TARGET_SCALE`) |
 | Motion | shift spring 0.42 s with damping ratio 0.86; appear/leave 0.30 s critically damped, opacity 0 → 1, scale 0.9 → 1 |
-| Edge fade | first and last visible card are blurred (sigma 6 px) at 0.6 opacity while more cards exist beyond them; the hovered card is never faded |
-| App icon | 38 px at the bottom-left corner of the front layer; 22% of its size overhangs the card's left edge, 30% hangs below its bottom edge; never tilted, scales with the card's appear/hover scale; opacity follows the card (appear/leave and edge fade 0.6), never blurred |
-| Label | 24 px tall below the stack; text is the front window's title, indented `(1 − 0.22) × 38 + 4 = 33.64 px` from the card's left edge so it starts right of the corner icon; single line, truncated with `…` |
+| Edge fade | first and last visible card are blurred (sigma 6 px) at 0.6 opacity while more cards exist beyond them; the hovered card and the drop target are never faded |
+| App icon | 38 px at the bottom-left corner of the front layer; 22% of its size overhangs the card's left edge, 30% hangs below its bottom edge; never tilted, scales with the card's appear/hover/drag scale; opacity follows the card (appear/leave and edge fade 0.6), never blurred. A group card draws one per application with minimized windows (at most 3), each following one overlapped by 62 % of the icon width towards the stage, the first application's on top |
+| Label | 24 px tall below the stack; text is the front window's title, indented `(1 − 0.22) × 38 + 4 = 33.64 px` from the card's left edge plus `0.38 × 38 = 14.44 px` per further app icon, so it starts right of the icons; single line, truncated with `…` |
 | Placeholder | a layer without a still draws the strip's cached dark card surface (a still-sized picture with baked 8 px rounded corners, one per strip) with the same tilt about its outer edge; the front layer additionally shows the window icon centered at 48 px, tilted with the card |
 
 With the default constants at scale factor 1.0, the slot box is 130 px and the slot
@@ -166,13 +200,42 @@ A spring's duration is its 2 % settling time.
 
 - Hovering a card straightens it upright (0°) and enlarges it (1.06) and shows a close
   button.
-- A click is a press and release on the same card. On the close button it closes every
-  window of the card (`CloseWindows`); elsewhere on the card it restores (unminimizes)
-  every window and focuses the card's front window (`RestoreWindows`, which runs
-  `ToggleMinimized` on each window back to front — least recently minimized first — and
-  then `Focus` with the front window's container ID; restoring a window activates it, so
-  restoring the front window last makes its foreground grab the final one). Windows beyond
+- A click is a press and release on the same card without moving the cursor by 8 logical
+  px or more. On the close button it closes every window of the card (`CloseWindows`);
+  elsewhere on the card it **switches stage** (`SwitchToCard`), see below. Windows beyond
   the three drawn layers are included.
+- **Stage switch.** `intent::commands_for` plans a `SwitchToCard` as: `SetMinimized` on
+  every window of the card's workspace (the workspace of its front window still in the
+  tree) whose state is not `Minimized` and whose `process_name` is none of the card's
+  `app_keys`, in focus order; then `ToggleMinimized` on the card's windows back to front
+  (least recently minimized first), so the front window's native restore is the last
+  foreground grab; then `Focus` on the front window. Windows of the card's applications
+  that are already visible stay visible; windows of other applications on other
+  workspaces are untouched; card windows that left the tree are skipped, and a card whose
+  windows are all gone yields no command. `apply_intent` runs the commands in order and
+  then restarts the focus override (`WmState::unmanaged_or_minimized_timestamp = now`),
+  so that for 100 ms the OS focus changes caused by the minimizes are reassigned to the
+  WM's focus container (`handle_window_focused::should_override_focus`). Only card
+  clicks switch stages: Alt+Tab, the taskbar and clicking windows never do.
+- **Drag to group.** Moving the cursor 8 logical px or more while the left button is
+  down on a card starts dragging it (`is_dragging`). The dragged card follows the cursor
+  in its hover pose (upright, scale 1.08, no close button) keeping the grab offset, drawn
+  last on top of everything; the card under the cursor other than the dragged one is the
+  drop target (every layer flagged `drop_target`, light-blue highlight behind it); no
+  other card is hovered, wheel input and the cursor leaving the window are ignored. The
+  drag continues outside the strip window (§5). Releasing on another card emits
+  `GroupCards { source, target }` with the two cards' `app_keys` and merges the groups
+  (`AppGroups::group`); releasing on the dragged card itself or outside every other card
+  emits nothing. A card that leaves the snapshot during the drag ends the drag. There is
+  no reordering.
+- **Context menu.** A right button release on a card (`StripInput::RightButtonUp`,
+  `presenter::context_menu_target`: same hit test as hovering) opens a native popup menu
+  on the strip thread with `Ungroup` (enabled only while the card's `app_keys` has at
+  least two entries) and `Close all windows`. Choosing an item reports `UngroupCard {
+  app_keys }` (every application of the card leaves its group; a group left with fewer
+  than two applications dissolves) or `CloseWindows { window_ids }`; Escape or a click
+  outside dismisses the menu without an intent. The menu runs on a hidden, activatable
+  owner window (§5).
 - The wheel scrolls by one card per 120 units of delta, accumulating touchpad deltas and
   wrapping around; it is a no-op while every card fits. It never produces an intent.
 
@@ -185,10 +248,10 @@ using `move --workspace …`.
 | Crate / module | Responsibility | State it owns |
 | --- | --- | --- |
 | `wm-common::parsed_config` | `StageManagerConfig`, `StripSide`, validation | none |
-| `wm::stage_manager::{snapshot, layout, spring, intent, presenter}` | Pure rules and geometry described above | none (the presenter holds only its own animation state) |
-| `wm::stage_manager::StageManager` (on `WmState`) | Facade used by the WM thread: records minimizes, applies config, builds snapshots, applies reservations, hands out the intent receiver | Minimize order, intent channel, runtime handle |
-| `wm::stage_manager::runtime` (Windows only) | `StageRuntime` on the WM thread owns one strip thread per monitor; each thread owns its overlay window, canvas, presenter, captures and stills | Threads; on each strip thread everything bound to it |
-| `wm-platform::stage_strip` (Windows only) | `StripWindow` (overlay window and message pump), `StripWaker`, `StripComInit`, `StripInput`, `window_icon`, `wait_for_vsync` | Win32 window on its thread |
+| `wm::stage_manager::{snapshot, groups, layout, spring, intent, presenter}` | Pure rules and geometry described above: snapshots and groups, intent planning (`commands_for`), drag/hover state machine | none (the presenter holds only its own animation and drag state) |
+| `wm::stage_manager::StageManager` (on `WmState`) | Facade used by the WM thread: records minimizes, keeps the app groups (`group` / `ungroup`, pruned on `sync`), applies config, builds snapshots, applies reservations, hands out the intent receiver | Minimize order, app groups, intent channel, runtime handle |
+| `wm::stage_manager::runtime` (Windows only) | `StageRuntime` on the WM thread owns one strip thread per monitor; each thread owns its overlay window, canvas, presenter, captures and stills, polls the cursor while a card is dragged, and shows the card context menu | Threads; on each strip thread everything bound to it |
+| `wm-platform::stage_strip` (Windows only) | `StripWindow` (overlay window and message pump, hidden menu owner window), `StripWaker`, `StripComInit`, `StripInput`, `window_icon`, `cursor_position`, `is_left_button_down`, `wait_for_vsync` | Win32 windows on their thread |
 | `wm-platform::stage_canvas` (Windows only) | `StageCanvas`, `Canvas`, `PictureBitmap`, `StageD3DDevice`: Direct3D11, Direct2D 1.1, DirectComposition, DirectWrite | GPU and COM objects on the strip thread |
 | `wm-platform::stage_capture` (Windows only) | `is_supported`, `request_borderless`, `WindowCaptureSession`, `CapturedFrame`: `Windows.Graphics.Capture` | Session on the strip thread |
 
@@ -208,26 +271,52 @@ window event / command
   → handlers mutate the tree
   → platform_sync
   → StageManager::sync
-       prune minimize order
+       prune minimize order and app groups
        build_snapshot
        reservations on monitors  ──────────────────►  Presenter::apply_snapshot
        StageRuntime::update (diff per monitor)           Presenter::frame(dt) → DrawOp list
                                                           live captures → stills → StageCanvas
-StageIntent  ◄────────────────────────────────────── on_button_up
-  → tokio::select! arm → to_commands → process_commands
+                                                       StripWindow::take_input → Presenter
+                                                       poll cursor + left button while dragging
+StageIntent  ◄────────────────────────────────────── on_button_up / drop / context menu
+  → tokio::select! arm → intent::apply_intent
+       commands_for → process_commands (switch, close)
+       or StageManager::group / ungroup → platform_sync
 ```
 
 - **WM thread.** `handle_window_minimized` records a window's minimize right after its
   state becomes `WindowState::Minimized`. `StageManager::sync` runs inside
-  `platform_sync`. It builds one snapshot of the whole tree, applies the reservations,
-  and forwards to each strip thread only the monitors whose `MonitorStrip` changed
-  (`PartialEq`), so an idle window manager produces no work on the strip threads.
+  `platform_sync`. It prunes the minimize order and the app groups, builds one snapshot
+  of the whole tree, applies the reservations, and forwards to each strip thread only the
+  monitors whose `MonitorStrip` changed (`PartialEq`), so an idle window manager produces
+  no work on the strip threads.
+- **Intents.** Every intent is applied on the WM thread by `intent::apply_intent`, which
+  turns a `SwitchToCard` or `CloseWindows` into the commands planned by `commands_for`
+  (each processed in order), and a `GroupCards` or `UngroupCard` into a change of the
+  stage manager's groups followed by `platform_sync`, which rebuilds the snapshots. A
+  switch additionally restarts the focus override (§3).
 - **Strip thread.** Started by `StageRuntime` when a monitor first appears in a snapshot,
   keyed by the monitor's device name. Each iteration drains its commands and the overlay
-  window's buffered input, polls the captures, reconciles the capture plan, renders when
-  something changed or an animation is running, and then waits for the next vblank while
-  animating or up to 500 ms for input otherwise. It is woken by `StripWaker` (a no-op
+  window's buffered input, follows a drag by polling the cursor position and the left
+  button state, polls the captures, reconciles the capture plan, renders when something
+  changed or an animation is running, and then waits for the next vblank while animating
+  or dragging and up to 500 ms for input otherwise. It is woken by `StripWaker` (a no-op
   window message) whenever the WM thread sends a command or a capture frame arrives.
+- **Drag tracking by polling.** The overlay window never activates (`WS_EX_NOACTIVATE`,
+  `MA_NOACTIVATE`), so it receives no mouse input once the cursor leaves it, and mouse
+  capture cannot help (capture only redirects input the capturing window is already
+  entitled to). While the presenter reports a drag, the strip thread therefore polls
+  `stage_strip::cursor_position` (`GetCursorPos`) and `is_left_button_down`
+  (`GetAsyncKeyState`) every iteration and feeds the cursor to the presenter; a release
+  ends the drag and emits the drop intent. A release inside the window arrives as
+  `LeftButtonUp` input first and ends the drag there, so the poll finds no drag.
+- **Context menu.** A `RightButtonUp` on a card makes the strip thread call
+  `StripWindow::show_context_menu`, which blocks that thread in the menu's own modal loop
+  (no frames are rendered meanwhile; the WM thread is never blocked). The menu is tracked
+  from the strip's **hidden, activatable owner window** (`MenuOwner`, class
+  `GlazeWMStageStripMenu`, never shown), which is made the foreground window for the
+  duration and hands the foreground back to the previous window afterwards (§8). The
+  chosen item (if any) is reported as an intent.
 - **Platform event-loop thread.** Owns the process-wide raw input registration through
   `MouseListener`. Wheel input is delivered there as `MouseEvent::Wheel` and forwarded by
   the WM thread with `StageManager::forward_wheel`; a strip applies it only when the
@@ -236,11 +325,11 @@ StageIntent  ◄─────────────────────�
 - **WGC threads.** `FrameArrived` callbacks only wake the strip thread.
 
 Intents travel over an unbounded tokio channel into the main `tokio::select!` loop, the
-same way system-tray actions do, and are turned into commands with
-`StageIntent::to_commands`; each command pair is processed in order (`RestoreWindows`
-runs `ToggleMinimized` on every window of the card back to front, then `Focus` on the
-front window's container ID; `CloseWindows` runs `Close` on every window of the card in
-order).
+same way system-tray actions do, and are applied with `intent::apply_intent`
+(`SwitchToCard`: `SetMinimized` on the other applications' visible windows, then
+`ToggleMinimized` on every window of the card back to front, then `Focus` on the front
+window's container ID; `CloseWindows`: `Close` on every window of the card in order;
+`GroupCards` / `UngroupCard`: groups changed and strips resynced).
 
 **Failure containment.** A strip thread runs its loop under `catch_unwind`, with all
 platform objects owned outside the loop so they are still released in the verified order
@@ -284,10 +373,12 @@ frames, so nothing holds one.
   Every still carries **baked rounded corners**: `StageCanvas::copy_frame_into_still`
   clears the still to transparent and clips the copied frame to an 8 px rounded rect of
   the still's size, so the corners stay correct under the card's perspective transform.
-- **App icons**: the front window's icon (`window_icon`, resolved once per window with
-  hung-window timeouts) is drawn as the untilted corner overlay of every card, and as
-  the centered icon (48 px) of a placeholder front layer. Card layers besides the front
-  never draw a centered icon. A missing icon is skipped.
+- **App icons**: each card window's icon (`window_icon`, resolved once per window with
+  hung-window timeouts) is drawn as the untilted corner overlay of every card, and as the
+  centered icon (48 px) of a placeholder front layer. A card resolves icons for its front
+  window and, on a group card, for the front window of each of its other applications with
+  minimized windows (the corner overlays); card layers besides the front never draw a
+  centered icon. A missing icon is skipped.
 - **Placeholders**: a layer without a still is drawn from the strip's cached **card
   surface** (`StageCanvas::create_card_surface`: a still-sized picture filled with the
   dark surface colour inside an 8 px rounded rect, fully transparent outside it). The
@@ -299,17 +390,25 @@ frames, so nothing holds one.
   `CreateForWindow` because of their window styles) and windows whose capture has not
   produced a frame yet. Every card still gets the corner app icon overlay and its label.
 - **Drawing ops**: per card the presenter emits every layer back to front
-  (`DrawOp::Card`), then the corner app icon (`DrawOp::AppIcon`, front window ID, final
-  axis-aligned strip-local physical-pixel rect, card opacity, no tilt/clip/blur), then
-  the label (`DrawOp::Label`, front window title), then the close button while hovered.
-  Layer ops share the card's tilt, scale, opacity and blur; edge-faded cards dim and blur
-  all layers and dim the app icon, which stays sharp. The renderer scales each layer
+  (`DrawOp::Card`), then the corner app icons (`DrawOp::AppIcon`, one per application of
+  the card with minimized windows, front window ID, final axis-aligned strip-local
+  physical-pixel rect, card opacity, no tilt/clip/blur, drawn back to front so the first
+  application's is on top), then the label (`DrawOp::Label`, front window title), then the
+  close button while hovered. Layer ops share the card's tilt, scale, opacity and blur and
+  carry `drop_target` for every layer of a drag's drop target; edge-faded cards dim and
+  blur all layers and dim the app icons, which stay sharp. The renderer scales each layer
   about its center, then draws its picture with the 4×4 perspective transform
   `CanvasTransform::y_rotation(tilt, outer_edge_x, center_y, 640 × unit)` (a rotation
   about the vertical axis through the midpoint of the outer edge: the left edge of a
   left-docked strip, the right edge of a right-docked one, where the presenter mirrors
   rects and negates the tilt) and **no clip** — the rounded corners are part of the
-  pictures, and an axis-aligned clip would truncate the perspective quad (§8).
+  pictures, and an axis-aligned clip would truncate the perspective quad (§8). Before the
+  first flagged layer of a drop target card, the strip's cached light-blue **card
+  surface** (`drop_highlight`, created lazily like the placeholder surface, colour
+  `rgba(0.40, 0.64, 1.0, 0.95)`) is drawn behind the stack with the front layer's tilt,
+  scaled about its center so a 2 px rim shows around the card. A dragged card's ops are
+  translated by the drag delta after they are built, so layers, icons and label follow
+  the cursor together.
 - **Labels** are drawn single-line: line breaks are flattened to spaces, word wrapping
   is disabled, and text wider than the indented label rect is trimmed at the character
   level with an ellipsis (`…`).
@@ -330,7 +429,7 @@ concurrent 1080p capture sessions add 24 MB of GPU memory and keep rendering at 
 | Config reload | `apply_config` compares the `stage_manager` section with the running one. Unchanged: strips keep running. Changed: every strip thread is stopped and new ones start on the next sync, followed by a full redraw. |
 | Pause (`WmTogglePause`) | Strips hide; they reappear on resume. The reservations stay, because nothing is re-laid out while paused. |
 | Display change | A strip follows its monitor's working area and scale factor (window moved, canvas resized, presenter geometry updated). A removed monitor's strip thread is stopped; a new monitor's is started. |
-| Exit | `WindowManager::cleanup` calls `StageManager::shutdown`: every strip thread is stopped within the shutdown budget, then all reservations are cleared so windows are restored to their unreserved rects. The strip never changes window state itself, so there is nothing else to restore. |
+| Exit | `WindowManager::cleanup` calls `StageManager::shutdown`: every strip thread is stopped within the shutdown budget (dropping its overlay window and the hidden menu owner window), then all reservations are cleared so windows are restored to their unreserved rects. The strip never changes window state itself, so there is nothing else to restore. |
 
 ### 8. Platform constraints the implementation must respect
 
@@ -383,30 +482,65 @@ These were established by hands-on probes on Windows 11 and are load-bearing:
   un-transformed device space and truncates the perspective quad of a bitmap drawn with
   a 4×4 transform. Rounded corners are baked into stills and the card surface instead of
   being clipped at draw time.
+- A non-activating window gets no mouse input outside its own window, and `SetCapture`
+  does not change that: capture only redirects input the capturing window is already
+  entitled to. A drag that may leave the strip is therefore tracked by polling
+  `GetCursorPos` and `GetAsyncKeyState(VK_LBUTTON)` on the strip thread instead of relying
+  on window messages.
+- A popup menu needs a foreground owner. Tracked from the non-activating strip window it
+  opened, but received no keyboard input (Escape did nothing), ended in a menu mode that
+  swallowed the following click, and left the foreground window NULL. The menu is
+  therefore tracked from a hidden, activatable `WS_POPUP` window of the strip thread,
+  which is made the foreground window first (allowed because the process received the last
+  input event — the right click — with the `SendInput` bypass as a fallback), followed by
+  a posted `WM_NULL` to end the menu mode and `SetForegroundWindow` back to the window
+  that was foreground before. The strip window itself keeps `WS_EX_NOACTIVATE` and
+  `MA_NOACTIVATE` and never takes the foreground. The owner window is created, used and
+  destroyed on the strip thread only (destroyed with `StripWindow`).
+- The minimizes of a stage switch change the OS focus asynchronously and can make the OS
+  pick a window the WM did not choose. `apply_intent` therefore restarts the existing
+  focus override (`unmanaged_or_minimized_timestamp`) after the switch: for 100 ms
+  `handle_window_focused` reassesses focus events against the WM's focus container.
 
 ### 9. Verification status
 
 Verified on the reference machine (Windows 11 build 28000, single 1920×1080 monitor at
-100 %): strip shown without stealing the foreground window; live sessions of the
-displayed workspace's windows feed stills that minimized windows show on their cards,
-including updates received while live; two minimized windows of the same application
-(PowerShell) form one card whose layers follow the minimize order (both stills are kept
-and shown as each window becomes the front layer); a window minimized from the start and
-never captured is drawn as a dark placeholder card — its surface measures ≈ 107 px tall
-in a column 20 % into the card and ≈ 101 px 12 px inside its inner edge, i.e. a
-trapezoid, and a click on it emits `RestoreWindows` with its ID; clicking the PowerShell
-card emits `RestoreWindows` with both window IDs in order and clicking its close button
-emits `CloseWindows` with both IDs; pausing hides the strip and resuming shows it; and
-shutdown is orderly (about 30–50 ms, well within the 2 s budget) with no helper process
-or screenshots left behind (`stage_runtime_smoke`). Hover, wheel paging, edge fade,
-stacking geometry, app icon placement and right-docked mirroring are covered by presenter
-unit tests; the perspective transform's geometry (pivot edge fixed, inner edge receded,
-mirrored for negative tilt) by `wm-platform` unit tests.
+100 %) by `stage_runtime_smoke`: strip shown without stealing the foreground window; live
+sessions of the displayed workspace's windows feed stills that minimized windows show on
+their cards, including updates received while live; two minimized windows of the same
+application (PowerShell) form one card whose layers follow the minimize order; a window
+minimized from the start and never captured is drawn as a dark placeholder card — its
+surface measures ≈ 107 px tall in a column 20 % into the card and ≈ 101 px 12 px inside
+its inner edge, i.e. a trapezoid. Clicking a card emits `SwitchToCard` with its
+applications and every window ID front-first and clicking its close button emits
+`CloseWindows`; dragging the PowerShell card onto the placeholder card emits
+`GroupCards`, and after applying it the grouped card renders on the centered one-card
+page with window A's still in front. Right-clicking the grouped card opens the native
+menu (a visible `#32768` window of the WM process; the screenshot area at the click point
+is 100 % changed while it is open); Escape dismisses it with the foreground window
+unchanged, no intent and no swallowed click (the next left click emits `SwitchToCard`
+with both applications and all three windows); clicking `Ungroup` emits `UngroupCard`,
+and applying it splits the card back into the PowerShell card and the dark placeholder
+card, which a second drag regroups (`GroupCards` again); clicking `Close all windows`
+emits `CloseWindows` with all three windows; each item click also leaves the foreground
+window unchanged. Pausing hides the strip and resuming shows it; shutdown is orderly
+(about 30 ms, well within the 2 s budget) with no helper process or screenshots left
+behind. The menu owner pattern was first confirmed with a throwaway Win32 harness
+(hidden `WS_POPUP` owner: Escape returns 0, item clicks return the item ID, the
+foreground is restored, the next click is delivered). Hover, wheel paging, edge fade,
+stacking geometry, app icon placement (including group card icons), the drag state
+machine (threshold, follow, drop target, cancel cases, wheel ignored, right-docked
+mirroring), `commands_for` and the group rules are covered by unit tests; the
+perspective transform's geometry by `wm-platform` unit tests, as is the menu owner
+window (hidden, activatable, destroyed with the strip).
 
-Not verified on real hardware: other Windows 11 builds (including stable 24H2/25H2),
+Not verified on real hardware: the stage switch against real applications (the
+minimize → restore → focus sequence with the 100 ms focus override, in particular with
+slow or foreground-locking apps), other Windows 11 builds (including stable 24H2/25H2),
 multi-monitor behaviour, the GPU-device-loss recovery path, right-docked strips, the
-capture border being disabled on a non-borderless-capable machine, and elevated windows
-(shown as placeholders). Missing frames degrade to placeholders.
+capture border being disabled on a non-borderless-capable machine, elevated windows
+(shown as placeholders), and menu item hit positions at scale factors other than 100 %.
+Missing frames degrade to placeholders.
 
 ### 10. Commands and paths
 
