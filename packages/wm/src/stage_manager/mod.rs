@@ -352,8 +352,9 @@ mod visuals {
   /// and tiled windows.
   pub const EDGE_MARGIN: f32 = 24.0;
 
-  /// Tilt of a card while hovered, in degrees.
-  pub const HOVER_TILT_DEG: f32 = 7.0;
+  /// Tilt of a card while hovered, in degrees: hovering straightens the
+  /// card upright.
+  pub const HOVER_TILT_DEG: f32 = 0.0;
 
   /// Scale of a card while hovered.
   pub const HOVER_SCALE: f32 = 1.06;
@@ -428,14 +429,13 @@ pub(crate) fn scaled(value: f32, unit: f32) -> i32 {
 /// Worked example for the default config at scale factor 1.0:
 ///
 /// 1. Hovered card width: 176 px * 1.06 = 186.56 px.
-/// 2. The card is tilted by 7° around its vertical axis and
-///    perspective-projected with camera distance 340: with half width
-///    93.28 px, the near half edge is magnified by 340 / (340 - 93.28 *
-///    sin 7°) = 340 / 328.632 = 1.034585 and the far half edge is minified
-///    by 340 / (340 + 11.368) = 340 / 351.368 = 0.96765.
-/// 3. Projected on-screen width: 93.28 * (1.034585 + 0.96765) = 186.77 px.
-/// 4. Reserved width: 24 (edge margin) + 186.77 + 24 (inner margin) =
-///    234.77, rounded to the nearest pixel = 235 px.
+/// 2. The hovered card is upright (hover tilt 0°), so the perspective
+///    projection leaves the width unchanged: 186.56 px.
+/// 3. Reserved width: 24 (edge margin) + 186.56 + 24 (inner margin) =
+///    234.56, rounded to the nearest pixel = 235 px.
+///
+/// At scale 2.0 (or `card_width: 352` at scale 1.0) the same arithmetic
+/// scales by 2: 234.56 * 2 = 469.12 → 469 px.
 // LINT: Rounded to the nearest pixel before truncating; card width is
 // bounded by config validation.
 #[allow(
@@ -528,15 +528,16 @@ mod tests {
   }
 
   /// The projection ratio is invariant under scaling, so the reserved
-  /// width doubles at scale factor 2.0: 2 * 234.77 = 469.54 → 470 px.
+  /// width doubles before rounding at scale factor 2.0: 2 * 234.56 =
+  /// 469.12 → 469 px.
   #[test]
   fn reserved_width_scales_with_scale_factor() {
-    assert_eq!(reserved_width(&enabled_config(), 2.0), 470);
+    assert_eq!(reserved_width(&enabled_config(), 2.0), 469);
   }
 
   /// A card width of 352 is twice the default 176, so at scale factor
-  /// 1.0 the whole strip scales by 2 and the reserved width doubles:
-  /// 2 * 234.77 = 469.54 → 470 px.
+  /// 1.0 the whole strip scales by 2 and the reserved width doubles
+  /// before rounding: 2 * 234.56 = 469.12 → 469 px.
   #[test]
   fn reserved_width_scales_with_card_width() {
     let config = StageManagerConfig {
@@ -546,7 +547,7 @@ mod tests {
     };
 
     assert_eq!(reserved_width(&enabled_config(), 1.0) * 2, 470);
-    assert_eq!(reserved_width(&config, 1.0), 470);
+    assert_eq!(reserved_width(&config, 1.0), 469);
   }
 
   /// `sync` prunes windows that are no longer minimized from the minimize

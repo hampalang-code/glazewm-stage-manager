@@ -1012,7 +1012,7 @@ mod tests {
       .unwrap_or_else(|| panic!("expected a card op"))
   }
 
-  /// Hovering a card straightens it to 7 deg and scales it to 1.06
+  /// Hovering a card straightens it upright (0 deg) and scales it to 1.06
   /// while its neighbour keeps its rest tilt; leaving the cursor
   /// restores 22 deg and scale 1.0.
   #[test]
@@ -1028,7 +1028,7 @@ mod tests {
 
     let hovered = presenter.frame(0.0);
     let (tilt, scale) = tilt_scale(&hovered, ids[0]);
-    assert_eq!(tilt, 7.0);
+    assert_eq!(tilt, 0.0);
     assert_eq!(scale, 1.06);
 
     // The neighbour keeps its rest tilt and scale.

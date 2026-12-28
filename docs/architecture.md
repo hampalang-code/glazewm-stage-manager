@@ -87,7 +87,7 @@ reserved = edge margin (24) + on-screen width of a hovered card + inner margin (
 ```
 
 in logical pixels, scaled by the design unit `scale_factor * card_width / 176`
-(`stage_manager::reserved_width`; 235 px at the default size and scale 1.0, 470 px at
+(`stage_manager::reserved_width`; 235 px at the default size and scale 1.0, 469 px at
 `card_width: 352` and scale 1.0). A monitor whose strip is hidden, disabled or
 failed reserves nothing and the layout gets the full working area back. The reservation
 is stored on the monitor (`Monitor::set_strip_reservation`, type
@@ -107,7 +107,7 @@ any rect is computed, and reports whether a reservation changed; in that case
 | Card | 176 × 112, tilted 22° about the vertical axis, perspective distance 340, corner radius 8 |
 | Strip layout | slot box 112 px tall (card height), 36 px gap whose first 24 px hold the label |
 | Margins | 24 px from the screen edge, 24 px to tiled windows |
-| Hover | tilt 7°, scale 1.06 |
+| Hover | upright (tilt 0°), scale 1.06 |
 | Motion | shift spring 0.42 s with damping ratio 0.86; appear/leave 0.30 s critically damped, opacity 0 → 1, scale 0.9 → 1 |
 | Edge fade | first and last visible card are blurred (sigma 6 px) at 0.6 opacity while more cards exist beyond them; the hovered card is never faded |
 
@@ -124,7 +124,7 @@ A spring's duration is its 2 % settling time.
 
 **Interaction** (`presenter::Presenter`):
 
-- Hovering a card straightens and enlarges it and shows a close button.
+- Hovering a card straightens it upright and enlarges it and shows a close button.
 - A click is a press and release on the same card. On the close button it closes the
   card's window (`CloseWindow`); elsewhere on the card it restores (unminimizes) and
   focuses the window (`RestoreWindow`, which runs `ToggleMinimized` followed by `Focus`
