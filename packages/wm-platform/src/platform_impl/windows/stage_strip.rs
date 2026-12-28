@@ -33,11 +33,12 @@ use windows::{
       WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
         DispatchMessageW, GetClassLongPtrW, GetWindowLongPtrW,
-        GetWindowThreadProcessId, IsWindow, MsgWaitForMultipleObjectsEx,
-        PeekMessageW, PostMessageW, RegisterClassW, SendMessageTimeoutW,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-        GCLP_HICON, GWLP_USERDATA, HICON, HWND_TOPMOST, ICON_BIG,
-        ICON_SMALL2, MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE,
+        GetWindowThreadProcessId, IsWindow, LoadCursorW,
+        MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
+        RegisterClassW, SendMessageTimeoutW, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, TranslateMessage, GCLP_HICON,
+        GWLP_USERDATA, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL2,
+        IDC_ARROW, MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE,
         QS_ALLINPUT, SEND_MESSAGE_TIMEOUT_FLAGS, SET_WINDOW_POS_FLAGS,
         SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
@@ -365,11 +366,27 @@ fn ensure_window_class() -> crate::Result<()> {
         )
       })?;
 
-      let wnd_class = WNDCLASSW {
-        lpfnWndProc: Some(strip_window_proc),
-        hInstance: hinstance.into(),
-        lpszClassName: w!("GlazeWMStageStrip"),
-        ..Default::default()
+      let wnd_class = {
+        // Without a class cursor, Windows leaves the busy (Wait) cursor
+        // in place while the strip is hovered; use the arrow cursor.
+        // SAFETY: `LoadCursorW` with a standard cursor id and a null
+        // instance returns the shared system arrow cursor.
+        let cursor =
+          unsafe { LoadCursorW(HINSTANCE::default(), IDC_ARROW) }
+            .map_err(|_| {
+              crate::Error::Platform(
+                "Failed to load the cursor for the strip window."
+                  .to_string(),
+              )
+            })?;
+
+        WNDCLASSW {
+          lpfnWndProc: Some(strip_window_proc),
+          hInstance: hinstance.into(),
+          hCursor: cursor,
+          lpszClassName: w!("GlazeWMStageStrip"),
+          ..Default::default()
+        }
       };
 
       // SAFETY: `wnd_class` outlives the call and holds a static class
@@ -772,13 +789,30 @@ mod tests {
 
   use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
-    UI::WindowsAndMessaging::{SendMessageW, WM_LBUTTONDOWN, WM_NULL},
+    UI::WindowsAndMessaging::{
+      GetClassLongPtrW, SendMessageW, GCLP_HCURSOR, WM_LBUTTONDOWN,
+      WM_NULL,
+    },
   };
 
   use super::{
     GetWindowLongPtrW, StripWindow, StripWindowShared, GWLP_USERDATA,
   };
   use crate::StripInput;
+
+  /// A window class without a cursor makes Windows show the busy (Wait)
+  /// cursor while the strip is hovered, so the class must define one.
+  #[test]
+  fn window_class_defines_a_cursor() {
+    let window = StripWindow::new(30, 30, 200, 120).expect("strip window");
+    let hwnd = HWND(window.hwnd());
+
+    // SAFETY: `hwnd` is a live window created on this thread; the query
+    // reads a class attribute.
+    let class_cursor = unsafe { GetClassLongPtrW(hwnd, GCLP_HCURSOR) };
+
+    assert_ne!(class_cursor, 0, "strip window class must define a cursor");
+  }
 
   /// Reads the strong reference count of the shared state stored in the
   /// window's userdata without affecting ownership.
