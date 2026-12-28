@@ -1,7 +1,7 @@
 //! Overlay strip window for the Stage Manager side strip.
 //!
 //! Public facades over the Windows-only `platform_impl` implementation.
-use crate::platform_impl;
+use crate::{models::Point, platform_impl};
 
 /// Input events delivered to a [`StripWindow`], in window-local physical
 /// pixels.
@@ -167,6 +167,63 @@ impl StripWindow {
   pub fn waker(&self) -> StripWaker {
     StripWaker { hwnd: self.hwnd() }
   }
+
+  /// Shows a native popup menu with the given items at the window-local
+  /// point (`x`, `y`), and returns the index of the item the user chose,
+  /// or `None` when the menu was dismissed.
+  ///
+  /// Disabled items (where `enabled` is `false`) are grayed. The menu is
+  /// left-aligned at the point and opens on either mouse button.
+  ///
+  /// **Blocks the calling thread** in the menu's own modal loop until the
+  /// user picks an item or dismisses the menu: no frames are rendered and
+  /// no other input is processed meanwhile. The strip window never
+  /// activates, so the menu reports the choice through the return value
+  /// rather than a window message.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when the menu cannot be created or shown.
+  pub fn show_context_menu(
+    &self,
+    items: &[&str],
+    enabled: &[bool],
+    x: i32,
+    y: i32,
+  ) -> crate::Result<Option<usize>> {
+    self.inner.show_context_menu(items, enabled, x, y)
+  }
+}
+
+/// Gets the current cursor position in physical screen pixels.
+///
+/// Used to follow the cursor while a card is dragged: the strip window
+/// never activates and would not receive mouse input once the cursor
+/// leaves it.
+///
+/// # Errors
+///
+/// Returns an error when the position cannot be queried (e.g. on a
+/// secure desktop such as an elevated UAC prompt).
+///
+/// # Platform-specific
+///
+/// This function is only available on Windows.
+pub fn cursor_position() -> crate::Result<Point> {
+  platform_impl::cursor_position()
+}
+
+/// Whether the left mouse button is currently down.
+///
+/// Polled by the strip runtime to detect the end of a drag, which can
+/// happen anywhere on the screen.
+///
+/// # Platform-specific
+///
+/// This function is only available on Windows.
+#[must_use]
+pub fn is_left_button_down() -> bool {
+  platform_impl::is_left_button_down()
 }
 
 /// A `Send + Sync` handle that wakes a [`StripWindow`]'s message loop.

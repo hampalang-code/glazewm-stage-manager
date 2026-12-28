@@ -12,10 +12,10 @@ use windows::{
   core::{w, PCWSTR},
   Win32::{
     Foundation::{
-      CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_FAILED,
+      CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WAIT_FAILED,
       WAIT_TIMEOUT, WPARAM,
     },
-    Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT},
+    Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, PAINTSTRUCT},
     Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
     System::{
       LibraryLoader::GetModuleHandleW,
@@ -27,21 +27,25 @@ use windows::{
     UI::{
       Controls::WM_MOUSELEAVE,
       Input::KeyboardAndMouse::{
-        TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+        GetAsyncKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+        VK_LBUTTON,
       },
       Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON},
       WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-        DispatchMessageW, GetClassLongPtrW, GetWindowLongPtrW,
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
+        GetClassLongPtrW, GetCursorPos, GetWindowLongPtrW,
         GetWindowThreadProcessId, IsWindow, LoadCursorW,
         MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
         RegisterClassW, SendMessageTimeoutW, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, TranslateMessage, GCLP_HICON,
-        GWLP_USERDATA, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL2,
-        IDC_ARROW, MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE,
-        QS_ALLINPUT, SEND_MESSAGE_TIMEOUT_FLAGS, SET_WINDOW_POS_FLAGS,
+        SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage,
+        GCLP_HICON, GWLP_USERDATA, HICON, HMENU, HWND_TOPMOST, ICON_BIG,
+        ICON_SMALL2, IDC_ARROW, MA_NOACTIVATE, MENU_ITEM_FLAGS, MF_GRAYED,
+        MF_STRING, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
+        SEND_MESSAGE_TIMEOUT_FLAGS, SET_WINDOW_POS_FLAGS,
         SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+        TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
         WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_GETICON,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
         WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUIT, WNDCLASSW,
@@ -53,6 +57,10 @@ use windows::{
 };
 
 use crate::StripInput;
+
+/// High bit of `GetAsyncKeyState`'s return value, set while the key is
+/// down.
+const KEY_DOWN_BIT: u16 = 0x8000;
 
 /// State shared between the window procedure and [`StripWindow`].
 ///
@@ -299,6 +307,67 @@ impl StripWindow {
       .collect()
   }
 
+  /// Shows a native popup menu at the given window-local point and
+  /// returns the index of the item the user chose, if any.
+  ///
+  /// Blocks the calling thread in the menu's own modal loop until the
+  /// user picks an item or dismisses the menu. The menu reports the
+  /// choice through the return value (`TPM_RETURNCMD`) instead of a
+  /// `WM_COMMAND` message (`TPM_NONOTIFY`), so the owner window never
+  /// has to be active to receive it.
+  pub(crate) fn show_context_menu(
+    &self,
+    items: &[&str],
+    enabled: &[bool],
+    x: i32,
+    y: i32,
+  ) -> crate::Result<Option<usize>> {
+    let menu = PopupMenu::create(items, enabled)?;
+
+    let mut point = POINT { x, y };
+
+    // SAFETY: `hwnd` refers to a window owned by this instance and
+    // `point` is a valid in/out coordinate pair.
+    if !unsafe { ClientToScreen(HWND(self.hwnd), &raw mut point) }
+      .as_bool()
+    {
+      return Err(crate::Error::Platform(
+        "Failed to convert the menu position to screen coordinates."
+          .to_string(),
+      ));
+    }
+
+    // SAFETY: `menu` is a valid menu handle; the flags only select the
+    // return-value and alignment behaviour and the position is a screen
+    // point. With `TPM_RETURNCMD` the return value is the chosen item's
+    // ID (0 when the menu was dismissed), not a success flag.
+    let chosen = unsafe {
+      TrackPopupMenuEx(
+        menu.handle(),
+        TPM_RETURNCMD.0
+          | TPM_NONOTIFY.0
+          | TPM_RIGHTBUTTON.0
+          | TPM_LEFTALIGN.0,
+        point.x,
+        point.y,
+        HWND(self.hwnd),
+        None,
+      )
+    };
+
+    // A menu whose owner is not the foreground window leaves the thread
+    // in a menu-mode state that swallows the next click; a posted no-op
+    // message clears it.
+    // SAFETY: `hwnd` refers to a window owned by this instance.
+    unsafe {
+      let _ = PostMessageW(HWND(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+    }
+
+    let id = usize::try_from(chosen.0)?;
+
+    Ok((id != 0).then(|| id - 1))
+  }
+
   /// Pumps and dispatches all currently queued messages.
   ///
   /// Returns `false` when `WM_QUIT` was received.
@@ -347,6 +416,93 @@ pub(crate) fn wake_strip_window(hwnd: isize) -> crate::Result<()> {
   // simply fails the call, which is reported as an error.
   unsafe { PostMessageW(HWND(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) }
     .map_err(crate::Error::from)
+}
+
+/// Gets the current cursor position in physical screen pixels.
+pub(crate) fn cursor_position() -> crate::Result<crate::Point> {
+  let mut point = POINT::default();
+
+  // SAFETY: `point` is a valid output for the query.
+  unsafe { GetCursorPos(&raw mut point) }?;
+
+  Ok(crate::Point {
+    x: point.x,
+    y: point.y,
+  })
+}
+
+/// Whether the left mouse button is currently down.
+///
+/// Reads the asynchronous key state, which works regardless of which
+/// window receives the mouse input.
+pub(crate) fn is_left_button_down() -> bool {
+  // SAFETY: Querying a key state has no side effects.
+  #[allow(clippy::cast_sign_loss)]
+  let state = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } as u16;
+
+  state & KEY_DOWN_BIT != 0
+}
+
+/// A popup menu that is destroyed on drop.
+struct PopupMenu {
+  /// Raw menu handle.
+  hmenu: HMENU,
+}
+
+impl PopupMenu {
+  /// Creates a popup menu with one string item per entry, numbered from
+  /// 1; disabled entries are grayed.
+  fn create(items: &[&str], enabled: &[bool]) -> crate::Result<Self> {
+    // SAFETY: Creating a menu has no preconditions; a null result is an
+    // error.
+    let hmenu = unsafe { CreatePopupMenu() }.map_err(|err| {
+      crate::Error::Platform(format!(
+        "Failed to create the stage card context menu: {err}"
+      ))
+    })?;
+
+    let menu = Self { hmenu };
+
+    for (index, (item, is_enabled)) in
+      items.iter().zip(enabled.iter()).enumerate()
+    {
+      let text: Vec<u16> = item.encode_utf16().chain(Some(0)).collect();
+      let flags = if *is_enabled {
+        MF_STRING
+      } else {
+        MENU_ITEM_FLAGS(MF_STRING.0 | MF_GRAYED.0)
+      };
+
+      // SAFETY: `hmenu` is a valid menu, the text is null-terminated and
+      // the item ID is a non-zero number.
+      let appended = unsafe {
+        AppendMenuW(hmenu, flags, index + 1, PCWSTR(text.as_ptr()))
+      };
+
+      if let Err(err) = appended {
+        return Err(crate::Error::Platform(format!(
+          "Failed to add the item '{item}' to the stage card context \
+           menu: {err}"
+        )));
+      }
+    }
+
+    Ok(menu)
+  }
+
+  /// Raw menu handle.
+  fn handle(&self) -> HMENU {
+    self.hmenu
+  }
+}
+
+impl Drop for PopupMenu {
+  fn drop(&mut self) {
+    // SAFETY: `hmenu` is a menu created for this instance.
+    unsafe {
+      let _ = DestroyMenu(self.hmenu);
+    }
+  }
 }
 
 /// Registers the strip window class exactly once per process.
@@ -790,13 +946,15 @@ mod tests {
   use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     UI::WindowsAndMessaging::{
-      GetClassLongPtrW, SendMessageW, GCLP_HCURSOR, WM_LBUTTONDOWN,
+      GetClassLongPtrW, GetMenuItemCount, GetMenuItemInfoW, SendMessageW,
+      GCLP_HCURSOR, MENUITEMINFOW, MF_GRAYED, MIIM_STATE, WM_LBUTTONDOWN,
       WM_NULL,
     },
   };
 
   use super::{
-    GetWindowLongPtrW, StripWindow, StripWindowShared, GWLP_USERDATA,
+    GetWindowLongPtrW, PopupMenu, StripWindow, StripWindowShared,
+    GWLP_USERDATA,
   };
   use crate::StripInput;
 
@@ -873,5 +1031,40 @@ mod tests {
       ),
       "input integrity after dispatching messages"
     );
+  }
+
+  /// The popup menu has one item per entry, numbered from 1, and a
+  /// disabled entry is grayed.
+  #[test]
+  fn popup_menu_items_follow_the_entries_and_gray_disabled_ones() {
+    let menu =
+      PopupMenu::create(&["Ungroup", "Close all windows"], &[false, true])
+        .expect("popup menu");
+
+    // SAFETY: `menu` is a live menu created above.
+    let count = unsafe { GetMenuItemCount(menu.handle()) };
+    assert_eq!(count, 2);
+
+    // A grayed item carries the `MF_GRAYED` bit in its state.
+    let is_grayed = |index: u32| {
+      let mut info = MENUITEMINFOW {
+        cbSize: u32::try_from(std::mem::size_of::<MENUITEMINFOW>())
+          .unwrap(),
+        fMask: MIIM_STATE,
+        ..Default::default()
+      };
+
+      // SAFETY: `menu` is a live menu and `info` a valid output with its
+      // size set.
+      unsafe {
+        GetMenuItemInfoW(menu.handle(), index, true, &raw mut info)
+      }
+      .expect("menu item info");
+
+      info.fState.0 & MF_GRAYED.0 != 0
+    };
+
+    assert!(is_grayed(0), "Ungroup is disabled");
+    assert!(!is_grayed(1), "Close all windows is enabled");
   }
 }
