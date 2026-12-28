@@ -41,7 +41,8 @@ general:
   show_all_in_taskbar: false
 
 # Optional stage manager side strip. Shows the minimized windows of the
-# workspace currently displayed on each monitor as a strip of cards.
+# workspace currently displayed on each monitor, grouped into one card
+# per application, as a strip of stacked app cards.
 # ** Exclusive to Windows 11 due to API limitations.
 # stage_manager:
 #   # Whether the stage manager strip is enabled.

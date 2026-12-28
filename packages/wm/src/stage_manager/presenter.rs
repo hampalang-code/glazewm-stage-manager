@@ -198,17 +198,18 @@ pub struct Frame {
 /// A drawing instruction for the strip renderer.
 #[derive(Debug)]
 pub enum DrawOp {
-  /// A card showing a minimized window.
+  /// One layer of a card, showing a minimized window of the card's
+  /// application.
   Card {
-    /// ID of the window shown in the card.
+    /// ID of the window shown in this layer.
     window_id: Uuid,
 
-    /// Un-transformed card rectangle; tilt, perspective, and scale are
+    /// Un-transformed layer rectangle; tilt, perspective, and scale are
     /// applied about its center by the renderer.
     rect: Rect,
 
     /// Signed tilt around the vertical axis in degrees; positive means
-    /// the card's right edge is farther from the viewer.
+    /// the layer's right edge is farther from the viewer.
     tilt_deg: f32,
 
     /// Scale factor applied about the rectangle's center.
@@ -217,15 +218,33 @@ pub enum DrawOp {
     /// Opacity (0..=1).
     opacity: f32,
 
-    /// Whether a still picture is available for the window; a card
-    /// without one is drawn as a placeholder.
+    /// Whether a still picture is available for the layer's window; a
+    /// layer without one is drawn as a placeholder.
     has_picture: bool,
 
-    /// Whether the card should be blurred (edge fade).
+    /// Whether the layer should be blurred (edge fade).
     blur: bool,
+
+    /// Whether this is the card's front layer (its most recently
+    /// minimized window). Only the front layer draws a placeholder's
+    /// centered icon.
+    is_front: bool,
   },
 
-  /// The label below a card, showing the window's title.
+  /// The app icon overlay at the bottom-left corner of a card's front
+  /// layer, drawn untilted and unblurred.
+  AppIcon {
+    /// ID of the card's front window, whose application icon is drawn.
+    window_id: Uuid,
+
+    /// Final axis-aligned rectangle in strip-local physical pixels.
+    rect: Rect,
+
+    /// Opacity (0..=1), following the card's appear/leave and edge fade.
+    opacity: f32,
+  },
+
+  /// The label below a card, showing the front window's title.
   Label {
     /// Text of the label.
     text: String,
@@ -257,6 +276,10 @@ pub enum DrawOp {
 /// [`StageIntent`]s. It performs no rendering, no platform calls, and
 /// keeps no clocks: time is passed in via [`Presenter::frame`].
 ///
+/// Cards are keyed by their application (`CardSnapshot::app_key`), so a
+/// card keeps its animation state while the minimized windows of the
+/// application change.
+///
 /// All emitted rectangles are computed in floating-point physical
 /// pixels in a canonical left-docked space, rounded to the nearest
 /// integer pixel, and mirrored for strips docked to the right side.
@@ -267,9 +290,9 @@ pub struct Presenter {
   layout: StripLayout,
   cards: Vec<CardState>,
   leaving: Vec<CardState>,
-  hovered: Option<Uuid>,
+  hovered: Option<String>,
   cursor: Option<(i32, i32)>,
-  pressed: Option<Uuid>,
+  pressed: Option<String>,
   scroll: Scroll,
   pictures: HashSet<Uuid>,
 }
@@ -303,7 +326,7 @@ impl Presenter {
 
   /// Reconciles the strip's cards with the given snapshot.
   ///
-  /// Cards are keyed by `window_id`: new cards appear at their slot,
+  /// Cards are keyed by `app_key`: new cards appear at their slot,
   /// missing cards fade out and are then dropped, and cards that stay
   /// keep their animation state and shift to their new slot if it
   /// changed.
@@ -314,8 +337,8 @@ impl Presenter {
     let mut next = Vec::with_capacity(strip.cards.len());
 
     for snapshot in strip.cards {
-      let state = match Self::take_card(&mut previous, snapshot.window_id)
-        .or_else(|| Self::take_card(&mut self.leaving, snapshot.window_id))
+      let state = match Self::take_card(&mut previous, &snapshot.app_key)
+        .or_else(|| Self::take_card(&mut self.leaving, &snapshot.app_key))
       {
         Some(mut card) => {
           card.data = snapshot;
@@ -350,21 +373,22 @@ impl Presenter {
       .cards
       .iter()
       .chain(self.leaving.iter())
-      .map(|card| card.data.window_id)
+      .flat_map(|card| {
+        card.data.windows.iter().map(|window| window.window_id)
+      })
       .collect();
 
     self.pictures.retain(|window_id| live.contains(window_id));
   }
 
-  /// Removes the card with the given window ID from the list, returning
-  /// it.
+  /// Removes the card with the given application key from the list,
+  /// returning it.
   fn take_card(
     cards: &mut Vec<CardState>,
-    window_id: Uuid,
+    app_key: &str,
   ) -> Option<CardState> {
-    let position = cards
-      .iter()
-      .position(|card| card.data.window_id == window_id)?;
+    let position =
+      cards.iter().position(|card| card.data.app_key == app_key)?;
 
     Some(cards.remove(position))
   }
@@ -417,11 +441,12 @@ impl Presenter {
       .layout
       .card_at(x, y)
       .and_then(|index| self.cards.get(index))
-      .map(|card| card.data.window_id);
+      .map(|card| card.data.app_key.clone());
 
     if hovered != self.hovered {
-      self.retarget_hover(self.hovered, 0.0);
-      self.retarget_hover(hovered, 1.0);
+      let previous = self.hovered.clone();
+      self.retarget_hover(previous.as_deref(), 0.0);
+      self.retarget_hover(hovered.as_deref(), 1.0);
       self.hovered = hovered;
     }
   }
@@ -431,7 +456,7 @@ impl Presenter {
     self.cursor = None;
 
     let hovered = self.hovered.take();
-    self.retarget_hover(hovered, 0.0);
+    self.retarget_hover(hovered.as_deref(), 0.0);
   }
 
   /// Updates the overlay geometry, re-laying out the strip.
@@ -468,8 +493,8 @@ impl Presenter {
 
   /// Reports whether a still picture is available for the given window.
   ///
-  /// Cards of windows without a reported picture are drawn as a
-  /// placeholder by the renderer.
+  /// Card layers of windows without a reported picture are drawn as
+  /// placeholders by the renderer.
   pub fn set_picture_available(
     &mut self,
     window_id: Uuid,
@@ -489,36 +514,40 @@ impl Presenter {
 
   /// Records a left button press at the current cursor position.
   pub fn on_button_down(&mut self) {
-    self.pressed = self.hovered;
+    self.pressed = self.hovered.clone();
   }
 
   /// Ends a left button press, returning the intent the click produced.
   ///
   /// A click is a press and release on the same card: releasing on the
-  /// close button of the hovered card closes its window, releasing
-  /// elsewhere on the card restores and focuses its window, and
-  /// releasing anywhere else yields no intent.
+  /// close button of the hovered card closes all of its windows,
+  /// releasing elsewhere on the card restores and focuses all of its
+  /// windows, and releasing anywhere else yields no intent. Window IDs
+  /// are ordered front window first, as in the card snapshot.
   pub fn on_button_up(&mut self) -> Option<StageIntent> {
     let pressed = self.pressed.take()?;
 
-    if Some(pressed) != self.hovered {
+    if self.hovered.as_deref() != Some(pressed.as_str()) {
       return None;
     }
 
     let card = self
       .cards
       .iter()
-      .find(|card| card.data.window_id == pressed)?;
+      .find(|card| card.data.app_key == pressed)?;
+
+    let window_ids: Vec<Uuid> = card
+      .data
+      .windows
+      .iter()
+      .map(|window| window.window_id)
+      .collect();
 
     if self.is_cursor_on_close_button(card) {
-      return Some(StageIntent::CloseWindow {
-        window_id: card.data.window_id,
-      });
+      return Some(StageIntent::CloseWindows { window_ids });
     }
 
-    Some(StageIntent::RestoreWindow {
-      window_id: card.data.window_id,
-    })
+    Some(StageIntent::RestoreWindows { window_ids })
   }
 
   /// Whether the current cursor is on the card's close button.
@@ -584,17 +613,17 @@ impl Presenter {
     )
   }
 
-  /// Starts the hover spring of the card with the given window ID
+  /// Starts the hover spring of the card with the given application key
   /// towards `to`, if such a card exists.
-  fn retarget_hover(&mut self, window_id: Option<Uuid>, to: f32) {
-    let Some(window_id) = window_id else {
+  fn retarget_hover(&mut self, app_key: Option<&str>, to: f32) {
+    let Some(app_key) = app_key else {
       return;
     };
 
     if let Some(card) = self
       .cards
       .iter_mut()
-      .find(|card| card.data.window_id == window_id)
+      .find(|card| card.data.app_key == app_key)
     {
       card.hover.retarget(to, SHIFT_DURATION_SECS, SHIFT_ZETA);
     }
@@ -654,11 +683,11 @@ impl Presenter {
     }
 
     // The hovered card must exist and be visible.
-    let hovered_visible = self.hovered.is_some_and(|id| {
+    let hovered_visible = self.hovered.as_ref().is_some_and(|app_key| {
       self
         .cards
         .iter()
-        .any(|card| card.data.window_id == id && card.visible)
+        .any(|card| &card.data.app_key == app_key && card.visible)
     });
     if !hovered_visible {
       self.hovered = None;
@@ -677,10 +706,9 @@ impl Presenter {
       self.cards.iter().filter(|card| card.visible).collect();
     order.sort_by_key(|card| Reverse(card.slot));
 
-    if let Some(position) = order
-      .iter()
-      .position(|card| Some(card.data.window_id) == self.hovered)
-    {
+    if let Some(position) = order.iter().position(|card| {
+      self.hovered.as_deref() == Some(card.data.app_key.as_str())
+    }) {
       let hovered = order.remove(position);
       order.push(hovered);
     }
@@ -698,11 +726,18 @@ impl Presenter {
 
   /// Drawing instructions of a single card.
   ///
-  /// Emits the card, its label, and (while hovered) the close button.
-  /// Cards at a clipped edge of the strip are blurred and dimmed, except
-  /// the hovered card.
+  /// Emits the card's layers from the back layer to the front layer,
+  /// then the app icon overlay, the label, and (while hovered) the close
+  /// button. Cards at a clipped edge of the strip are blurred and dimmed,
+  /// except the hovered card; the app icon follows the opacity but is
+  /// never blurred.
   fn card_ops(&self, card: &CardState) -> Vec<DrawOp> {
-    let is_hovered = Some(card.data.window_id) == self.hovered;
+    let Some(front_window) = card.data.windows.first() else {
+      return Vec::new();
+    };
+
+    let is_hovered =
+      self.hovered.as_deref() == Some(card.data.app_key.as_str());
     // LINT: `edge_fade` is exactly 0 or 1 from the layout, so an exact
     // comparison is intentional.
     #[allow(clippy::float_cmp)]
@@ -712,23 +747,40 @@ impl Presenter {
     } else {
       card.appear.value
     };
+    let tilt_deg = if self.is_right_docked() {
+      -card.tilt()
+    } else {
+      card.tilt()
+    };
+    let scale = card.scale();
 
-    let mut ops = vec![DrawOp::Card {
-      window_id: card.data.window_id,
-      rect: self.mirrored(self.card_rect(card)),
-      tilt_deg: if self.is_right_docked() {
-        -card.tilt()
-      } else {
-        card.tilt()
-      },
-      scale: card.scale(),
+    let layer_count =
+      card.data.windows.len().min(visuals::MAX_CARD_LAYERS);
+    let mut ops = Vec::with_capacity(layer_count + 3);
+
+    for depth in (0..layer_count).rev() {
+      let window = &card.data.windows[depth];
+
+      ops.push(DrawOp::Card {
+        window_id: window.window_id,
+        rect: self.mirrored(self.layer_rect(card, depth)),
+        tilt_deg,
+        scale,
+        opacity,
+        has_picture: self.pictures.contains(&window.window_id),
+        blur: faded,
+        is_front: depth == 0,
+      });
+    }
+
+    ops.push(DrawOp::AppIcon {
+      window_id: front_window.window_id,
+      rect: self.mirrored(self.app_icon_rect(card)),
       opacity,
-      has_picture: self.pictures.contains(&card.data.window_id),
-      blur: faded,
-    }];
+    });
 
     ops.push(DrawOp::Label {
-      text: card.data.title.clone(),
+      text: front_window.title.clone(),
       rect: self.mirrored(self.label_rect(card)),
       opacity,
       align_right: self.is_right_docked(),
@@ -749,24 +801,52 @@ impl Presenter {
     card.slot_rect.height() - scaled(visuals::LABEL_HEIGHT, self.unit())
   }
 
-  /// Rectangle of the card's label zone, below the slot box.
-  // LINT: Rounded to the nearest pixel before truncating.
-  #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-  fn label_rect(&self, card: &CardState) -> Rect {
-    let label_height = scaled(visuals::LABEL_HEIGHT, self.unit());
+  /// Width and height of a card at rest, in physical pixels.
+  // LINT: Card sizes are bounded by config validation.
+  #[allow(clippy::cast_precision_loss)]
+  fn card_size(&self) -> (f32, f32) {
+    let width = self.config.card_width as f32 * self.geometry.scale_factor;
 
-    Rect::from_xy(
-      card.slot_rect.x(),
-      card.y.value.round() as i32 + self.box_height(card),
-      card.slot_rect.width(),
-      label_height,
+    (width, width * visuals::CARD_ASPECT)
+  }
+
+  /// Rectangle of the card's label zone, below the slot box.
+  ///
+  /// The label is indented by the part of the app icon that overlaps the
+  /// label zone plus a small gap, so the text starts to the right of the
+  /// corner icon.
+  // LINT: Pixel values are bounded; rounding happens once per rect.
+  #[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+  )]
+  fn label_rect(&self, card: &CardState) -> Rect {
+    let unit = self.unit();
+    let label_height = scaled(visuals::LABEL_HEIGHT, unit);
+    let indent = (1.0 - visuals::APP_ICON_LEFT_OVERHANG)
+      * visuals::APP_ICON_SIZE
+      * unit
+      + visuals::APP_ICON_LABEL_GAP * unit;
+    let (card_width, _) = self.card_size();
+
+    let top = card.y.value + self.box_height(card) as f32;
+
+    rounded_rect(
+      card.slot_rect.x() as f32 + indent,
+      top,
+      card_width - indent,
+      label_height as f32,
     )
   }
 
-  /// Rectangle of a card in left-docked space.
+  /// Rectangle of the app icon of a card in left-docked space.
   ///
-  /// The card sits at the top-left of its slot with its configured
-  /// dimensions.
+  /// The icon is anchored to the outer bottom-left corner of the card's
+  /// scaled front rect: it overhangs the left edge and hangs below the
+  /// bottom edge by fixed fractions of the icon size. The icon scales
+  /// with the card's current appear and hover scale, and is never
+  /// tilted.
   // LINT: Pixel values are bounded; rounding happens once per rect.
   #[allow(
     clippy::cast_precision_loss,
@@ -774,16 +854,66 @@ impl Presenter {
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss
   )]
+  fn app_icon_rect(&self, card: &CardState) -> Rect {
+    let card_rect = self.card_rect(card);
+    let scale = card.scale();
+
+    let center_x =
+      f32::midpoint(card_rect.left as f32, card_rect.right as f32);
+    let center_y =
+      f32::midpoint(card_rect.top as f32, card_rect.bottom as f32);
+    let scaled_left = center_x - card_rect.width() as f32 * scale / 2.0;
+    let scaled_bottom = center_y + card_rect.height() as f32 * scale / 2.0;
+
+    let size = visuals::APP_ICON_SIZE * self.unit() * scale;
+    let left = scaled_left - visuals::APP_ICON_LEFT_OVERHANG * size;
+    let top =
+      scaled_bottom - (1.0 - visuals::APP_ICON_BOTTOM_OVERHANG) * size;
+
+    rounded_rect(left, top, size, size)
+  }
+
+  /// Rectangle of the front layer of a card in left-docked space.
   fn card_rect(&self, card: &CardState) -> Rect {
-    let scale_factor = self.geometry.scale_factor;
-    let card_width = self.config.card_width as f32 * scale_factor;
-    let card_height = card_width * visuals::CARD_ASPECT;
+    self.layer_rect(card, 0)
+  }
+
+  /// Rectangle of a card layer in left-docked space.
+  ///
+  /// Depth 0 is the front layer, sitting at the bottom of the slot box
+  /// with the card's configured dimensions. Each layer behind it (depth
+  /// `k`) shrinks by `STACK_SHRINK` per depth, shifts up by `k` stack
+  /// steps and towards the stage by `STACK_INWARD_FACTOR` stack steps,
+  /// where a stack step is `STACK_STEP_RATIO` of the card height.
+  // LINT: Pixel values are bounded; rounding happens once per rect.
+  #[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+  )]
+  fn layer_rect(&self, card: &CardState, depth: usize) -> Rect {
+    let (card_width, card_height) = self.card_size();
+    let front_left = card.slot_rect.x() as f32;
+    let front_top =
+      card.y.value + self.box_height(card) as f32 - card_height;
+    let center_x = front_left + card_width / 2.0;
+    let center_y = front_top + card_height / 2.0;
+
+    let step = visuals::STACK_STEP_RATIO * card_height;
+    let depth_f = depth as f32;
+    let shrink = 1.0 - visuals::STACK_SHRINK * depth_f;
+    let width = card_width * shrink;
+    let height = card_height * shrink;
+    let offset = depth_f * step;
+    let layer_center_x = center_x + visuals::STACK_INWARD_FACTOR * offset;
+    let layer_center_y = center_y - offset;
 
     rounded_rect(
-      card.slot_rect.x() as f32,
-      card.y.value,
-      card_width,
-      card_height,
+      layer_center_x - width / 2.0,
+      layer_center_y - height / 2.0,
+      width,
+      height,
     )
   }
 }
@@ -797,7 +927,7 @@ mod tests {
   use crate::stage_manager::{
     intent::StageIntent,
     presenter::{DrawOp, Frame, Presenter, StripGeometry},
-    snapshot::{CardSnapshot, MonitorStrip},
+    snapshot::{CardSnapshot, CardWindowSnapshot, MonitorStrip},
   };
 
   /// Creates an enabled stage manager config with default visuals.
@@ -818,13 +948,33 @@ mod tests {
     }
   }
 
-  /// Creates a card snapshot for the given window.
-  fn card(window_id: Uuid, title: &str) -> CardSnapshot {
-    CardSnapshot {
+  /// Creates a card window snapshot for the given window.
+  fn window(window_id: Uuid, title: &str) -> CardWindowSnapshot {
+    CardWindowSnapshot {
       window_id,
       native_window_id: wm_platform::WindowId(1),
       title: title.to_string(),
     }
+  }
+
+  /// Creates an app card snapshot with the given windows, front first.
+  fn card(
+    app_key: &str,
+    windows: Vec<CardWindowSnapshot>,
+  ) -> CardSnapshot {
+    CardSnapshot {
+      app_key: app_key.to_string(),
+      windows,
+    }
+  }
+
+  /// Creates a single-window app card titled `title`.
+  fn single_card(
+    app_key: &str,
+    window_id: Uuid,
+    title: &str,
+  ) -> CardSnapshot {
+    card(app_key, vec![window(window_id, title)])
   }
 
   /// Creates a visible strip with the given cards.
@@ -840,14 +990,20 @@ mod tests {
     }
   }
 
-  /// Creates `count` cards titled "1" to "n" in snapshot order, along with
-  /// their window IDs.
+  /// Creates `count` single-window cards titled "1" to "n" in snapshot
+  /// order, along with their window IDs.
   fn cards_with_titles(count: usize) -> (Vec<CardSnapshot>, Vec<Uuid>) {
     let ids: Vec<Uuid> = (0..count).map(|_| Uuid::new_v4()).collect();
     let cards = ids
       .iter()
       .enumerate()
-      .map(|(index, id)| card(*id, &(index + 1).to_string()))
+      .map(|(index, id)| {
+        single_card(
+          &format!("app-{}", index + 1),
+          *id,
+          &(index + 1).to_string(),
+        )
+      })
       .collect();
 
     (cards, ids)
@@ -861,6 +1017,126 @@ mod tests {
         return;
       }
     }
+  }
+
+  /// Accessors of a card layer op.
+  struct LayerOp {
+    /// Un-transformed layer rectangle.
+    rect: Rect,
+    /// Signed tilt in degrees.
+    tilt_deg: f32,
+    /// Scale about the center.
+    scale: f32,
+    /// Opacity.
+    opacity: f32,
+    /// Whether the layer has a picture.
+    has_picture: bool,
+    /// Whether the layer is blurred.
+    blur: bool,
+    /// Whether the layer is the card's front layer.
+    is_front: bool,
+  }
+
+  /// Finds the card layer op showing the given window.
+  fn layer(frame: &Frame, window_id: Uuid) -> LayerOp {
+    frame
+      .ops
+      .iter()
+      .find_map(|op| match op {
+        DrawOp::Card {
+          window_id: id,
+          rect,
+          tilt_deg,
+          scale,
+          opacity,
+          has_picture,
+          blur,
+          is_front,
+        } if *id == window_id => Some(LayerOp {
+          rect: rect.clone(),
+          tilt_deg: *tilt_deg,
+          scale: *scale,
+          opacity: *opacity,
+          has_picture: *has_picture,
+          blur: *blur,
+          is_front: *is_front,
+        }),
+        _ => None,
+      })
+      .unwrap_or_else(|| panic!("expected a card op"))
+  }
+
+  /// Window IDs of the card layer ops in draw order.
+  fn layer_order(frame: &Frame) -> Vec<Uuid> {
+    frame
+      .ops
+      .iter()
+      .filter_map(|op| match op {
+        DrawOp::Card { window_id, .. } => Some(*window_id),
+        _ => None,
+      })
+      .collect()
+  }
+
+  /// Rectangle of the card layer op showing the given window.
+  fn card_rect(frame: &Frame, window_id: Uuid) -> Rect {
+    layer(frame, window_id).rect
+  }
+
+  /// Tilt and scale of the card layer op showing the given window.
+  fn tilt_scale(frame: &Frame, window_id: Uuid) -> (f32, f32) {
+    let layer = layer(frame, window_id);
+
+    (layer.tilt_deg, layer.scale)
+  }
+
+  /// Whether the card layer op showing the given window expects a
+  /// picture.
+  fn has_picture(frame: &Frame, window_id: Uuid) -> bool {
+    layer(frame, window_id).has_picture
+  }
+
+  /// Opacity and blur of the card layer op showing the given window.
+  fn opacity_blur(frame: &Frame, window_id: Uuid) -> (f32, bool) {
+    let layer = layer(frame, window_id);
+
+    (layer.opacity, layer.blur)
+  }
+
+  /// Finds the app icon op of the card whose front window is the given
+  /// window, returning its rect and opacity.
+  fn app_icon(frame: &Frame, window_id: Uuid) -> (Rect, f32) {
+    frame
+      .ops
+      .iter()
+      .find_map(|op| match op {
+        DrawOp::AppIcon {
+          window_id: id,
+          rect,
+          opacity,
+        } if *id == window_id => Some((rect.clone(), *opacity)),
+        _ => None,
+      })
+      .unwrap_or_else(|| panic!("expected an app icon op"))
+  }
+
+  /// Finds the label op showing the given text.
+  fn label(frame: &Frame, text: &str) -> (Rect, f32, bool) {
+    frame
+      .ops
+      .iter()
+      .find_map(|op| match op {
+        DrawOp::Label {
+          text: label_text,
+          rect,
+          opacity,
+          align_right,
+        } if label_text == text => {
+          Some((rect.clone(), *opacity, *align_right))
+        }
+        _ => None,
+      })
+      .unwrap_or_else(|| panic!("expected a label op"))
   }
 
   #[test]
@@ -879,33 +1155,23 @@ mod tests {
   fn appearing_card_fades_in_from_scaled_down_to_rest() {
     let window_id = Uuid::new_v4();
     let mut presenter = Presenter::new(config(), geometry());
-    presenter.apply_snapshot(strip(vec![card(window_id, "window")]));
+    presenter.apply_snapshot(strip(vec![single_card(
+      "app", window_id, "window",
+    )]));
 
     let first = presenter.frame(0.0);
 
-    let Some(DrawOp::Card { opacity, scale, .. }) = first
-      .ops
-      .iter()
-      .find(|op| matches!(op, DrawOp::Card { window_id: id, .. } if *id == window_id))
-    else {
-      panic!("expected a card op for the appearing card");
-    };
-    assert_eq!(*opacity, 0.0);
-    assert_eq!(*scale, 0.9);
+    let appearing = layer(&first, window_id);
+    assert_eq!(appearing.opacity, 0.0);
+    assert_eq!(appearing.scale, 0.9);
     assert!(first.is_animating);
 
     settle(&mut presenter);
     let settled = presenter.frame(0.0);
 
-    let Some(DrawOp::Card { opacity, scale, .. }) = settled
-      .ops
-      .iter()
-      .find(|op| matches!(op, DrawOp::Card { window_id: id, .. } if *id == window_id))
-    else {
-      panic!("expected a card op for the settled card");
-    };
-    assert_eq!(*opacity, 1.0);
-    assert_eq!(*scale, 1.0);
+    let resting = layer(&settled, window_id);
+    assert_eq!(resting.opacity, 1.0);
+    assert_eq!(resting.scale, 1.0);
     assert!(!settled.is_animating);
   }
 
@@ -917,22 +1183,18 @@ mod tests {
     let removed_id = Uuid::new_v4();
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(vec![
-      card(staying_id, "1"),
-      card(removed_id, "2"),
+      single_card("staying", staying_id, "1"),
+      single_card("removed", removed_id, "2"),
     ]));
     settle(&mut presenter);
 
-    presenter.apply_snapshot(strip(vec![card(staying_id, "1")]));
+    presenter.apply_snapshot(strip(vec![single_card(
+      "staying", staying_id, "1",
+    )]));
     let fading = presenter.frame(0.016);
 
-    let Some(DrawOp::Card { opacity, .. }) = fading
-      .ops
-      .iter()
-      .find(|op| matches!(op, DrawOp::Card { window_id: id, .. } if *id == removed_id))
-    else {
-      panic!("expected a card op for the fading card");
-    };
-    assert!(*opacity < 1.0);
+    let fading_layer = layer(&fading, removed_id);
+    assert!(fading_layer.opacity < 1.0);
     assert!(fading.is_animating);
 
     settle(&mut presenter);
@@ -942,7 +1204,7 @@ mod tests {
       !settled
         .ops
         .iter()
-        .any(|op| matches!(op, DrawOp::Card { window_id: id, .. } if *id == removed_id)),
+        .any(|op| matches!(op, DrawOp::Card { window_id, .. } if *window_id == removed_id)),
       "expected no ops for the removed card after the fade"
     );
   }
@@ -950,8 +1212,9 @@ mod tests {
   /// A card whose position in the snapshot changed slides to its new slot
   /// with the shift spring and settles exactly on its slot.
   ///
-  /// Uses 6 cards so the visible page fills the capacity: slot y
-  /// positions are 89 and 237.
+  /// Uses 6 cards so the visible page fills the capacity: slot ys are 35
+  /// and 201, and the front card sits 18 px above the slot box bottom,
+  /// so the card tops are 53 and 219.
   #[test]
   fn reordered_card_slides_to_new_slot_and_settles_exactly() {
     let (cards, ids) = cards_with_titles(6);
@@ -960,7 +1223,7 @@ mod tests {
     settle(&mut presenter);
 
     // Swap the first two cards: the card on slot 1 slides from card top
-    // y = 237 to card top y = 89.
+    // y = 219 to card top y = 53.
     let mut reordered = cards.clone();
     reordered.swap(0, 1);
     presenter.apply_snapshot(strip(reordered));
@@ -968,48 +1231,18 @@ mod tests {
 
     assert!(sliding.is_animating);
 
-    let Some(DrawOp::Card { rect, .. }) = sliding
-      .ops
-      .iter()
-      .find(|op| matches!(op, DrawOp::Card { window_id: id, .. } if *id == ids[1]))
-    else {
-      panic!("expected a card op for the sliding card");
-    };
+    let sliding_rect = card_rect(&sliding, ids[1]);
     assert!(
-      rect.y() > 89 && rect.y() < 237,
+      sliding_rect.y() > 53 && sliding_rect.y() < 219,
       "expected the card to be mid-slide, got y = {}",
-      rect.y()
+      sliding_rect.y()
     );
 
     settle(&mut presenter);
     let settled = presenter.frame(0.0);
 
-    let Some(DrawOp::Card { rect, .. }) = settled
-      .ops
-      .iter()
-      .find(|op| matches!(op, DrawOp::Card { window_id: id, .. } if *id == ids[1]))
-    else {
-      panic!("expected a card op for the settled card");
-    };
-    assert_eq!(rect.y(), 89);
+    assert_eq!(card_rect(&settled, ids[1]).y(), 53);
     assert!(!settled.is_animating);
-  }
-
-  /// Tilt and scale of the card op showing the given window.
-  fn tilt_scale(frame: &Frame, window_id: Uuid) -> (f32, f32) {
-    frame
-      .ops
-      .iter()
-      .find_map(|op| match op {
-        DrawOp::Card {
-          window_id: id,
-          tilt_deg,
-          scale,
-          ..
-        } if *id == window_id => Some((*tilt_deg, *scale)),
-        _ => None,
-      })
-      .unwrap_or_else(|| panic!("expected a card op"))
   }
 
   /// Hovering a card straightens it upright (0 deg) and scales it to 1.06
@@ -1022,8 +1255,8 @@ mod tests {
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
 
-    // Center of card 0's hit box (24, 89, 176 x 136).
-    presenter.on_cursor_move(112, 150);
+    // Center of card 0's hit box (24, 35, 176 x 154).
+    presenter.on_cursor_move(112, 112);
     settle(&mut presenter);
 
     let hovered = presenter.frame(0.0);
@@ -1045,43 +1278,62 @@ mod tests {
     assert_eq!(scale, 1.0);
   }
 
-  /// Clicking (press + release on the same card) restores and focuses the
-  /// card's window.
+  /// Clicking (press + release on the same card) restores and focuses
+  /// every window of the card, front window first, including windows
+  /// beyond the three drawn layers.
   #[test]
-  fn click_on_card_restores_window() {
-    let (cards, ids) = cards_with_titles(6);
+  fn click_on_card_restores_all_windows_of_card() {
+    let windows: Vec<Uuid> = (0..4).map(|_| Uuid::new_v4()).collect();
+    let card_windows: Vec<CardWindowSnapshot> = windows
+      .iter()
+      .enumerate()
+      .map(|(index, id)| window(*id, &format!("w{index}")))
+      .collect();
+
     let mut presenter = Presenter::new(config(), geometry());
-    presenter.apply_snapshot(strip(cards));
+    presenter.apply_snapshot(strip(vec![card("chrome", card_windows)]));
     settle(&mut presenter);
 
-    // Center of card 0's hit box.
-    presenter.on_cursor_move(112, 150);
+    // The single card is centered: slot rect (24, 450, 176 x 154).
+    presenter.on_cursor_move(112, 527);
     presenter.on_button_down();
 
     assert_eq!(
       presenter.on_button_up(),
-      Some(StageIntent::RestoreWindow { window_id: ids[0] })
+      Some(StageIntent::RestoreWindows {
+        window_ids: windows
+      })
     );
   }
 
-  /// Releasing on the close button of the hovered card closes its window.
+  /// Releasing on the close button of the hovered card closes every
+  /// window of the card, front window first.
   ///
   /// The close button is 20 x 20 logical px, inset 4 px at the top-right
-  /// corner of the card: with card 0 at (24, 89, 176 x 112), the button
-  /// spans (176, 93, 20 x 20).
+  /// corner of the front card: with card 0 at (24, 53, 176 x 112), the
+  /// button spans (176, 57, 20 x 20).
   #[test]
-  fn click_on_close_button_closes_window() {
-    let (cards, ids) = cards_with_titles(6);
+  fn click_on_close_button_closes_all_windows_of_card() {
+    let front = Uuid::new_v4();
+    let back = Uuid::new_v4();
+    let (mut cards, _) = cards_with_titles(5);
+    cards.insert(
+      0,
+      card("chrome", vec![window(front, "front"), window(back, "back")]),
+    );
+
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
 
-    presenter.on_cursor_move(186, 103);
+    presenter.on_cursor_move(186, 67);
     presenter.on_button_down();
 
     assert_eq!(
       presenter.on_button_up(),
-      Some(StageIntent::CloseWindow { window_id: ids[0] })
+      Some(StageIntent::CloseWindows {
+        window_ids: vec![front, back]
+      })
     );
   }
 
@@ -1094,35 +1346,20 @@ mod tests {
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
 
-    // Press on card 0, release on card 1 (centers of their hit boxes).
-    presenter.on_cursor_move(112, 150);
+    // Press on card 0 (center of slot 0), release on card 1 (center of
+    // slot 1 at y 201..355).
+    presenter.on_cursor_move(112, 112);
     presenter.on_button_down();
-    presenter.on_cursor_move(112, 298);
+    presenter.on_cursor_move(112, 278);
 
     assert_eq!(presenter.on_button_up(), None);
 
     // Press on card 0, release outside every card.
-    presenter.on_cursor_move(112, 150);
+    presenter.on_cursor_move(112, 112);
     presenter.on_button_down();
     presenter.on_cursor_move(10, 500);
 
     assert_eq!(presenter.on_button_up(), None);
-  }
-
-  /// Rectangle of the card op showing the given window.
-  fn card_rect(frame: &Frame, window_id: Uuid) -> Rect {
-    frame
-      .ops
-      .iter()
-      .find_map(|op| match op {
-        DrawOp::Card {
-          window_id: id,
-          rect,
-          ..
-        } if *id == window_id => Some(rect.clone()),
-        _ => None,
-      })
-      .unwrap_or_else(|| panic!("expected a card op"))
   }
 
   /// Scrolling with the wheel only moves cards once they overflow the
@@ -1130,9 +1367,9 @@ mod tests {
   ///
   /// Two cards fit into the capacity of 6, so a wheel step changes
   /// nothing; the 2-card page is centered with slot 0 at y = (1030 -
-  /// 260) / 2 = 385. With 7 cards (one more than the capacity), a wheel
-  /// step moves every card one slot down: card 0's card slides from top
-  /// y 89 to y 237.
+  /// 296) / 2 = 367 and its front card at y = 385. With 7 cards (one
+  /// more than the capacity), a wheel step moves every card one slot
+  /// down: card 0's front card slides from top y 53 to y 219.
   #[test]
   fn wheel_scrolls_only_when_cards_overflow_capacity() {
     let (cards, ids) = cards_with_titles(2);
@@ -1161,21 +1398,22 @@ mod tests {
     settle(&mut presenter);
     let settled = presenter.frame(0.0);
 
-    assert_eq!(card_rect(&settled, ids[0]).y(), 237);
+    assert_eq!(card_rect(&settled, ids[0]).y(), 219);
   }
 
   /// A card width of 352 is twice the default 176: with a scale factor
-  /// of 1.0 the design unit is 2, so the slot box is 224 px tall and the
+  /// of 1.0 the design unit is 2, so the slot box is 260 px tall and the
   /// card pitch is 72 px. On a 1050 px strip three cards fit (capacity),
-  /// with slot ys 117, 413, 709. The card is 352 x 224 and its bottom
-  /// sits at 117 + 224 = 341, clear of the next card's rect at y = 413.
+  /// with slot ys 63, 395, 727. The front card is 352 x 224 and sits at
+  /// the bottom of the slot box: (48, 99, 352 x 224).
   ///
-  /// The label and close button scale with the same unit: label (48,
-  /// 341, 352 x 48) and close button (352, 125, 40 x 40).
+  /// The label is indented past the app icon and scales with the same
+  /// unit: (115, 323, 285 x 48). The close button is 40 x 40, inset 8 px
+  /// at (352, 107). The hovered app icon is (20, 273, 81 x 81).
   #[test]
   fn card_width_scales_presenter_proportionally() {
     let (mut cards, ids) = cards_with_titles(4);
-    cards[0].title = "Work".to_string();
+    cards[0] = single_card("work", ids[0], "Work");
 
     let config = StageManagerConfig {
       card_width: 352,
@@ -1192,22 +1430,20 @@ mod tests {
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
 
-    // Hover card 0 (slot rect 48, 117, 352 x 272).
-    presenter.on_cursor_move(224, 229);
+    // Hover card 0 (slot rect 48, 63, 352 x 308).
+    presenter.on_cursor_move(224, 217);
     settle(&mut presenter);
     let frame = presenter.frame(0.0);
 
     let front = card_rect(&frame, ids[0]);
-    assert_eq!(front, Rect::from_xy(48, 117, 352, 224));
-    assert_eq!(front.bottom, 117 + 224);
-    assert!(front.bottom <= 413);
+    assert_eq!(front, Rect::from_xy(48, 99, 352, 224));
+    assert_eq!(front.bottom, 99 + 224);
+    assert!(front.bottom <= 395);
 
-    let Some(DrawOp::Label { rect, .. }) = frame.ops.iter().find(
-      |op| matches!(op, DrawOp::Label { text, .. } if text == "Work"),
-    ) else {
-      panic!("expected a label op for card 0");
-    };
-    assert_eq!(*rect, Rect::from_xy(48, 341, 352, 48));
+    let (label_rect, label_opacity, label_align) = label(&frame, "Work");
+    assert_eq!(label_rect, Rect::from_xy(115, 323, 285, 48));
+    assert_eq!(label_opacity, 1.0);
+    assert!(!label_align);
 
     let buttons: Vec<Rect> = frame
       .ops
@@ -1217,7 +1453,11 @@ mod tests {
         _ => None,
       })
       .collect();
-    assert_eq!(buttons, vec![Rect::from_xy(352, 125, 40, 40)]);
+    assert_eq!(buttons, vec![Rect::from_xy(352, 107, 40, 40)]);
+
+    let (icon_rect, icon_opacity) = app_icon(&frame, ids[0]);
+    assert_eq!(icon_rect, Rect::from_xy(20, 273, 81, 81));
+    assert_eq!(icon_opacity, 1.0);
   }
 
   /// Wheeling while every card fits leaves the frame identical, and
@@ -1225,7 +1465,8 @@ mod tests {
   ///
   /// With 5 cards fitting into the capacity of 6, two wheel steps leave
   /// the frame unchanged. After adding two more cards (7 > capacity 6),
-  /// the first visible slot still holds card 0 at slot y 89.
+  /// the first visible slot still holds card 0, whose front card top is
+  /// at y 53.
   #[test]
   fn wheel_while_all_cards_fit_does_not_leak_into_a_later_overflow() {
     let (mut cards, ids) = cards_with_titles(5);
@@ -1244,13 +1485,13 @@ mod tests {
 
     let extra_a = Uuid::new_v4();
     let extra_b = Uuid::new_v4();
-    cards.push(card(extra_a, "6"));
-    cards.push(card(extra_b, "7"));
+    cards.push(single_card("extra-a", extra_a, "6"));
+    cards.push(single_card("extra-b", extra_b, "7"));
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
 
     let frame = presenter.frame(0.0);
-    assert_eq!(card_rect(&frame, ids[0]).y(), 89);
+    assert_eq!(card_rect(&frame, ids[0]).y(), 53);
   }
 
   /// Cards are emitted in draw order: bottom slot first, hovered card
@@ -1263,43 +1504,29 @@ mod tests {
     settle(&mut presenter);
 
     let frame = presenter.frame(0.0);
-    let card_ids: Vec<Uuid> = frame
-      .ops
-      .iter()
-      .filter_map(|op| match op {
-        DrawOp::Card { window_id, .. } => Some(*window_id),
-        _ => None,
-      })
-      .collect();
+    assert_eq!(layer_order(&frame), vec![ids[2], ids[1], ids[0]]);
 
-    assert_eq!(card_ids, vec![ids[2], ids[1], ids[0]]);
-
-    // Hovering card 2 (slot 2 at y 607, drawn bottom-most first) moves
-    // it last, on top of the others.
-    presenter.on_cursor_move(112, 663);
+    // Hovering card 2 (slot 2 at y 616..770) moves it last, on top of
+    // the others.
+    presenter.on_cursor_move(112, 693);
     settle(&mut presenter);
     let hovered = presenter.frame(0.0);
-    let hovered_ids: Vec<Uuid> = hovered
-      .ops
-      .iter()
-      .filter_map(|op| match op {
-        DrawOp::Card { window_id, .. } => Some(*window_id),
-        _ => None,
-      })
-      .collect();
-    assert_eq!(hovered_ids, vec![ids[1], ids[0], ids[2]]);
+    assert_eq!(layer_order(&hovered), vec![ids[1], ids[0], ids[2]]);
   }
 
-  /// The card occupies the top-left of its slot and the label fills the
-  /// first 24 px below the card.
+  /// The front card sits at the bottom of its slot box and the label is
+  /// indented past the app icon, directly below the stack.
   ///
-  /// Worked example (defaults, scale factor 1.0, card 0 on slot y 89):
-  /// the card is (24, 89, 176 x 112) and the label zone is (24, 201,
-  /// 176 x 24).
+  /// Worked example (defaults, scale factor 1.0, card 0 on slot y 35):
+  /// the slot box is 130 px tall, so the front card is (24, 53, 176 x
+  /// 112). The label zone starts at y = 165; the app icon indents the
+  /// label by 0.78 * 38 + 4 = 33.64 px, so the label is (58, 165, 142 x
+  /// 24). The resting app icon overhangs the card's bottom-left corner:
+  /// (16, 138, 38 x 38).
   #[test]
   fn card_rect_and_label_match_worked_example() {
     let (mut cards, ids) = cards_with_titles(6);
-    cards[0].title = "Work".to_string();
+    cards[0] = single_card("work", ids[0], "Work");
 
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
@@ -1307,15 +1534,161 @@ mod tests {
 
     let frame = presenter.frame(0.0);
 
-    assert_eq!(card_rect(&frame, ids[0]), Rect::from_xy(24, 89, 176, 112));
+    assert_eq!(card_rect(&frame, ids[0]), Rect::from_xy(24, 53, 176, 112));
 
-    let Some(DrawOp::Label { rect, text, .. }) = frame.ops.iter().find(
-      |op| matches!(op, DrawOp::Label { text, .. } if text == "Work"),
-    ) else {
-      panic!("expected a label op for card 0");
-    };
-    assert_eq!(*rect, Rect::from_xy(24, 201, 176, 24));
-    assert_eq!(text, "Work");
+    let (label_rect, label_opacity, align_right) = label(&frame, "Work");
+    assert_eq!(label_rect, Rect::from_xy(58, 165, 142, 24));
+    assert_eq!(label_opacity, 1.0);
+    assert!(!align_right);
+
+    let (icon_rect, icon_opacity) = app_icon(&frame, ids[0]);
+    assert_eq!(icon_rect, Rect::from_xy(16, 138, 38, 38));
+    assert_eq!(icon_opacity, 1.0);
+  }
+
+  /// A card's windows are drawn as stacked layers from the back layer to
+  /// the front layer with the reference geometry: depth 1 shrinks by 10%
+  /// and shifts up by one 8.96 px step and towards the stage by 1.4
+  /// steps; depth 2 shifts by two steps and shrinks by 20%.
+  ///
+  /// Worked example (defaults, scale factor 1.0, slot 0, front card (24,
+  /// 53, 176 x 112), centre (112, 109)):
+  /// - depth 1: (45, 50, 158 x 101) [(124.544 - 79.2, 100.04 - 50.4)]
+  /// - depth 2: (67, 46, 141 x 90) [(137.088 - 70.4, 91.08 - 44.8)]
+  ///
+  /// The label shows the front window's title; the app icon uses the
+  /// front window's ID.
+  #[test]
+  fn stacked_layers_are_drawn_back_to_front_with_reference_geometry() {
+    let front = Uuid::new_v4();
+    let middle = Uuid::new_v4();
+    let back = Uuid::new_v4();
+    let (mut cards, other_ids) = cards_with_titles(5);
+    cards.insert(
+      0,
+      card(
+        "chrome",
+        vec![
+          window(front, "front-title"),
+          window(middle, "middle-title"),
+          window(back, "back-title"),
+        ],
+      ),
+    );
+
+    let mut presenter = Presenter::new(config(), geometry());
+    presenter.apply_snapshot(strip(cards));
+    settle(&mut presenter);
+
+    let frame = presenter.frame(0.0);
+
+    assert_eq!(
+      layer_order(&frame),
+      vec![
+        other_ids[4],
+        other_ids[3],
+        other_ids[2],
+        other_ids[1],
+        other_ids[0],
+        back,
+        middle,
+        front
+      ]
+    );
+
+    let front_layer = layer(&frame, front);
+    assert_eq!(front_layer.rect, Rect::from_xy(24, 53, 176, 112));
+    assert!(front_layer.is_front);
+    assert_eq!(front_layer.tilt_deg, 22.0);
+    assert_eq!(front_layer.scale, 1.0);
+    assert_eq!(front_layer.opacity, 1.0);
+    assert!(!front_layer.blur);
+
+    let middle_layer = layer(&frame, middle);
+    assert_eq!(middle_layer.rect, Rect::from_xy(45, 50, 158, 101));
+    assert!(!middle_layer.is_front);
+    assert_eq!(middle_layer.tilt_deg, 22.0);
+    assert_eq!(middle_layer.scale, 1.0);
+    assert_eq!(middle_layer.opacity, 1.0);
+    assert!(!middle_layer.blur);
+
+    let back_layer = layer(&frame, back);
+    assert_eq!(back_layer.rect, Rect::from_xy(67, 46, 141, 90));
+    assert!(!back_layer.is_front);
+    assert_eq!(back_layer.tilt_deg, 22.0);
+    assert_eq!(back_layer.scale, 1.0);
+    assert_eq!(back_layer.opacity, 1.0);
+    assert!(!back_layer.blur);
+
+    let (label_rect, _, _) = label(&frame, "front-title");
+    assert_eq!(label_rect, Rect::from_xy(58, 165, 142, 24));
+
+    let (icon_rect, _) = app_icon(&frame, front);
+    assert_eq!(icon_rect, Rect::from_xy(16, 138, 38, 38));
+
+    // All other cards are drawn before the chrome card at slot 0.
+  }
+
+  /// A card draws at most three layers; windows beyond the front three
+  /// produce no ops, and the label and app icon still use the front
+  /// window.
+  #[test]
+  fn card_draws_at_most_three_layers() {
+    let ids: Vec<Uuid> = (0..5).map(|_| Uuid::new_v4()).collect();
+    let windows: Vec<CardWindowSnapshot> = ids
+      .iter()
+      .enumerate()
+      .map(|(index, id)| window(*id, &format!("title-{index}")))
+      .collect();
+
+    let mut presenter = Presenter::new(config(), geometry());
+    presenter.apply_snapshot(strip(vec![card("chrome", windows)]));
+    settle(&mut presenter);
+
+    let frame = presenter.frame(0.0);
+
+    assert_eq!(layer_order(&frame), vec![ids[2], ids[1], ids[0]]);
+
+    let front_layer = layer(&frame, ids[0]);
+    assert!(front_layer.is_front);
+    let (icon_rect, _) = app_icon(&frame, ids[0]);
+    assert_eq!(icon_rect, Rect::from_xy(16, 553, 38, 38));
+
+    let (label_rect, _, _) = label(&frame, "title-0");
+    // The single card is centered: slot y 450, label top 450 + 130.
+    assert_eq!(label_rect, Rect::from_xy(58, 580, 142, 24));
+  }
+
+  /// The resting app icon overhangs the front card's bottom-left corner
+  /// by 22% of its size on the left and 30% below; hovering scales the
+  /// icon and its offset with the card's 1.06 hover scale.
+  ///
+  /// Worked example (defaults, scale factor 1.0, slot 0, front card (24,
+  /// 53, 176 x 112)):
+  /// - rest (scale 1): size 38, left 24 - 8.36 = 15.64 → 16, top 165 -
+  ///   26.6 = 138.4 → 138 → (16, 138, 38 x 38).
+  /// - hover (scale 1.06): scaled card spans x 18.72..205.28 and y
+  ///   49.64..168.36; size 40.28; left 18.72 - 8.8616 = 9.8584 → 10, top
+  ///   168.36 - 28.196 = 140.164 → 140 → (10, 140, 40 x 40).
+  #[test]
+  fn app_icon_rest_and_hover_rects_follow_card_scale() {
+    let (cards, ids) = cards_with_titles(6);
+    let mut presenter = Presenter::new(config(), geometry());
+    presenter.apply_snapshot(strip(cards));
+    settle(&mut presenter);
+
+    let resting = presenter.frame(0.0);
+    let (rect, opacity) = app_icon(&resting, ids[0]);
+    assert_eq!(rect, Rect::from_xy(16, 138, 38, 38));
+    assert_eq!(opacity, 1.0);
+
+    presenter.on_cursor_move(112, 112);
+    settle(&mut presenter);
+
+    let hovered = presenter.frame(0.0);
+    let (rect, opacity) = app_icon(&hovered, ids[0]);
+    assert_eq!(rect, Rect::from_xy(10, 140, 40, 40));
+    assert_eq!(opacity, 1.0);
   }
 
   /// A hidden strip produces an empty, non-animating frame.
@@ -1333,24 +1706,8 @@ mod tests {
     assert!(!frame.is_animating);
   }
 
-  /// Whether the card op showing the given window expects a picture.
-  fn has_picture(frame: &Frame, window_id: Uuid) -> bool {
-    frame
-      .ops
-      .iter()
-      .find_map(|op| match op {
-        DrawOp::Card {
-          window_id: id,
-          has_picture,
-          ..
-        } if *id == window_id => Some(*has_picture),
-        _ => None,
-      })
-      .unwrap_or_else(|| panic!("expected a card op"))
-  }
-
-  /// Cards start with `has_picture == false` and flip once the runtime
-  /// reports the window's picture as available.
+  /// Card layers start with `has_picture == false` and flip once the
+  /// runtime reports the window's picture as available.
   #[test]
   fn cards_start_without_picture_until_reported_available() {
     let (cards, ids) = cards_with_titles(1);
@@ -1367,25 +1724,41 @@ mod tests {
     assert!(has_picture(&second, ids[0]));
   }
 
-  /// Opacity and blur of the card op showing the given window.
-  fn opacity_blur(frame: &Frame, window_id: Uuid) -> (f32, bool) {
-    frame
-      .ops
-      .iter()
-      .find_map(|op| match op {
-        DrawOp::Card {
-          window_id: id,
-          opacity,
-          blur,
-          ..
-        } if *id == window_id => Some((*opacity, *blur)),
-        _ => None,
-      })
-      .unwrap_or_else(|| panic!("expected a card op"))
+  /// Picture availability is tracked per window, so the layers of one
+  /// card carry their own `has_picture` flag.
+  #[test]
+  fn availability_is_tracked_per_layer() {
+    let front = Uuid::new_v4();
+    let back = Uuid::new_v4();
+    let mut presenter = Presenter::new(config(), geometry());
+    presenter.apply_snapshot(strip(vec![card(
+      "chrome",
+      vec![window(front, "front"), window(back, "back")],
+    )]));
+
+    let initial = presenter.frame(0.0);
+    assert!(!has_picture(&initial, front));
+    assert!(!has_picture(&initial, back));
+
+    presenter.set_picture_available(front, true);
+    let front_only = presenter.frame(0.0);
+    assert!(has_picture(&front_only, front));
+    assert!(!has_picture(&front_only, back));
+
+    presenter.set_picture_available(back, true);
+    let both = presenter.frame(0.0);
+    assert!(has_picture(&both, front));
+    assert!(has_picture(&both, back));
+
+    presenter.set_picture_available(front, false);
+    let back_only = presenter.frame(0.0);
+    assert!(!has_picture(&back_only, front));
+    assert!(has_picture(&back_only, back));
   }
 
   /// Cards at a clipped edge of the strip are emitted blurred with 0.6
-  /// opacity, and the hovered card is never faded.
+  /// opacity (layers and app icon; labels too), and the hovered card is
+  /// never faded.
   ///
   /// With 7 cards on a capacity of 6, the first and last visible slots
   /// are edge-faded.
@@ -1401,8 +1774,11 @@ mod tests {
     assert_eq!(opacity, 0.6);
     assert!(blur);
 
+    let (_, icon_opacity) = app_icon(&frame, ids[0]);
+    assert_eq!(icon_opacity, 0.6);
+
     // Hover card 0: it loses the fade while slot 5's card keeps it.
-    presenter.on_cursor_move(112, 150);
+    presenter.on_cursor_move(112, 112);
     settle(&mut presenter);
     let hovered = presenter.frame(0.0);
 
@@ -1410,13 +1786,19 @@ mod tests {
     assert_eq!(hover_opacity, 1.0);
     assert!(!hover_blur);
 
+    let (_, hover_icon_opacity) = app_icon(&hovered, ids[0]);
+    assert_eq!(hover_icon_opacity, 1.0);
+
     let (last_opacity, last_blur) = opacity_blur(&hovered, ids[5]);
     assert_eq!(last_opacity, 0.6);
     assert!(last_blur);
+
+    let (_, last_icon_opacity) = app_icon(&hovered, ids[5]);
+    assert_eq!(last_icon_opacity, 0.6);
   }
 
   /// The close button is emitted only while its card is hovered, inset
-  /// 4 px at the top-right corner of the card.
+  /// 4 px at the top-right corner of the front card.
   #[test]
   fn close_button_is_emitted_only_while_hovered() {
     let (cards, _) = cards_with_titles(6);
@@ -1433,7 +1815,7 @@ mod tests {
       "expected no close button while not hovered"
     );
 
-    presenter.on_cursor_move(112, 150);
+    presenter.on_cursor_move(112, 112);
     settle(&mut presenter);
     let hovered = presenter.frame(0.0);
 
@@ -1446,75 +1828,75 @@ mod tests {
       })
       .collect();
 
-    // Card 0 spans (24, 89, 176 x 112), so the 20 x 20 button is at
-    // (176, 93).
-    assert_eq!(buttons, vec![Rect::from_xy(176, 93, 20, 20)]);
+    // Front card 0 spans (24, 53, 176 x 112), so the 20 x 20 button is
+    // at (176, 57).
+    assert_eq!(buttons, vec![Rect::from_xy(176, 57, 20, 20)]);
   }
 
   /// A right-docked strip mirrors every rectangle horizontally (x' =
   /// width - x - w), negates the tilt sign, and right-aligns labels.
   ///
-  /// Worked example (defaults, scale factor 1.0, 235 px strip): card 0
-  /// (24, 89, 176 x 112) mirrors to (35, 89) with tilt -22 deg, and the
-  /// label zone (24, 201, 176 x 24) mirrors to (35, 201).
+  /// Worked example (defaults, scale factor 1.0, 235 px strip): front
+  /// card 0 (24, 53, 176 x 112) mirrors to (35, 53) with tilt -22 deg,
+  /// the indented label zone (58, 165, 142 x 24) mirrors to (35, 165),
+  /// and the app icon (16, 138, 38 x 38) mirrors to (181, 138).
   #[test]
   fn right_docked_strip_mirrors_x_and_negates_tilt() {
     let config = StageManagerConfig {
       side: StripSide::Right,
       ..config()
     };
-    let (cards, ids) = cards_with_titles(6);
+    let (mut cards, ids) = cards_with_titles(6);
+    cards[0] = single_card("work", ids[0], "Work");
     let mut presenter = Presenter::new(config, geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
 
     let frame = presenter.frame(0.0);
 
-    assert_eq!(card_rect(&frame, ids[0]), Rect::from_xy(35, 89, 176, 112));
+    assert_eq!(card_rect(&frame, ids[0]), Rect::from_xy(35, 53, 176, 112));
 
     let (tilt, _) = tilt_scale(&frame, ids[0]);
     assert_eq!(tilt, -22.0);
 
-    let Some(DrawOp::Label {
-      rect, align_right, ..
-    }) = frame
-      .ops
-      .iter()
-      .find(|op| matches!(op, DrawOp::Label { text, .. } if text == "1"))
-    else {
-      panic!("expected a label op for card 0");
-    };
-    assert_eq!(*rect, Rect::from_xy(35, 201, 176, 24));
-    assert!(*align_right);
+    let (label_rect, _, align_right) = label(&frame, "Work");
+    assert_eq!(label_rect, Rect::from_xy(35, 165, 142, 24));
+    assert!(align_right);
+
+    let (icon_rect, icon_opacity) = app_icon(&frame, ids[0]);
+    assert_eq!(icon_rect, Rect::from_xy(181, 138, 38, 38));
+    assert_eq!(icon_opacity, 1.0);
   }
 
   /// Picture availability is forgotten for windows that are no longer
   /// in any card, so a returning window starts as a placeholder again.
   #[test]
   fn availability_is_forgotten_when_window_leaves_all_cards() {
-    let (cards, ids) = cards_with_titles(1);
+    let window_id = Uuid::new_v4();
     let mut presenter = Presenter::new(config(), geometry());
-    presenter.apply_snapshot(strip(cards));
-    presenter.set_picture_available(ids[0], true);
+    presenter
+      .apply_snapshot(strip(vec![single_card("app", window_id, "1")]));
+    presenter.set_picture_available(window_id, true);
     settle(&mut presenter);
 
     presenter.apply_snapshot(strip(Vec::new()));
     settle(&mut presenter);
 
     // The same window returns in a new card.
-    presenter.apply_snapshot(strip(vec![card(ids[0], "1")]));
+    presenter
+      .apply_snapshot(strip(vec![single_card("app", window_id, "1")]));
 
     let frame = presenter.frame(0.0);
 
-    assert!(!has_picture(&frame, ids[0]));
+    assert!(!has_picture(&frame, window_id));
   }
 
   /// Changing the overlay geometry re-lays out the strip: cards whose
   /// slot moved slide to it with the shift spring, and their animation
   /// state is otherwise kept (no appear restart).
   ///
-  /// A 1230 px strip re-centers the 2-card page: slot 0 moves from y
-  /// 385 to 485.
+  /// A 1230 px strip re-centers the 2-card page: slot 0 moves from y 367
+  /// to y 467, so the front card moves from y 385 to y 485.
   #[test]
   fn set_geometry_relayouts_cards_to_new_slots() {
     let (cards, ids) = cards_with_titles(2);
@@ -1552,26 +1934,25 @@ mod tests {
   /// comes to rest; it is not treated as leaving.
   #[test]
   fn returning_card_fades_back_in_and_settles() {
-    let (cards, ids) = cards_with_titles(1);
-    let window_id = cards[0].window_id;
+    let window_id = Uuid::new_v4();
     let mut presenter = Presenter::new(config(), geometry());
-    presenter.apply_snapshot(strip(cards));
+    presenter
+      .apply_snapshot(strip(vec![single_card("app", window_id, "1")]));
     settle(&mut presenter);
 
     presenter.apply_snapshot(strip(Vec::new()));
     presenter.frame(0.05);
 
-    // The same window returns before its fade has settled.
-    let returning = card(ids[0], "1");
-    assert_eq!(returning.window_id, window_id);
-    presenter.apply_snapshot(strip(vec![returning]));
+    // The same app returns before its fade has settled.
+    presenter
+      .apply_snapshot(strip(vec![single_card("app", window_id, "1")]));
 
     settle(&mut presenter);
     let settled = presenter.frame(0.0);
 
     assert!(!settled.is_animating);
 
-    let (opacity, _) = opacity_blur(&settled, ids[0]);
+    let (opacity, _) = opacity_blur(&settled, window_id);
     assert_eq!(opacity, 1.0);
   }
 }

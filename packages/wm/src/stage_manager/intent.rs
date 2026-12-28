@@ -4,16 +4,18 @@ use wm_common::{InvokeCommand, InvokeFocusCommand};
 /// An interaction with a card in the stage manager strip.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StageIntent {
-  /// Restore (unminimize) and focus a minimized window.
-  RestoreWindow {
-    /// ID of the window to restore.
-    window_id: Uuid,
+  /// Restore (unminimize) all windows of a card and focus the card's
+  /// front window.
+  RestoreWindows {
+    /// IDs of the card's windows, front window first; the first window
+    /// is focused after all windows are restored.
+    window_ids: Vec<Uuid>,
   },
 
-  /// Close a minimized window.
-  CloseWindow {
-    /// ID of the window to close.
-    window_id: Uuid,
+  /// Close all windows of a card.
+  CloseWindows {
+    /// IDs of the card's windows, front window first.
+    window_ids: Vec<Uuid>,
   },
 }
 
@@ -21,21 +23,36 @@ impl StageIntent {
   /// Converts the intent into the sequence of command pairs that
   /// `WindowManager::process_commands` takes: each command to run and
   /// the subject container ID it applies to (if any).
+  ///
+  /// `RestoreWindows` unminimizes every window in order and then focuses
+  /// the front window; an intent without windows yields no commands.
+  /// `CloseWindows` closes every window in order.
   pub fn to_commands(&self) -> Vec<(InvokeCommand, Option<Uuid>)> {
     match self {
-      StageIntent::RestoreWindow { window_id } => vec![
-        (InvokeCommand::ToggleMinimized, Some(*window_id)),
-        (
-          InvokeCommand::Focus(InvokeFocusCommand {
-            container_id: Some(*window_id),
-            ..InvokeFocusCommand::default()
-          }),
-          None,
-        ),
-      ],
-      StageIntent::CloseWindow { window_id } => {
-        vec![(InvokeCommand::Close, Some(*window_id))]
+      StageIntent::RestoreWindows { window_ids } => {
+        let mut commands: Vec<(InvokeCommand, Option<Uuid>)> = window_ids
+          .iter()
+          .map(|window_id| {
+            (InvokeCommand::ToggleMinimized, Some(*window_id))
+          })
+          .collect();
+
+        if let Some(front_window_id) = window_ids.first() {
+          commands.push((
+            InvokeCommand::Focus(InvokeFocusCommand {
+              container_id: Some(*front_window_id),
+              ..InvokeFocusCommand::default()
+            }),
+            None,
+          ));
+        }
+
+        commands
       }
+      StageIntent::CloseWindows { window_ids } => window_ids
+        .iter()
+        .map(|window_id| (InvokeCommand::Close, Some(*window_id)))
+        .collect(),
     }
   }
 }
@@ -48,18 +65,24 @@ mod tests {
   use crate::stage_manager::intent::StageIntent;
 
   #[test]
-  fn restore_window_intent_unminimizes_then_focuses_window() {
-    let window_id = Uuid::new_v4();
+  fn restore_windows_intent_unminimizes_all_then_focuses_front_window() {
+    let front = Uuid::new_v4();
+    let middle = Uuid::new_v4();
+    let back = Uuid::new_v4();
 
-    let intent = StageIntent::RestoreWindow { window_id };
+    let intent = StageIntent::RestoreWindows {
+      window_ids: vec![front, middle, back],
+    };
 
     assert_eq!(
       intent.to_commands(),
       vec![
-        (InvokeCommand::ToggleMinimized, Some(window_id)),
+        (InvokeCommand::ToggleMinimized, Some(front)),
+        (InvokeCommand::ToggleMinimized, Some(middle)),
+        (InvokeCommand::ToggleMinimized, Some(back)),
         (
           InvokeCommand::Focus(InvokeFocusCommand {
-            container_id: Some(window_id),
+            container_id: Some(front),
             ..InvokeFocusCommand::default()
           }),
           None,
@@ -69,14 +92,38 @@ mod tests {
   }
 
   #[test]
-  fn close_window_intent_maps_to_close_command_with_subject() {
-    let window_id = Uuid::new_v4();
+  fn restore_windows_intent_without_windows_yields_no_commands() {
+    let intent = StageIntent::RestoreWindows {
+      window_ids: Vec::new(),
+    };
 
-    let intent = StageIntent::CloseWindow { window_id };
+    assert_eq!(intent.to_commands(), Vec::new());
+  }
+
+  #[test]
+  fn close_windows_intent_maps_each_window_to_close_command() {
+    let front = Uuid::new_v4();
+    let back = Uuid::new_v4();
+
+    let intent = StageIntent::CloseWindows {
+      window_ids: vec![front, back],
+    };
 
     assert_eq!(
       intent.to_commands(),
-      vec![(InvokeCommand::Close, Some(window_id))]
+      vec![
+        (InvokeCommand::Close, Some(front)),
+        (InvokeCommand::Close, Some(back)),
+      ]
     );
+  }
+
+  #[test]
+  fn close_windows_intent_without_windows_yields_no_commands() {
+    let intent = StageIntent::CloseWindows {
+      window_ids: Vec::new(),
+    };
+
+    assert_eq!(intent.to_commands(), Vec::new());
   }
 }

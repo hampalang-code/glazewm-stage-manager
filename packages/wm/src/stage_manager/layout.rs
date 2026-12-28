@@ -30,7 +30,7 @@ pub struct CardPlacement {
   /// Index of the card into `MonitorStrip.cards`.
   pub index: usize,
 
-  /// Rest bounding box of the card, including its label.
+  /// Rest bounding box of the card stack, including its label zone.
   pub rect: Rect,
 
   /// Whether the card is visible in the strip.
@@ -119,11 +119,12 @@ impl StripLayout {
   /// Computes the layout of `card_count` cards in a strip of the given
   /// height.
   ///
-  /// Slot model: each slot box is the card height
-  /// ([`visuals::CARD_HEIGHT`]), and each box is followed by a gap of
+  /// Slot model: each slot box holds the three-layer stack, i.e. the card
+  /// height plus two stack steps ([`visuals::CARD_HEIGHT`] * (1 + 2 *
+  /// [`visuals::STACK_STEP_RATIO`])), and each box is followed by a gap of
   /// [`visuals::CARD_PITCH`]. The label of a card is drawn inside the
   /// first [`visuals::LABEL_HEIGHT`] pixels of that gap, directly below
-  /// its card (the presenter is a child module of `stage_manager` and can
+  /// its stack (the presenter is a child module of `stage_manager` and can
   /// use `visuals` directly), leaving `CARD_PITCH - LABEL_HEIGHT` px
   /// clear between boxes. A card's rest/hit rect includes its label zone,
   /// so clicking a label selects the card.
@@ -133,14 +134,14 @@ impl StripLayout {
   /// `card_width` and the monitor's scale factor.
   ///
   /// Worked example for the default visuals at scale factor 1.0 on a
-  /// 1050 px strip with 7 cards: slot box = 112 px, card pitch = 36 px,
-  /// so the slot period is 148 px. 6 cards fit between the two 24 px
-  /// margins: (1050 - 48 + 36) / 148 = 7.01 → 7, capped to the default
-  /// `max_cards` of 6. The visible page is vertically centered: content
-  /// height = 6 * 112 + 5 * 36 = 852 px, so the first slot starts at
-  /// y = (1050 - 852) / 2 = 99 px; slot y positions are 99, 247, 395,
-  /// 543, 691, 839. Each card rect spans from its slot y to
-  /// y + 112 + 24 = 136 px, and is 176 px wide.
+  /// 1050 px strip with 7 cards: slot box = 112 * 1.16 = 129.92 → 130 px,
+  /// card pitch = 36 px, so the slot period is 166 px. 6 cards fit between
+  /// the two 24 px margins: (1050 - 48 + 36) / 166 = 6.25 → 6, capped to
+  /// the default `max_cards` of 6. The visible page is vertically
+  /// centered: content height = 6 * 130 + 5 * 36 = 960 px, so the first
+  /// slot starts at y = (1050 - 960) / 2 = 45 px; slot y positions are
+  /// 45, 211, 377, 543, 709, 875. Each slot rect spans from its slot y to
+  /// y + 130 + 24 = 154 px, and is 176 px wide.
   // LINT: Card counts, slot indices, and pixel values are small; the
   // casts here are bounded and safe.
   #[allow(
@@ -226,11 +227,17 @@ impl StripLayout {
   }
 }
 
-/// Height of a slot box: the card height, scaled by `unit`.
+/// Height of a slot box: the card height plus room for the two stack
+/// layers behind the front card, scaled by `unit`.
+///
+/// With the default constants: 112 * (1 + 2 * 0.08) = 129.92 → 130 px.
 // LINT: Constant card height; the cast is bounded and safe.
 #[allow(clippy::cast_precision_loss)]
 fn slot_box(unit: f32) -> i32 {
-  scaled(visuals::CARD_HEIGHT as f32, unit)
+  scaled(
+    visuals::CARD_HEIGHT as f32 * (1.0 + 2.0 * visuals::STACK_STEP_RATIO),
+    unit,
+  )
 }
 
 /// Fade indicator for the card at the given slot.
@@ -262,10 +269,10 @@ mod tests {
     }
   }
 
-  /// Worked example (defaults, scale factor 1.0): slot box = 112 px (card
-  /// height); card pitch = 36 px; edge margins = 24 px. On a 1050 px
-  /// strip, (1050 - 48 + 36) / 148 = 7.01 → 7 fit, capped by the default
-  /// `max_cards` of 6.
+  /// Worked example (defaults, scale factor 1.0): slot box = 130 px
+  /// (112 px card height plus room for two stack steps); card pitch =
+  /// 36 px; edge margins = 24 px. On a 1050 px strip, (1050 - 48 + 36) /
+  /// 166 = 6.25 → 6 fit, capped by the default `max_cards` of 6.
   #[test]
   fn capacity_limited_by_strip_height() {
     let layout =
@@ -275,13 +282,13 @@ mod tests {
   }
 
   /// A 352 px card is twice the default 176 px card, so at scale factor
-  /// 1.0 the whole layout scales by 2: slot box = 112 * 2 = 224 px, card
-  /// pitch = 36 * 2 = 72 px, edge margins = 48 px. On a 1050 px strip,
-  /// capacity = (1050 - 96 + 72) / (224 + 72) = 1026 / 296 = 3.46 → 3;
-  /// the page content is 3 * 224 + 2 * 72 = 816 px, so the first slot
-  /// starts at y = (1050 - 816) / 2 = 117 px and the visible slot ys are
-  /// 117, 413, 709. Each card rect spans 352 px wide and 224 + 48 = 272
-  /// px tall.
+  /// 1.0 the whole layout scales by 2: slot box = 129.92 * 2 = 259.84 →
+  /// 260 px, card pitch = 36 * 2 = 72 px, edge margins = 48 px. On a
+  /// 1050 px strip, capacity = (1050 - 96 + 72) / (260 + 72) = 1026 /
+  /// 332 = 3.09 → 3; the page content is 3 * 260 + 2 * 72 = 924 px, so
+  /// the first slot starts at y = (1050 - 924) / 2 = 63 px and the
+  /// visible slot ys are 63, 395, 727. Each slot rect spans 352 px wide
+  /// and 260 + 48 = 308 px tall.
   #[test]
   fn card_width_scales_layout_proportionally() {
     let config = StageManagerConfig {
@@ -299,10 +306,10 @@ mod tests {
       .take(3)
       .map(|placement| placement.rect.y())
       .collect();
-    assert_eq!(ys, vec![117, 413, 709]);
+    assert_eq!(ys, vec![63, 395, 727]);
 
     let first = &layout.cards[0].rect;
-    assert_eq!(first, &Rect::from_xy(48, 117, 352, 224 + 48));
+    assert_eq!(first, &Rect::from_xy(48, 63, 352, 260 + 48));
   }
 
   #[test]
@@ -321,7 +328,7 @@ mod tests {
   #[test]
   fn capacity_is_at_least_one() {
     // A 100 px strip fits 0 cards between its margins: (100 - 48 + 36)
-    // / 148 = 0.59 → 0, but at least one card must remain actionable.
+    // / 166 = 0.53 → 0, but at least one card must remain actionable.
     let layout =
       StripLayout::new(&enabled_config(), 1.0, 100, 7, Scroll::start());
 
@@ -329,9 +336,9 @@ mod tests {
   }
 
   /// Worked example (defaults, scale factor 1.0, 1050 px strip, 7
-  /// cards): content height = 6 * 112 + 5 * 36 = 852 px, so the first
-  /// slot starts at y = (1050 - 852) / 2 = 99 px and the slot period is
-  /// 148 px.
+  /// cards): content height = 6 * 130 + 5 * 36 = 960 px, so the first
+  /// slot starts at y = (1050 - 960) / 2 = 45 px and the slot period is
+  /// 166 px.
   #[test]
   fn visible_page_is_vertically_centered() {
     let layout =
@@ -343,13 +350,13 @@ mod tests {
       .take(6)
       .map(|placement| placement.rect.y())
       .collect();
-    assert_eq!(ys, vec![99, 247, 395, 543, 691, 839]);
+    assert_eq!(ys, vec![45, 211, 377, 543, 709, 875]);
 
-    // Every card's rest/hit box spans the slot box (112 px) plus the
-    // label zone (24 px): edge margin 24 px, card width 176 px, box
-    // height 112 px + 24 px = 136 px.
+    // Every slot box fits the three-layer stack (130 px) plus the label
+    // zone (24 px): edge margin 24 px, card width 176 px, box height
+    // 130 px + 24 px = 154 px.
     let first = &layout.cards[0].rect;
-    assert_eq!(first, &Rect::from_xy(24, 99, 176, 112 + 24));
+    assert_eq!(first, &Rect::from_xy(24, 45, 176, 130 + 24));
   }
 
   #[test]
@@ -388,8 +395,8 @@ mod tests {
   }
 
   /// Worked example (defaults, scale factor 1.0, 1050 px strip, 7
-  /// cards): card rects span x 24..200; slot 0 spans y 99..235, slot 3
-  /// spans y 543..679, slot 4 starts at y 691. Between slots 3 and 4
+  /// cards): card rects span x 24..200; slot 0 spans y 45..199, slot 3
+  /// spans y 543..697, slot 4 starts at y 709. Between slots 3 and 4
   /// there is a 12 px clear zone (the pitch's 36 px minus the 24 px
   /// label zone).
   #[test]
@@ -401,11 +408,11 @@ mod tests {
     assert_eq!(layout.card_at(100, 600), Some(3));
 
     // Above the first slot, between the edge margin and the page.
-    assert_eq!(layout.card_at(100, 50), None);
+    assert_eq!(layout.card_at(100, 30), None);
 
     // In the 12 px clear zone between the boxes of cards 3 and 4
-    // (y 679..691), no card is hit.
-    assert_eq!(layout.card_at(100, 685), None);
+    // (y 697..709), no card is hit.
+    assert_eq!(layout.card_at(100, 703), None);
   }
 
   #[test]
@@ -413,8 +420,8 @@ mod tests {
     let layout =
       StripLayout::new(&enabled_config(), 1.0, 1050, 7, Scroll::start());
 
-    // Card 6's rect (y 987..1123) is beyond the capacity of 6.
-    assert_eq!(layout.card_at(100, 1040), None);
+    // Card 6's rect (y 1041..1195) is beyond the capacity of 6.
+    assert_eq!(layout.card_at(100, 1100), None);
   }
 
   #[test]

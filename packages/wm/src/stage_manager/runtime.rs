@@ -665,8 +665,8 @@ struct StripState {
   /// Still pictures per window.
   stills: HashMap<Uuid, Still>,
 
-  /// Icon pictures per window, for placeholder cards; `None` when the
-  /// icon could not be resolved (not retried).
+  /// Icon pictures per window, for app icon overlays and placeholder
+  /// fronts; `None` when the icon could not be resolved (not retried).
   icons: HashMap<Uuid, Option<PictureBitmap>>,
 
   /// Capture backoff per window.
@@ -810,8 +810,12 @@ impl StripState {
     let card_pictures: Vec<(Uuid, bool)> = strip
       .cards
       .iter()
-      .map(|card| {
-        (card.window_id, self.stills.contains_key(&card.window_id))
+      .flat_map(|card| card.windows.iter())
+      .map(|window| {
+        (
+          window.window_id,
+          self.stills.contains_key(&window.window_id),
+        )
       })
       .collect();
 
@@ -940,7 +944,14 @@ impl StripState {
         now,
       ) {
         Ok(()) => {
-          if strip.cards.iter().any(|card| card.window_id == *window_id) {
+          let is_card_window = strip.cards.iter().any(|card| {
+            card
+              .windows
+              .iter()
+              .any(|window| window.window_id == *window_id)
+          });
+
+          if is_card_window {
             presenter.set_picture_available(*window_id, true);
           }
 
@@ -979,7 +990,8 @@ impl StripState {
   }
 
   /// Drops the captures, stills, icons, and backoff of windows that are
-  /// neither a card nor a live window in the snapshot anymore.
+  /// neither a window of a card nor a live window in the snapshot
+  /// anymore.
   fn forget_windows(&mut self) {
     let mut live: HashSet<Uuid> = self
       .strip
@@ -987,7 +999,14 @@ impl StripState {
       .iter()
       .map(|window| window.window_id)
       .collect();
-    live.extend(self.strip.cards.iter().map(|card| card.window_id));
+    live.extend(
+      self
+        .strip
+        .cards
+        .iter()
+        .flat_map(|card| card.windows.iter())
+        .map(|window| window.window_id),
+    );
 
     self
       .captures
@@ -1099,18 +1118,18 @@ impl StripState {
     }
   }
 
-  /// Resolves the icon pictures of cards drawn as placeholders (i.e.
-  /// without a still), once per window.
+  /// Resolves the icons of card front windows once per window.
+  ///
+  /// The icon is drawn as the corner overlay of every card and as the
+  /// centered icon of a placeholder front layer.
   fn ensure_icons(&mut self) -> Result<(), Error> {
     let missing: Vec<(Uuid, isize)> = self
       .strip
       .cards
       .iter()
-      .filter(|card| {
-        !self.stills.contains_key(&card.window_id)
-          && !self.icons.contains_key(&card.window_id)
-      })
-      .map(|card| (card.window_id, card.native_window_id.0))
+      .filter_map(|card| card.windows.first())
+      .filter(|window| !self.icons.contains_key(&window.window_id))
+      .map(|window| (window.window_id, window.native_window_id.0))
       .collect();
 
     for (window_id, hwnd) in missing {
@@ -1138,20 +1157,23 @@ impl StripState {
   }
 
   /// Evicts the least recently used stills beyond `MAX_STILLS`. Stills of
-  /// current cards are kept, as they are the only pictures a card can
-  /// show; evicted windows are recaptured at the slowest retry rate.
+  /// any window of a current card are kept, as they are the only pictures
+  /// a card layer can show; evicted windows are recaptured at the slowest
+  /// retry rate.
   fn evict_stills(&mut self) {
+    let on_card: HashSet<Uuid> = self
+      .strip
+      .cards
+      .iter()
+      .flat_map(|card| card.windows.iter())
+      .map(|window| window.window_id)
+      .collect();
+
     while self.stills.len() > MAX_STILLS {
       let oldest = self
         .stills
         .iter()
-        .filter(|(window_id, _)| {
-          !self
-            .strip
-            .cards
-            .iter()
-            .any(|card| card.window_id == **window_id)
-        })
+        .filter(|(window_id, _)| !on_card.contains(window_id))
         .min_by_key(|(_, still)| still.last_used)
         .map(|(window_id, _)| *window_id);
 
@@ -1341,7 +1363,9 @@ fn rebuild_after_device_loss(
   };
 
   for card in &strip.cards {
-    presenter.set_picture_available(card.window_id, false);
+    for window in &card.windows {
+      presenter.set_picture_available(window.window_id, false);
+    }
   }
 
   for live in &strip.live_windows {
@@ -1450,8 +1474,11 @@ struct CardStyle {
   /// Whether a still is available for the window.
   has_picture: bool,
 
-  /// Whether the card is blurred (edge fade).
+  /// Whether the layer is blurred (edge fade).
   blur: bool,
+
+  /// Whether the layer is the card's front layer.
+  is_front: bool,
 }
 
 impl FramePainter<'_> {
@@ -1473,6 +1500,7 @@ impl FramePainter<'_> {
           opacity,
           has_picture,
           blur,
+          is_front,
         } => {
           self.draw_card(
             canvas,
@@ -1484,8 +1512,27 @@ impl FramePainter<'_> {
               opacity: *opacity,
               has_picture: *has_picture,
               blur: *blur,
+              is_front: *is_front,
             },
           )?;
+        }
+        DrawOp::AppIcon {
+          window_id,
+          rect,
+          opacity,
+        } => {
+          if let Some(icon) =
+            self.icons.get(window_id).and_then(Option::as_ref)
+          {
+            canvas.draw_picture(
+              icon,
+              &canvas_rect(rect),
+              None,
+              *opacity,
+              None,
+              None,
+            )?;
+          }
         }
         DrawOp::Label {
           text,
@@ -1504,9 +1551,10 @@ impl FramePainter<'_> {
     Ok(())
   }
 
-  /// Draws a card: its still, or a dark placeholder card with the
-  /// window's icon centered. Pictures are tilted about the card's center
-  /// and clipped to a rounded card.
+  /// Draws one card layer: its still, or a dark placeholder layer. The
+  /// front placeholder layer additionally shows the front window's icon
+  /// centered. Pictures are tilted about the layer's center and clipped
+  /// to a rounded rect.
   fn draw_card(
     &self,
     canvas: &mut Canvas<'_>,
@@ -1520,6 +1568,7 @@ impl FramePainter<'_> {
       opacity,
       has_picture,
       blur,
+      is_front,
     } = style;
 
     let dest = scaled_rect(rect, scale);
@@ -1552,26 +1601,29 @@ impl FramePainter<'_> {
 
     canvas.fill_rounded_rect(&clip, dark_surface(opacity))?;
 
-    if let Some(icon) = self.icons.get(window_id).and_then(Option::as_ref)
-    {
-      let size = visuals::ICON_SIZE * self.unit;
-      let center_x = f32::midpoint(dest.left, dest.right);
-      let center_y = f32::midpoint(dest.top, dest.bottom);
-      let icon_dest = CanvasRect::new(
-        center_x - size / 2.0,
-        center_y - size / 2.0,
-        center_x + size / 2.0,
-        center_y + size / 2.0,
-      );
+    if is_front {
+      if let Some(icon) =
+        self.icons.get(window_id).and_then(Option::as_ref)
+      {
+        let size = visuals::ICON_SIZE * self.unit;
+        let center_x = f32::midpoint(dest.left, dest.right);
+        let center_y = f32::midpoint(dest.top, dest.bottom);
+        let icon_dest = CanvasRect::new(
+          center_x - size / 2.0,
+          center_y - size / 2.0,
+          center_x + size / 2.0,
+          center_y + size / 2.0,
+        );
 
-      canvas.draw_picture(
-        icon,
-        &icon_dest,
-        Some(&transform),
-        opacity,
-        Some(&clip),
-        None,
-      )?;
+        canvas.draw_picture(
+          icon,
+          &icon_dest,
+          Some(&transform),
+          opacity,
+          Some(&clip),
+          None,
+        )?;
+      }
     }
 
     Ok(())
@@ -1700,7 +1752,10 @@ mod tests {
       intent::StageIntent,
       layout::{Scroll, StripLayout},
       reserved_width, scaled,
-      visuals::{CLOSE_BUTTON_INSET, CLOSE_BUTTON_SIZE},
+      visuals::{
+        CARD_HEIGHT, CLOSE_BUTTON_INSET, CLOSE_BUTTON_SIZE,
+        STACK_STEP_RATIO,
+      },
       StageManager,
     },
     traits::{CommonGetters, PositionGetters, WindowGetters},
@@ -1774,7 +1829,7 @@ mod tests {
     /// Screen rect of the strip.
     strip_rect: Rect,
 
-    /// Strip-local slot rect of the first (and only) card.
+    /// Strip-local front card rect of the first (and only) card.
     card_rect: Rect,
 
     /// The stage manager under test.
@@ -2249,7 +2304,9 @@ Start-Sleep -Milliseconds 150
   }
 
   /// Builds the mock tree: a monitor with a displayed workspace holding
-  /// the two test windows as live windows.
+  /// the two test windows as live windows. Both test windows are
+  /// PowerShell processes, so they share the process name `powershell`
+  /// and later group into one app card.
   fn tree(
     windows: &TestWindows,
     window_a: &NativeWindow,
@@ -2257,10 +2314,12 @@ Start-Sleep -Milliseconds 150
   ) -> (RootContainer, Workspace, TilingWindow, TilingWindow) {
     let container_a = TilingWindow::mock()
       .title("smoke-a".to_string())
+      .process_name("powershell".to_string())
       .native(window_a.clone())
       .call();
     let container_b = TilingWindow::mock()
       .title("smoke-b".to_string())
+      .process_name("powershell".to_string())
       .native(window_b.clone())
       .call();
 
@@ -2285,6 +2344,17 @@ Start-Sleep -Milliseconds 150
       .unwrap();
 
     (root, displayed, container_a, container_b)
+  }
+
+  /// Physical height of a card and of a slot box, in pixels, at the given
+  /// design unit.
+  #[allow(clippy::cast_precision_loss)]
+  fn card_metrics(unit: f32) -> (i32, i32) {
+    let card_height = scaled(CARD_HEIGHT as f32, unit);
+    let slot_box =
+      scaled(CARD_HEIGHT as f32 * (1.0 + 2.0 * STACK_STEP_RATIO), unit);
+
+    (card_height, slot_box)
   }
 
   /// Starts the helper, builds the mock tree with both test windows as
@@ -2343,6 +2413,18 @@ Start-Sleep -Milliseconds 150
       Scroll::start(),
     );
 
+    // The front card sits at the bottom of the slot box (which holds the
+    // three-layer stack).
+    let slot = layout.cards[0].rect.clone();
+    let unit = design_unit(&stage_config, windows.scale_factor);
+    let (card_height, slot_box) = card_metrics(unit);
+    let card_rect = Rect::from_xy(
+      slot.x(),
+      slot.y() + slot_box - card_height,
+      slot.width(),
+      card_height,
+    );
+
     Fixture {
       helper,
       windows,
@@ -2357,7 +2439,7 @@ Start-Sleep -Milliseconds 150
         strip_width,
         working_area.height(),
       ),
-      card_rect: layout.cards[0].rect.clone(),
+      card_rect,
       stage_manager,
       intent_rx,
     }
@@ -2367,11 +2449,10 @@ Start-Sleep -Milliseconds 150
   fn card_body_point(fixture: &Fixture) -> Point {
     let working_area = &fixture.windows.working_area;
     let card = &fixture.card_rect;
-    let card_height = card.width() * 112 / 176;
 
     Point {
       x: working_area.left + card.x() + card.width() / 2,
-      y: working_area.top + card.y() + card_height / 2,
+      y: working_area.top + card.y() + card.height() / 2,
     }
   }
 
@@ -2389,9 +2470,10 @@ Start-Sleep -Milliseconds 150
     }
   }
 
-  /// Verifies that live windows are captured while displayed and that a
-  /// minimized window's card shows the still captured live, including
-  /// updates received while it was live.
+  /// Verifies that live windows are captured while displayed, that a
+  /// minimized window's card shows the still captured live, and that two
+  /// minimized windows of the same application form one two-layer card
+  /// whose layers follow the minimize order.
   fn verify_pictures(fixture: &mut Fixture) {
     let dir = fixture.helper.dir.clone();
 
@@ -2404,9 +2486,9 @@ Start-Sleep -Milliseconds 150
     thread::sleep(Duration::from_millis(1500));
 
     // Minimize window A in the tree: its card shows the cached still.
-    let window_a_id = fixture.window_a.id();
+    let lime_id = fixture.window_a.id();
     fixture.window_a.set_state(WindowState::Minimized);
-    fixture.stage_manager.record_minimized(window_a_id);
+    fixture.stage_manager.record_minimized(lime_id);
     fixture.sync();
     thread::sleep(Duration::from_millis(800));
 
@@ -2417,22 +2499,55 @@ Start-Sleep -Milliseconds 150
       green > 0.5,
       "card A should show the cached live still (lime)"
     );
+
+    // Minimizing window B groups both windows into one app card (both are
+    // PowerShell processes), B in front because it was minimized last.
+    let blue_id = fixture.window_b.id();
+    fixture.window_b.set_state(WindowState::Minimized);
+    fixture.stage_manager.record_minimized(blue_id);
+    fixture.sync();
+    thread::sleep(Duration::from_millis(800));
+
+    let shot = screenshot(&dir, &fixture.strip_rect);
+    let blue = color_fraction(&shot, &fixture.card_rect, Color::Blue);
+    println!("card B front color: blue={blue:.2}");
+    assert!(
+      blue > 0.5,
+      "the front layer should show window B's cached still (blue)"
+    );
+
+    // Re-minimizing window A (simulated by recording it again) moves it
+    // to the front layer of the same card: its lime still was kept.
+    fixture.stage_manager.record_minimized(lime_id);
+    fixture.sync();
+    thread::sleep(Duration::from_millis(800));
+
+    let shot = screenshot(&dir, &fixture.strip_rect);
+    let green = color_fraction(&shot, &fixture.card_rect, Color::Green);
+    println!("card A front color: green={green:.2}");
+    assert!(
+      green > 0.5,
+      "the front layer should show window A's cached still (lime)"
+    );
   }
 
-  /// Verifies that clicking a card emits `RestoreWindow` and clicking its
-  /// close button emits `CloseWindow`, without changing the foreground.
+  /// Verifies that clicking a card emits `RestoreWindows` with all of the
+  /// card's windows (front window first) and clicking its close button
+  /// emits `CloseWindows` with all of them, without changing the
+  /// foreground.
   fn verify_card_intents(fixture: &mut Fixture) {
     let dir = fixture.helper.dir.clone();
-    let window_a_id = fixture.window_a.id();
 
+    // Both windows are minimized in one card, A in front (recorded last
+    // in `verify_pictures`).
     let body = card_body_point(fixture);
     assert!(click(&dir, &body));
     let intent = recv_intent(&mut fixture.intent_rx);
     println!("intent after card click: {intent:?}");
     assert_eq!(
       intent,
-      StageIntent::RestoreWindow {
-        window_id: window_a_id
+      StageIntent::RestoreWindows {
+        window_ids: vec![fixture.window_a.id(), fixture.window_b.id()]
       }
     );
 
@@ -2442,41 +2557,28 @@ Start-Sleep -Milliseconds 150
     println!("intent after close click: {intent:?}");
     assert_eq!(
       intent,
-      StageIntent::CloseWindow {
-        window_id: window_a_id
+      StageIntent::CloseWindows {
+        window_ids: vec![fixture.window_a.id(), fixture.window_b.id()]
       }
     );
   }
 
-  /// Restores window A (live again) and minimizes window B: window B's
-  /// card shows its cached blue still. Then toggles window A back to red
-  /// while it is live and minimizes it again, so its card shows the
-  /// refreshed red still.
+  /// Restores both windows (live again), waits for their live capture
+  /// sessions to restart, toggles window A back to red, then minimizes it
+  /// again so its card shows the refreshed red still.
   fn verify_capture_plan_follows_snapshot(fixture: &mut Fixture) {
     let dir = fixture.helper.dir.clone();
 
-    // Restore window A and minimize window B.
+    // Restore both windows: they become live windows again.
     fixture.window_a.set_state(WindowState::Tiling);
-    fixture.window_b.set_state(WindowState::Minimized);
-    let minimized_id = fixture.window_b.id();
-    fixture.stage_manager.record_minimized(minimized_id);
+    fixture.window_b.set_state(WindowState::Tiling);
     fixture.sync();
-    thread::sleep(Duration::from_millis(800));
 
-    let shot = screenshot(&dir, &fixture.strip_rect);
-    let blue = color_fraction(&shot, &fixture.card_rect, Color::Blue);
-    println!("card B color: blue={blue:.2}");
-    assert!(
-      blue > 0.5,
-      "card B should show the cached live still (blue)"
-    );
-
-    // Wait for the restarted live session of window A, toggle it back to
-    // red, then minimize it again.
+    // Wait for the restarted live sessions, then toggle window A back to
+    // red, and minimize it again.
     let _ = fs::remove_file(dir.join("toggle"));
     thread::sleep(Duration::from_millis(1500));
 
-    fixture.window_b.set_state(WindowState::Tiling);
     fixture.window_a.set_state(WindowState::Minimized);
     let restored_id = fixture.window_a.id();
     fixture.stage_manager.record_minimized(restored_id);
@@ -2546,9 +2648,18 @@ Start-Sleep -Milliseconds 150
     let probe_output = probe(&dir, None);
     println!("after shutdown: {}", probe_output.trim());
 
+    let dir_path = helper.dir.clone();
     drop(stage_manager);
     helper.stop();
     println!("helper processes exited");
+
+    // Dropping the helper removes the scratch directory with the
+    // screenshots.
+    drop(helper);
+    assert!(
+      !dir_path.exists(),
+      "the scratch directory with screenshots should be removed"
+    );
   }
 
   /// End-to-end smoke test of the stage strip runtime on the primary
@@ -2558,8 +2669,10 @@ Start-Sleep -Milliseconds 150
   /// workspace holds the two test windows as live windows, and verifies
   /// that the strip appears without taking the foreground, captures the
   /// live windows into stills that minimized windows show on their
-  /// cards, emits `RestoreWindow` on a card click and `CloseWindow` on a
-  /// close-button click, hides while paused, and shuts down within budget.
+  /// cards, groups both minimized windows into one two-layer app card,
+  /// emits `RestoreWindows` / `CloseWindows` with all of its window IDs
+  /// on a card / close-button click, hides while paused, and shuts down
+  /// within budget leaving no helper process or screenshots behind.
   #[test]
   #[ignore = "shows test windows on the desktop; run explicitly with --ignored"]
   fn stage_runtime_smoke() {

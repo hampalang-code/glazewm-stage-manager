@@ -384,6 +384,35 @@ mod visuals {
   /// Size of a placeholder card's icon.
   pub const ICON_SIZE: f32 = 48.0;
 
+  /// Size of the app icon shown at the bottom-left corner of every card.
+  pub const APP_ICON_SIZE: f32 = 38.0;
+
+  /// Fraction of the app icon's size that overhangs the card's left edge
+  /// in left-docked strips.
+  pub const APP_ICON_LEFT_OVERHANG: f32 = 0.22;
+
+  /// Fraction of the app icon's size that hangs below the card's bottom
+  /// edge.
+  pub const APP_ICON_BOTTOM_OVERHANG: f32 = 0.30;
+
+  /// Gap between the label text and the app icon's right edge.
+  pub const APP_ICON_LABEL_GAP: f32 = 4.0;
+
+  /// Vertical offset of each stacked layer behind the front layer,
+  /// relative to the card height.
+  pub const STACK_STEP_RATIO: f32 = 0.08;
+
+  /// Horizontal offset of each stacked layer towards the stage (the
+  /// screen edge the strip is docked to), in multiples of the stack step.
+  pub const STACK_INWARD_FACTOR: f32 = 1.4;
+
+  /// Size reduction of each stacked layer behind the front layer,
+  /// relative to the card size.
+  pub const STACK_SHRINK: f32 = 0.10;
+
+  /// Maximum number of stacked layers drawn for a card.
+  pub const MAX_CARD_LAYERS: usize = 3;
+
   /// Gaussian blur sigma of edge-faded cards.
   pub const BLUR_SIGMA: f32 = 6.0;
 
@@ -484,7 +513,7 @@ mod tests {
     models::{Monitor, NonTilingWindow, RootContainer, Workspace},
     stage_manager::{
       reserved_width,
-      snapshot::{build_snapshot, CardSnapshot},
+      snapshot::{build_snapshot, CardSnapshot, CardWindowSnapshot},
       StageManager,
     },
     traits::{CommonGetters, WindowGetters},
@@ -498,7 +527,8 @@ mod tests {
     }
   }
 
-  /// Titles of the cards of the first monitor's strip in a snapshot.
+  /// Front-window titles of the cards of the first monitor's strip in a
+  /// snapshot.
   fn card_titles(
     root: &RootContainer,
     state: &StageManager,
@@ -509,7 +539,8 @@ mod tests {
     snapshot.monitors[0]
       .cards
       .iter()
-      .map(|card| card.title.clone())
+      .filter_map(|card| card.windows.first())
+      .map(|window| window.title.clone())
       .collect()
   }
 
@@ -557,10 +588,12 @@ mod tests {
   fn sync_prunes_restored_windows_from_minimize_order() {
     let w1 = NonTilingWindow::mock()
       .title("w1".to_string())
+      .process_name("app-w1".to_string())
       .state(WindowState::Minimized)
       .call();
     let w2 = NonTilingWindow::mock()
       .title("w2".to_string())
+      .process_name("app-w2".to_string())
       .state(WindowState::Minimized)
       .call();
 
@@ -602,10 +635,12 @@ mod tests {
   fn record_minimized_orders_cards_in_snapshot() {
     let w1 = NonTilingWindow::mock()
       .title("first".to_string())
+      .process_name("app-first".to_string())
       .state(WindowState::Minimized)
       .call();
     let w2 = NonTilingWindow::mock()
       .title("second".to_string())
+      .process_name("app-second".to_string())
       .state(WindowState::Minimized)
       .call();
 
@@ -630,14 +665,20 @@ mod tests {
       snapshot.monitors[0].cards,
       vec![
         CardSnapshot {
-          window_id: w2.id(),
-          native_window_id: w2.native().id(),
-          title: "second".to_string(),
+          app_key: "app-second".to_string(),
+          windows: vec![CardWindowSnapshot {
+            window_id: w2.id(),
+            native_window_id: w2.native().id(),
+            title: "second".to_string(),
+          }],
         },
         CardSnapshot {
-          window_id: w1.id(),
-          native_window_id: w1.native().id(),
-          title: "first".to_string(),
+          app_key: "app-first".to_string(),
+          windows: vec![CardWindowSnapshot {
+            window_id: w1.id(),
+            native_window_id: w1.native().id(),
+            title: "first".to_string(),
+          }],
         },
       ]
     );

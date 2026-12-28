@@ -24,6 +24,9 @@ pub struct ParsedConfig {
 #[serde(default, rename_all(serialize = "camelCase"))]
 pub struct StageManagerConfig {
   /// Whether the stage manager side strip is enabled.
+  ///
+  /// The strip groups the minimized windows of a monitor's displayed
+  /// workspace into one card per application (by process name).
   pub enabled: bool,
 
   /// Side of the screen that the strip is docked to.

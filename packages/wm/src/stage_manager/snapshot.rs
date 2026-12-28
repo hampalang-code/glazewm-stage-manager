@@ -80,8 +80,9 @@ pub struct MonitorStrip {
   /// displayed workspace has a fullscreen window.
   pub is_visible: bool,
 
-  /// Minimized windows of the displayed workspace, most recently
-  /// minimized first.
+  /// Minimized windows of the displayed workspace grouped into one card
+  /// per application, ordered by the most recently minimized window of
+  /// each application.
   pub cards: Vec<CardSnapshot>,
 
   /// Non-minimized windows of the displayed workspace, in focus order,
@@ -89,9 +90,25 @@ pub struct MonitorStrip {
   pub live_windows: Vec<LiveWindowSnapshot>,
 }
 
-/// Snapshot of a minimized window shown as a card in the strip.
+/// Snapshot of an application shown as a card in the strip.
+///
+/// A card groups every minimized window of the application in the
+/// displayed workspace and draws up to three of them as stacked layers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CardSnapshot {
+  /// Process name of the application (e.g. `chrome`); identifies the card
+  /// across snapshots.
+  pub app_key: String,
+
+  /// Minimized windows of the application in the displayed workspace,
+  /// most recently minimized first. The first window is the card's front
+  /// layer and its title is the card's label.
+  pub windows: Vec<CardWindowSnapshot>,
+}
+
+/// Snapshot of a minimized window of an application card.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CardWindowSnapshot {
   /// ID of the window's container in the WM tree, used to restore or
   /// close it via a [`StageIntent`](crate::stage_manager::intent::StageIntent).
   pub window_id: Uuid,
@@ -99,7 +116,7 @@ pub struct CardSnapshot {
   /// Native window handle ID.
   pub native_window_id: WindowId,
 
-  /// Cached title of the window, shown as the card's label.
+  /// Cached title of the window.
   pub title: String,
 }
 
@@ -162,23 +179,12 @@ fn monitor_strip(
     })
     .collect();
 
-  let mut minimized: Vec<_> = windows
+  let minimized: Vec<_> = windows
     .iter()
     .filter(|window| window.state() == WindowState::Minimized)
     .collect();
 
-  minimized.sort_by_key(|window| {
-    order.position_of(window.id()).unwrap_or(usize::MAX)
-  });
-
-  let cards = minimized
-    .into_iter()
-    .map(|window| CardSnapshot {
-      window_id: window.id(),
-      native_window_id: window.native().id(),
-      title: window.native_properties().title,
-    })
-    .collect();
+  let cards = cards_of(&minimized, order);
 
   MonitorStrip {
     device_name: native_properties.device_name,
@@ -189,6 +195,45 @@ fn monitor_strip(
     cards,
     live_windows,
   }
+}
+
+/// Groups minimized windows into one card per application.
+///
+/// Windows are ordered most recently minimized first (unrecorded windows
+/// keep focus order behind recorded ones), and each application's card
+/// keeps the position of its first (most recently minimized) window.
+fn cards_of(
+  minimized: &[&crate::models::WindowContainer],
+  order: &MinimizeOrder,
+) -> Vec<CardSnapshot> {
+  let mut minimized = minimized.to_vec();
+  minimized.sort_by_key(|window| {
+    order.position_of(window.id()).unwrap_or(usize::MAX)
+  });
+
+  let mut cards: Vec<CardSnapshot> = Vec::new();
+
+  for window in minimized {
+    let properties = window.native_properties();
+    let window_snapshot = CardWindowSnapshot {
+      window_id: window.id(),
+      native_window_id: window.native().id(),
+      title: properties.title,
+    };
+
+    match cards
+      .iter_mut()
+      .find(|card| card.app_key == properties.process_name)
+    {
+      Some(card) => card.windows.push(window_snapshot),
+      None => cards.push(CardSnapshot {
+        app_key: properties.process_name,
+        windows: vec![window_snapshot],
+      }),
+    }
+  }
+
+  cards
 }
 
 /// Windows of the given workspace in focus order (most recently focused
@@ -236,17 +281,49 @@ mod tests {
     root
   }
 
-  /// Creates a minimized non-tiling window with the given title.
-  fn minimized_window(title: &str) -> NonTilingWindow {
+  /// Creates a minimized non-tiling window with the given title and
+  /// process name.
+  fn minimized_window_with_app(title: &str, app: &str) -> NonTilingWindow {
     NonTilingWindow::mock()
       .title(title.to_string())
+      .process_name(app.to_string())
       .state(WindowState::Minimized)
       .call()
   }
 
-  /// Titles of the cards of a monitor strip, in snapshot order.
-  fn card_titles(strip: &super::MonitorStrip) -> Vec<String> {
-    strip.cards.iter().map(|card| card.title.clone()).collect()
+  /// Creates a minimized non-tiling window with the given title and an
+  /// empty process name.
+  fn minimized_window(title: &str) -> NonTilingWindow {
+    minimized_window_with_app(title, "")
+  }
+
+  /// Application keys of the cards of a monitor strip, in snapshot order.
+  fn card_apps(strip: &super::MonitorStrip) -> Vec<String> {
+    strip
+      .cards
+      .iter()
+      .map(|card| card.app_key.clone())
+      .collect()
+  }
+
+  /// Titles of the windows of a card, front window first.
+  fn window_titles(card: &super::CardSnapshot) -> Vec<String> {
+    card
+      .windows
+      .iter()
+      .map(|window| window.title.clone())
+      .collect()
+  }
+
+  /// Front-window titles of the cards of a monitor strip, in snapshot
+  /// order.
+  fn card_front_titles(strip: &super::MonitorStrip) -> Vec<String> {
+    strip
+      .cards
+      .iter()
+      .filter_map(|card| card.windows.first())
+      .map(|window| window.title.clone())
+      .collect()
   }
 
   #[test]
@@ -324,16 +401,17 @@ mod tests {
     );
   }
 
-  /// Cards are the minimized windows of the displayed workspace, whether
-  /// tiling or non-tiling. Minimized windows of a stowed workspace are
-  /// excluded, and non-minimized windows become live windows instead.
+  /// Cards group the minimized windows of the displayed workspace by
+  /// application, whether tiling or non-tiling. Minimized windows of a
+  /// stowed workspace are excluded, and non-minimized windows become live
+  /// windows instead.
   #[test]
-  fn cards_are_minimized_windows_of_displayed_workspace_only() {
+  fn cards_group_minimized_windows_of_displayed_workspace_only() {
     let live = TilingWindow::mock().title("live".to_string()).call();
     let minimized_tiling =
       TilingWindow::mock().title("tiling".to_string()).call();
     minimized_tiling.set_state(WindowState::Minimized);
-    let minimized_floating = minimized_window("floating");
+    let minimized_floating = minimized_window_with_app("floating", "chat");
 
     let displayed = Workspace::mock()
       .name("1".to_string())
@@ -343,7 +421,7 @@ mod tests {
       ])
       .non_tiling_windows(vec![minimized_floating.clone()])
       .call();
-    let stowed_minimized = minimized_window("stowed");
+    let stowed_minimized = minimized_window_with_app("stowed", "tiling");
     let stowed = Workspace::mock()
       .name("2".to_string())
       .non_tiling_windows(vec![stowed_minimized])
@@ -357,10 +435,17 @@ mod tests {
       build_snapshot(&root, &MinimizeOrder::new(), &enabled_config());
 
     let strip = &snapshot.monitors[0];
-    assert_eq!(card_titles(strip), vec!["tiling", "floating"]);
 
-    let card_ids: Vec<uuid::Uuid> =
-      strip.cards.iter().map(|card| card.window_id).collect();
+    // The minimized tiling window's process name is empty, so its card
+    // comes first (focus order), followed by the floating window's card.
+    assert_eq!(card_apps(strip), vec!["", "chat"]);
+    assert_eq!(card_front_titles(strip), vec!["tiling", "floating"]);
+
+    let card_ids: Vec<uuid::Uuid> = strip
+      .cards
+      .iter()
+      .flat_map(|card| card.windows.iter().map(|window| window.window_id))
+      .collect();
     assert_eq!(
       card_ids,
       vec![minimized_tiling.id(), minimized_floating.id()]
@@ -374,14 +459,63 @@ mod tests {
     assert_eq!(live_ids, vec![live.id()]);
   }
 
-  /// Cards follow the minimize order (most recently minimized first);
-  /// windows never recorded come after recorded ones in focus order.
-  /// Recording a window again moves it back to the front.
+  /// Minimized windows of the same application form one card, and cards
+  /// are ordered by the most recently minimized window of each
+  /// application; windows inside a card are ordered most recently
+  /// minimized first.
+  ///
+  /// The windows are attached (and thus focused) in the order a1, b1,
+  /// a2, c1. Minimizing a1, then b1, then a2 puts a2 first, so app
+  /// `alpha` (a2, a1) leads, followed by `beta` (b1) and `gamma` (c1,
+  /// never recorded).
   #[test]
-  fn cards_follow_minimize_order_then_focus_order() {
+  fn cards_group_by_app_and_order_apps_by_most_recent_minimize() {
+    let a1 = minimized_window_with_app("a1", "alpha");
+    let b1 = minimized_window_with_app("b1", "beta");
+    let a2 = minimized_window_with_app("a2", "alpha");
+    let c1 = minimized_window_with_app("c1", "gamma");
+
+    let displayed = Workspace::mock()
+      .name("1".to_string())
+      .non_tiling_windows(vec![
+        a1.clone(),
+        b1.clone(),
+        a2.clone(),
+        c1.clone(),
+      ])
+      .call();
+    let monitor = Monitor::mock().workspaces(vec![displayed]).call();
+    let root = root_with_monitor(&monitor);
+
+    let mut order = MinimizeOrder::new();
+    order.record(a1.id());
+    order.record(b1.id());
+    order.record(a2.id());
+
+    let snapshot = build_snapshot(&root, &order, &enabled_config());
+    let strip = &snapshot.monitors[0];
+
+    assert_eq!(card_apps(strip), vec!["alpha", "beta", "gamma"]);
+    assert_eq!(window_titles(&strip.cards[0]), vec!["a2", "a1"]);
+    assert_eq!(window_titles(&strip.cards[1]), vec!["b1"]);
+    assert_eq!(window_titles(&strip.cards[2]), vec!["c1"]);
+
+    let alpha_ids: Vec<uuid::Uuid> = strip.cards[0]
+      .windows
+      .iter()
+      .map(|window| window.window_id)
+      .collect();
+    assert_eq!(alpha_ids, vec![a2.id(), a1.id()]);
+  }
+
+  /// Windows inside an app card follow the minimize order (most recently
+  /// minimized first); windows never recorded come after recorded ones in
+  /// focus order. Recording a window again moves it back to the front.
+  #[test]
+  fn windows_inside_a_card_follow_minimize_order_then_focus_order() {
     let windows: Vec<NonTilingWindow> = ["w1", "w2", "w3", "w4"]
       .iter()
-      .map(|title| minimized_window(title))
+      .map(|title| minimized_window_with_app(title, "editor"))
       .collect();
 
     let displayed = Workspace::mock()
@@ -400,10 +534,44 @@ mod tests {
 
     // w3 was minimized most recently, then w2; w1 and w4 were never
     // recorded and keep their focus (attach) order after them.
+    let strip = &snapshot.monitors[0];
+    assert_eq!(card_apps(strip), vec!["editor"]);
     assert_eq!(
-      card_titles(&snapshot.monitors[0]),
+      window_titles(&strip.cards[0]),
       vec!["w3", "w2", "w1", "w4"]
     );
+  }
+
+  /// A card keeps every minimized window of its application; the
+  /// presenter later draws only the first three as layers.
+  #[test]
+  fn card_keeps_more_than_three_windows() {
+    let windows: Vec<NonTilingWindow> = ["w1", "w2", "w3", "w4", "w5"]
+      .iter()
+      .map(|title| minimized_window_with_app(title, "chrome"))
+      .collect();
+    let window_ids: Vec<uuid::Uuid> =
+      windows.iter().map(CommonGetters::id).collect();
+
+    let displayed = Workspace::mock()
+      .name("1".to_string())
+      .non_tiling_windows(windows)
+      .call();
+    let monitor = Monitor::mock().workspaces(vec![displayed]).call();
+    let root = root_with_monitor(&monitor);
+
+    let snapshot =
+      build_snapshot(&root, &MinimizeOrder::new(), &enabled_config());
+
+    let strip = &snapshot.monitors[0];
+    assert_eq!(card_apps(strip), vec!["chrome"]);
+
+    let card = &strip.cards[0];
+    assert_eq!(window_titles(card), vec!["w1", "w2", "w3", "w4", "w5"]);
+
+    let card_ids: Vec<uuid::Uuid> =
+      card.windows.iter().map(|window| window.window_id).collect();
+    assert_eq!(card_ids, window_ids);
   }
 
   #[test]
@@ -427,7 +595,9 @@ mod tests {
 
     // Only w1 remains recorded, so it comes before the now-unrecorded
     // w2 despite w2 having been recorded more recently.
-    assert_eq!(card_titles(&snapshot.monitors[0]), vec!["w1", "w2"]);
+    let strip = &snapshot.monitors[0];
+    assert_eq!(card_apps(strip), vec![""]);
+    assert_eq!(window_titles(&strip.cards[0]), vec!["w1", "w2"]);
   }
 
   /// Live windows are the non-minimized windows of the displayed
@@ -466,7 +636,7 @@ mod tests {
       .collect();
 
     assert_eq!(live_ids, vec![tiling.id(), floating.id()]);
-    assert_eq!(card_titles(strip), vec!["minimized"]);
+    assert_eq!(card_front_titles(strip), vec!["minimized"]);
   }
 
   #[test]
@@ -555,14 +725,15 @@ mod tests {
     let snapshot =
       build_snapshot(&root, &MinimizeOrder::new(), &enabled_config());
 
-    assert_eq!(card_titles(&snapshot.monitors[0]), vec!["first"]);
-    assert_eq!(card_titles(&snapshot.monitors[1]), vec!["second"]);
+    assert_eq!(card_front_titles(&snapshot.monitors[0]), vec!["first"]);
+    assert_eq!(card_front_titles(&snapshot.monitors[1]), vec!["second"]);
   }
 
   #[test]
   fn cards_and_live_windows_carry_window_metadata() {
     let minimized = NonTilingWindow::mock()
       .title("Notepad".to_string())
+      .process_name("notepad".to_string())
       .state(WindowState::Minimized)
       .call();
     let live = TilingWindow::mock().title("Terminal".to_string()).call();
@@ -584,9 +755,12 @@ mod tests {
     let strip = &snapshot.monitors[0];
 
     let card = strip.cards.first().expect("expected a card");
-    assert_eq!(card.window_id, minimized.id());
-    assert_eq!(card.native_window_id, minimized_native_id);
-    assert_eq!(card.title, "Notepad");
+    assert_eq!(card.app_key, "notepad");
+
+    let window = card.windows.first().expect("expected a card window");
+    assert_eq!(window.window_id, minimized.id());
+    assert_eq!(window.native_window_id, minimized_native_id);
+    assert_eq!(window.title, "Notepad");
 
     let live_snapshot =
       strip.live_windows.first().expect("expected a live window");
