@@ -6,6 +6,7 @@ use crate::{
   commands::{
     container::set_focused_descendant, window::update_window_state,
   },
+  models::WindowContainer,
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -37,9 +38,12 @@ pub fn handle_window_minimized(
       )?;
 
       state.stage_manager.record_minimized(window.id());
+
+      let app_key = window.native_properties().process_name;
       state.stage_manager.window_minimized(
         window.id(),
-        &window.native_properties().process_name,
+        &app_key,
+        is_shown_with_other_group_app(state, &window, &app_key),
       );
 
       // Clear the drag state, as a window can be minimized while
@@ -60,4 +64,163 @@ pub fn handle_window_minimized(
   }
 
   Ok(())
+}
+
+/// Whether the group of `app_key` is shown together with `window`:
+/// another application of the group has a non-minimized window in the
+/// window's workspace. A user minimize of `window` then splits its
+/// application off the group; without such an application (e.g. a window
+/// restored from the taskbar and minimized again while the rest of its
+/// group is minimized) the group is kept.
+fn is_shown_with_other_group_app(
+  state: &WmState,
+  window: &WindowContainer,
+  app_key: &str,
+) -> bool {
+  let Some(group) = state.stage_manager.group_of(app_key) else {
+    return false;
+  };
+
+  let Some(workspace) = window.workspace() else {
+    return false;
+  };
+
+  state
+    .windows()
+    .into_iter()
+    .filter(|other| other.id() != window.id())
+    .filter(|other| other.state() != WindowState::Minimized)
+    .filter_map(|other| {
+      other
+        .workspace()
+        .map(|other_workspace| (other, other_workspace))
+    })
+    .any(|(other, other_workspace)| {
+      other_workspace.id() == workspace.id()
+        && other.native_properties().process_name != app_key
+        && group.contains(&other.native_properties().process_name)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+  use tokio::sync::mpsc;
+  use wm_common::WindowState;
+  use wm_platform::Dispatcher;
+
+  use crate::{
+    commands::container::attach_container,
+    events::handle_window_minimized::is_shown_with_other_group_app,
+    models::{Monitor, RootContainer, TilingWindow, Workspace},
+    traits::WindowGetters,
+    wm_state::WmState,
+  };
+
+  /// Windows of the mock tree: `a1` (`alpha`, minimized on the displayed
+  /// workspace), `b1` (`beta`, visible on the displayed workspace) and
+  /// `b2` (`beta`, minimized on a stowed workspace).
+  struct Tree {
+    /// The WM state holding the tree, with `alpha` and `beta` grouped.
+    state: WmState,
+
+    /// Minimized `alpha` window of the displayed workspace.
+    a1: TilingWindow,
+
+    /// Visible `beta` window of the displayed workspace.
+    b1: TilingWindow,
+
+    /// `beta` window of the stowed workspace.
+    b2: TilingWindow,
+  }
+
+  /// Builds the tree with `alpha` and `beta` grouped.
+  fn tree() -> Tree {
+    let a1 = TilingWindow::mock()
+      .title("a1".to_string())
+      .process_name("alpha".to_string())
+      .call();
+    a1.set_state(WindowState::Minimized);
+    let b1 = TilingWindow::mock()
+      .title("b1".to_string())
+      .process_name("beta".to_string())
+      .call();
+    let b2 = TilingWindow::mock()
+      .title("b2".to_string())
+      .process_name("beta".to_string())
+      .call();
+    b2.set_state(WindowState::Minimized);
+
+    let displayed = Workspace::mock()
+      .name("1".to_string())
+      .tiling_containers(vec![a1.clone().into(), b1.clone().into()])
+      .call();
+    let stowed = Workspace::mock()
+      .name("2".to_string())
+      .tiling_containers(vec![b2.clone().into()])
+      .call();
+    let monitor =
+      Monitor::mock().workspaces(vec![displayed, stowed]).call();
+    let root = RootContainer::new();
+    attach_container(&monitor.clone().into(), &root.clone().into(), None)
+      .unwrap();
+
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    let mut state = WmState::new(Dispatcher::mock(), event_tx, exit_tx);
+    state.root_container = root;
+    state
+      .stage_manager
+      .group(&["alpha".to_string()], &["beta".to_string()]);
+
+    Tree { state, a1, b1, b2 }
+  }
+
+  /// While another application of the group is visible in the same
+  /// workspace, minimizing a window splits its application off.
+  #[test]
+  fn group_shown_with_another_visible_app_splits_on_minimize() {
+    let tree = tree();
+
+    assert!(is_shown_with_other_group_app(
+      &tree.state,
+      &tree.a1.clone().into(),
+      "alpha"
+    ));
+  }
+
+  /// Without another application of the group visible in the workspace —
+  /// it is minimized, or visible only on another workspace — the group is
+  /// kept; an ungrouped application never splits.
+  #[test]
+  fn group_without_another_visible_app_in_the_workspace_is_kept() {
+    let tree = tree();
+
+    // `beta` is only visible on the stowed workspace.
+    tree.b1.set_state(WindowState::Minimized);
+    tree.b2.set_state(WindowState::Tiling);
+    assert!(!is_shown_with_other_group_app(
+      &tree.state,
+      &tree.a1.clone().into(),
+      "alpha"
+    ));
+
+    // `gamma` is in no group.
+    tree.b2.set_state(WindowState::Minimized);
+    tree.b1.set_state(WindowState::Tiling);
+    assert!(!is_shown_with_other_group_app(
+      &tree.state,
+      &tree.b1.clone().into(),
+      "gamma"
+    ));
+
+    // The minimized window's own application does not count as the other
+    // application, even when it has a visible window.
+    tree.b1.set_state(WindowState::Minimized);
+    tree.a1.set_state(WindowState::Tiling);
+    assert!(!is_shown_with_other_group_app(
+      &tree.state,
+      &tree.a1.clone().into(),
+      "alpha"
+    ));
+  }
 }

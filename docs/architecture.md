@@ -98,9 +98,12 @@ created by dragging a card onto the stage (`AddToStage`, see below): the card's
 `stage_app_keys` are grouped with every application that has a visible window in the
 card's workspace, computed before the restores run (existing groups that contain any of
 the applications are merged into it, so grouping is idempotent). An application **leaves
-its group when the user minimizes one of its windows** — the whole application, not just
-the window, so the window's card is a plain single-app card again — unless that minimize
-belongs to a stage switch: the windows a switch minimizes are recorded beforehand
+its group when the user minimizes one of its windows while another application of the
+group has a non-minimized window in the same workspace** — the whole application, not just
+the window, so the window's card is a plain single-app card again; without such an
+application (e.g. a window restored from the taskbar and minimized again while the rest
+of its group is minimized) the group is kept. A minimize that belongs to a stage switch
+never detaches: the windows a switch minimizes are recorded beforehand
 (`StageManager::note_switch_minimized`, from the planned `SetMinimized` subjects) and the
 first minimize of a recorded window keeps the groups (`StageManager::window_minimized`
 consumes the recording; recordings expire after 10 s). A group is removed by ungrouping a

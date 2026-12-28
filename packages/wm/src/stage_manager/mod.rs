@@ -129,20 +129,28 @@ impl StageManager {
     }
   }
 
-  /// Handles a window that became minimized outside a stage switch: the
-  /// window's application leaves its group (the whole application, not
-  /// just the window), and a group left with fewer than two applications
-  /// dissolves.
+  /// Handles a window that became minimized.
   ///
   /// A window recorded by [`StageManager::note_switch_minimized`] keeps
-  /// its groups instead; its recording is consumed. Call right after
+  /// its groups; its recording is consumed. Otherwise, when `detach` is
+  /// true (another application of the window's group is shown with it,
+  /// see `handle_window_minimized`), the window's application leaves its
+  /// group — the whole application, not just the window — and a group
+  /// left with fewer than two applications dissolves. Call right after
   /// [`StageManager::record_minimized`].
-  pub fn window_minimized(&mut self, window_id: Uuid, app_key: &str) {
+  pub fn window_minimized(
+    &mut self,
+    window_id: Uuid,
+    app_key: &str,
+    detach: bool,
+  ) {
     if self.switch_minimized.remove(&window_id).is_some() {
       return;
     }
 
-    self.groups.ungroup(&[app_key.to_string()]);
+    if detach {
+      self.groups.ungroup(&[app_key.to_string()]);
+    }
   }
 
   /// Groups the applications of `a` and `b` into one card.
@@ -159,6 +167,12 @@ impl StageManager {
   /// group.
   pub fn ungroup(&mut self, keys: &[String]) {
     self.groups.ungroup(keys);
+  }
+
+  /// Group that contains `app_key`, sorted, or `None` when the
+  /// application is not grouped.
+  pub fn group_of(&self, app_key: &str) -> Option<&[String]> {
+    self.groups.group_of(app_key)
   }
 
   /// Application groups, as used when building snapshots.
@@ -846,7 +860,7 @@ mod tests {
     let minimized = Uuid::new_v4();
     state.note_switch_minimized(&[minimized]);
 
-    state.window_minimized(minimized, "b");
+    state.window_minimized(minimized, "b", true);
     assert_eq!(
       state.groups().groups(),
       &[keys(&["a", "b"])],
@@ -855,35 +869,43 @@ mod tests {
 
     // The recording was consumed: the next minimize of the application
     // (even of the same window) detaches it.
-    state.window_minimized(minimized, "b");
+    state.window_minimized(minimized, "b", true);
     assert_eq!(state.groups().groups(), &[] as &[Vec<String>]);
   }
 
-  /// Minimizing a window of a grouped application on the user's behalf
-  /// detaches the whole application from its group; a group left with
-  /// fewer than two applications dissolves. An ungrouped application
-  /// leaves the groups unchanged.
+  /// Minimizing a window of a grouped application that is shown together
+  /// with another application of its group (`detach`) detaches the whole
+  /// application from its group; a group left with fewer than two
+  /// applications dissolves. Without another shown application, or for an
+  /// ungrouped application, the groups stay unchanged.
   #[test]
   fn window_minimized_detaches_the_app_from_its_group() {
     let mut state = StageManager::new();
     state.group(&keys(&["a"]), &keys(&["b"]));
     state.group(&keys(&["c"]), &keys(&["d"]));
 
-    state.window_minimized(Uuid::new_v4(), "a");
+    state.window_minimized(Uuid::new_v4(), "a", true);
     assert_eq!(
       state.groups().groups(),
       &[keys(&["c", "d"])],
       "the whole application leaves its group"
     );
 
-    state.window_minimized(Uuid::new_v4(), "c");
+    state.window_minimized(Uuid::new_v4(), "c", false);
+    assert_eq!(
+      state.groups().groups(),
+      &[keys(&["c", "d"])],
+      "without another shown application the group is kept"
+    );
+
+    state.window_minimized(Uuid::new_v4(), "c", true);
     assert_eq!(
       state.groups().groups(),
       &[] as &[Vec<String>],
       "a group left with one application dissolves"
     );
 
-    state.window_minimized(Uuid::new_v4(), "z");
+    state.window_minimized(Uuid::new_v4(), "z", true);
     assert_eq!(state.groups().groups(), &[] as &[Vec<String>]);
   }
 
@@ -922,7 +944,7 @@ mod tests {
     state.note_switch_minimized(&[w1_id]);
     state.age_switch_minimized(Duration::from_secs(9));
     state.sync(&root, &config);
-    state.window_minimized(w1_id, "app-w1");
+    state.window_minimized(w1_id, "app-w1", true);
     assert_eq!(state.groups().groups(), &[keys(&["app-w1", "app-w2"])]);
 
     // Ten seconds after a recording, `sync` drops it.
@@ -930,7 +952,7 @@ mod tests {
     state.note_switch_minimized(&[w2_id]);
     state.age_switch_minimized(Duration::from_secs(10));
     state.sync(&root, &config);
-    state.window_minimized(w2_id, "app-w2");
+    state.window_minimized(w2_id, "app-w2", true);
     assert_eq!(state.groups().groups(), &[] as &[Vec<String>]);
   }
 
