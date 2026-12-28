@@ -42,10 +42,22 @@ windows of a card) without leaving the keyboard-driven tiling model.
 - **Presenter**: the pure state machine (hover, scroll, drag, animations) that turns
   snapshots, input and elapsed time into draw instructions and intents.
 - **Still**: a card-sized GPU texture holding a window picture.
+- **Entering window**: a `Tiling` or `Fullscreen` window that becomes visible on its
+  monitor's displayed workspace from outside the stage (newly managed, restored from
+  minimized, restored by a `focus`/`toggle-minimized` command). When it receives
+  focus, the stage switches to it (§3, *Automatic stage switch*).
+- **Flight**: the picture of a window travelling for 220 ms between the window's
+  frame on the stage and its card: into the card when the window is minimized, out
+  of the card when it is restored (§3, *Flights*).
 
 The feature is **opt-in** (`stage_manager.enabled`, default `false`) and **Windows 11
 only** (build 22000 or newer). On Windows 10 and macOS the config is parsed but the
 feature stays off, nothing is reserved, and a warning explains why.
+
+Besides showing the minimized windows, the stage manager makes the stage follow the
+user: a window that enters the stage becomes it (the other applications' windows are
+minimized into their cards), and windows fly between the stage and their cards
+instead of playing the OS minimize/restore animation.
 
 ### 2. Configuration
 
@@ -248,8 +260,89 @@ A spring's duration is its 2 % settling time.
   asynchronously and can queue up behind the restores, so on Windows
   `handle_window_focused` also ignores an event whose window is no longer the foreground
   window (`Dispatcher::focused_window`): a stale activation of a restored back window
-  must not be taken as a manual focus change. Only card clicks switch stages:
-  Alt+Tab, the taskbar and clicking windows never do.
+  must not be taken as a manual focus change. Card clicks and drag-to-stage
+  restore the card's windows as the stage itself: `apply_intent` drops their
+  entering marks (see *Automatic stage switch*), so their focus events never
+  switch stages a second time.
+- **Automatic stage switch.** A window **enters the stage** when it becomes
+  visible on its monitor's displayed workspace from outside the stage:
+  (a) it is newly managed (`manage_window`, after its window rules decided
+  its state), (b) it is restored from `Minimized` on a displayed workspace
+  (`handle_window_minimize_ended`, or a WM state change `Minimized → visible`
+  in `update_window_state`, which covers `toggle-minimized` and `focus`
+  commands), or (c) the OS restores it. An entering window is a `Tiling` or
+  `Fullscreen` window (`intent::is_entering`); floating windows (dialogs,
+  rule-based floats) never enter, neither do windows managed during startup
+  (`has_initialized == false`: the windows visible when the stage manager
+  starts or the config reloads form the initial stage), windows restored on
+  a hidden workspace, or anything while the WM is paused. Focus changes
+  between windows already on the stage, workspace switches (the activated
+  workspace's windows are shown as they are) and windows moved between
+  workspaces never enter, because none of them goes through those paths.
+  `StageManager` keeps the entering windows as marks; when such a window
+  **receives focus** — an OS focus event accepted by `handle_window_focused`
+  (not an override, not while paused) — the mark is consumed and the stage
+  switches to it (`intent::switch_stage_to_entering`): every other visible
+  window of that workspace (tiling, fullscreen and floating) whose
+  `process_name` is neither the entering window's own application nor in
+  its group (`StageManager::group_of`) is minimized with `SetMinimized`
+  semantics — the windows are recorded beforehand (`note_switch_minimized`,
+  so their minimize keeps the groups), windows whose minimize is already
+  pending, minimized and hidden windows are skipped, and the focus override
+  is restarted like for a card click (`intent::windows_to_minimize_for`
+  plans it). Focus stays on the entering window. A mark is dropped by
+  `StageManager::sync` once its window is not a visible tiling or fullscreen
+  window of a displayed workspace anymore (minimized, hidden, unmanaged, on
+  another workspace, or the stage manager disabled), so a stale mark can
+  never fire later. Consequently Alt+Tab to a minimized window, a taskbar
+  click on a card's application and a newly opened window all switch stages;
+  Alt+Tab or clicks between windows of the current stage do nothing extra.
+- **Flights.** Windows fly between the stage and their cards; the OS plays
+  no transition of its own because every managed window gets
+  `DWMWA_TRANSITIONS_FORCEDISABLED` (`NativeWindowWindowsExt::disable_transitions`,
+  called from `manage_window` on Windows). A flight lasts 220 ms along an
+  ease-out curve (`1 − (1 − t)³`, `stage_manager::flight`), interpolating the
+  rectangle and the tilt (0° upright on the stage, 32° at rest on the card,
+  tilted about the picture's outer edge with the cards' perspective
+  transform); the picture is the window's still, or the placeholder surface
+  with its centered icon when there is none.
+  - **Into the card** — every minimize of a window of a displayed
+    workspace, WM- or OS-initiated: `handle_window_minimized` captures the
+    window's last frame rect from the tree before the state changes (the
+    OS already minimized the window natively, so its native rect is gone)
+    and reports the flight (`StageManager::fly_to_card`). The flight is
+    forwarded to the strip **after** the snapshot that creates the card
+    (at the end of `StageManager::sync`), so it always finds its card;
+    a window without a card on the page flies to a card-sized rect at the
+    midpoint of the strip's inner edge and fades out.
+  - **Out of the card** — every restore of a window of a displayed
+    workspace (`intent::window_restored`, called by `update_window_state`
+    for a `Minimized → visible` change, which covers `handle_window_minimize_ended`
+    and WM-initiated restores alike): the flight starts at the card's front
+    layer rect (or the inner edge, fading in, without a card) and lands on
+    the window's layout rect; it is forwarded at once, before the snapshot
+    that removes the card.
+  - **Fly first, show at landing** (WM-initiated restores: card click,
+    drag-to-stage, `toggle-minimized`/`focus` commands): the window is still
+    natively minimized when its WM state changes, so its restore is
+    deferred until the flight lands — `StageManager::defer_restore` records
+    it in flight for 220 ms, `needs_native_restore` returns false for
+    in-flight windows (the window stays iconic through any redraw), and
+    `sync_focus` skips the native focus of an in-flight focused window.
+    The WM event loop waits for the earliest landing
+    (`StageManager::next_landing`, a `tokio::select!` arm in `main.rs`) and
+    `flight::land_due` restores the window to its current layout rect,
+    focuses it if it is still the focused container, and queues its redraw;
+    `handle_window_minimize_ended` for that delayed restore is a no-op (the
+    WM state is already visible). OS-initiated restores (taskbar, Alt+Tab)
+    find the window already visible and only play the flight over it.
+    `WindowManager::cleanup` lands every in-flight restore (`flight::land_all`)
+    so no window is left minimized on exit.
+  - While any flight is active the overlay window covers the working area
+    like during a drag and the strip renders at vblank until every flight
+    landed; several flights can run concurrently (a stage switch minimizes
+    several windows). Wheel and hover behaviour are unchanged. The existing
+    card appear/leave animations are unchanged.
 - **Drag to stage.** Moving the cursor 8 logical px or more while the left button is
   down on a card starts dragging it (`is_dragging`). The dragged card follows the cursor
   in its hover pose (upright, scale 1.08, no close button) keeping the grab offset, drawn
@@ -289,9 +382,10 @@ using `move --workspace …`.
 | Crate / module | Responsibility | State it owns |
 | --- | --- | --- |
 | `wm-common::parsed_config` | `StageManagerConfig`, `StripSide`, validation | none |
-| `wm::stage_manager::{snapshot, groups, layout, spring, intent, presenter}` | Pure rules and geometry described above: snapshots and groups, intent planning (`commands_for`), drag/hover state machine | none (the presenter holds only its own animation and drag state) |
-| `wm::stage_manager::StageManager` (on `WmState`) | Facade used by the WM thread: records minimizes (`record_minimized`) and the windows a stage switch minimizes (`note_switch_minimized`), detaches minimized applications from their groups (`window_minimized`), keeps the app groups (`group` / `ungroup`, pruned and recordings expired on `sync`), applies config, builds snapshots, applies reservations, hands out the intent receiver | Minimize order, app groups, switch-minimize recordings, intent channel, runtime handle |
-| `wm::stage_manager::runtime` (Windows only) | `StageRuntime` on the WM thread owns one strip thread per monitor; each thread owns its overlay window, canvas, presenter, captures and stills, enlarges the overlay window to the working area and polls the cursor while a card is dragged, and shows the card context menu | Threads; on each strip thread everything bound to it |
+| `wm::stage_manager::{snapshot, groups, layout, spring, intent, presenter, flight}` | Pure rules and geometry described above: snapshots and groups, intent planning (`commands_for`), the entering predicate and the automatic switch plan (`is_entering`, `windows_to_minimize_for`), flight motion (`flight::pose`, `FLIGHT_DURATION`), drag/hover state machine | none (the presenter holds only its own animation and drag state) |
+| `wm::stage_manager::StageManager` (on `WmState`) | Facade used by the WM thread: records minimizes (`record_minimized`) and the windows a stage switch minimizes (`note_switch_minimized`), keeps the entering marks (`note_entering`, consumed by `take_entering`, dropped by `sync`), detaches minimized applications from their groups (`window_minimized`), keeps the app groups (`group` / `ungroup`, pruned and recordings expired on `sync`), reports flights (`fly_to_card`, forwarded after the next snapshot; `fly_from_card`, forwarded at once), defers native restores (`defer_restore`, `is_in_flight`, `next_landing`, `take_due_landings`), applies config, builds snapshots, applies reservations, hands out the intent receiver | Minimize order, app groups, switch-minimize recordings, entering marks, in-flight restores, unsent flights, intent channel, runtime handle |
+| `wm::stage_manager::flight` (WM thread part) | `land_due` / `land_all`: restore, focus and redraw the windows whose deferred restore landed | none |
+| `wm::stage_manager::runtime` (Windows only) | `StageRuntime` on the WM thread owns one strip thread per monitor and forwards flights (`StripCommand::Flight`); each thread owns its overlay window, canvas, presenter, captures and stills, draws the active flights above everything, enlarges the overlay window to the working area while a card is dragged or a window flies, polls the cursor while a card is dragged, and shows the card context menu | Threads; on each strip thread everything bound to it, including the active flights |
 | `wm-platform::stage_strip` (Windows only) | `StripWindow` (overlay window and message pump, hidden menu owner window), `StripWaker`, `StripComInit`, `StripInput`, `window_icon`, `cursor_position`, `is_left_button_down`, `wait_for_vsync` | Win32 windows on their thread |
 | `wm-platform::stage_canvas` (Windows only) | `StageCanvas`, `Canvas`, `PictureBitmap`, `StageD3DDevice`: Direct3D11, Direct2D 1.1, DirectComposition, DirectWrite | GPU and COM objects on the strip thread |
 | `wm-platform::stage_capture` (Windows only) | `is_supported`, `request_borderless`, `WindowCaptureSession`, `CapturedFrame`: `Windows.Graphics.Capture` | Session on the strip thread |
@@ -312,31 +406,54 @@ window event / command
   → handlers mutate the tree
   → platform_sync
   → StageManager::sync
-       prune minimize order, app groups and recordings
+       prune minimize order, app groups, recordings, entering marks
        build_snapshot
        reservations on monitors  ──────────────────►  Presenter::apply_snapshot
        StageRuntime::update (diff per monitor)           Presenter::frame(dt) → DrawOp list
-                                                          live captures → stills → StageCanvas
-                                                       StripWindow::take_input → Presenter
-                                                       poll cursor + left button while dragging
-                                                       overlay window = working area while dragging
+       forward flights into cards                  ──►  Flight { window, card rect, started }
+                                                        live captures → stills → StageCanvas
+                                                    StripWindow::take_input → Presenter
+                                                    poll cursor + left button while dragging
+                                                    overlay window = working area while dragging or flying
 StageIntent  ◄────────────────────────────────────── on_button_up / drop / context menu
   → tokio::select! arm → intent::apply_intent
        commands_for → process_commands (switch, close, add to stage)
        or StageManager::group / ungroup → platform_sync
+window minimized
+  → handle_window_minimized: record, fly_to_card (window rect from the tree)
+  → platform_sync forwards the flight after the snapshot
+window restored
+  → update_window_state → intent::window_restored
+       mark entering; fly_from_card (before the snapshot); defer the
+       native restore when the window is still natively minimized
+  → tokio::select! arm at next_landing → flight::land_due
+       native restore to the layout rect, focus, redraw → platform_sync
+entering window focused
+  → handle_window_focused: take_entering → switch_stage_to_entering
+       note_switch_minimized, SetMinimized the other applications' windows
+  → platform_sync
 ```
 
 - **WM thread.** `handle_window_minimized` records a window's minimize right after its
   state becomes `WindowState::Minimized` and reports it to
   `StageManager::window_minimized`, which detaches the window's application from its
-  group unless the minimize was recorded by a stage switch. `StageManager::sync` runs
+  group unless the minimize was recorded by a stage switch; it also reports the
+  window's flight into its card from the frame rect the tree still knows at that
+  moment. A window restored from minimized (`update_window_state`) is marked entering
+  when it qualifies and flies out of its card; a WM-initiated restore (the window is
+  still natively minimized) additionally defers the native restore until the flight
+  lands, and the WM event loop lands it (`flight::land_due`) when the earliest
+  landing time elapses. An entering window's accepted focus event switches the stage
+  to it. `StageManager::sync` runs
   inside `platform_sync`, which only runs while `PendingSync` has changes. Events that
   change the snapshot without a redraw or focus change therefore request one explicitly
   (`PendingSync::queue_stage_sync`): a window leaving the tree (`unmanage_window`, e.g. a
   minimized window closed from its card) and a title change (`handle_window_title_changed`,
   the card's label). `sync` prunes the minimize order and the app groups, expires
-  switch-minimize recordings older than 10 s, builds one snapshot of the whole tree,
-  applies the reservations, and forwards to each strip thread only the monitors whose
+  switch-minimize recordings older than 10 s, drops entering marks whose window stopped
+  qualifying, builds one snapshot of the whole tree, forwards the snapshots, then the
+  flights into cards that were reported since the last sync, and
+  applies the reservations; it forwards to each strip thread only the monitors whose
   `MonitorStrip` changed (`PartialEq`), so an idle window manager produces no work on the
   strip threads.
 - **Intents.** Every intent is applied on the WM thread by `intent::apply_intent`, which
@@ -345,15 +462,18 @@ StageIntent  ◄─────────────────────�
   `StageManager::note_switch_minimized`), an `AddToStage` into a change of the stage
   manager's groups (`stage_group_keys`), its commands, and `platform_sync`, and an
   `UngroupCard` into a change of the groups followed by `platform_sync`, which rebuilds
-  the snapshots. A switch additionally restarts the focus override (§3).
+  the snapshots. A switch or an add-to-stage drops the entering marks of the windows it
+  restored (they are the stage, not entering it). A switch additionally restarts the
+  focus override (§3).
 - **Strip thread.** Started by `StageRuntime` when a monitor first appears in a snapshot,
   keyed by the monitor's device name. Each iteration drains its commands and the overlay
   window's buffered input, follows a drag by polling the cursor position and the left
-  button state, matches the overlay window's rect to the drag state, polls the captures,
-  reconciles the capture plan, renders when something changed or an animation is running,
-  and then waits for the next vblank while animating or dragging and up to 500 ms for
-  input otherwise. It is woken by `StripWaker` (a no-op window message) whenever the WM
-  thread sends a command or a capture frame arrives.
+  button state, matches the overlay window's rect to the drag and flight state, polls
+  the captures, reconciles the capture plan, renders when something changed or an
+  animation or flight is running, and then waits for the next vblank while animating,
+  flying or dragging and up to 500 ms for input otherwise. It is woken by `StripWaker`
+  (a no-op window message) whenever the WM thread sends a command or a capture frame
+  arrives.
 - **Drag tracking by polling.** The overlay window never activates (`WS_EX_NOACTIVATE`,
   `MA_NOACTIVATE`), so it receives no mouse input once the cursor leaves it, and mouse
   capture cannot help (capture only redirects input the capturing window is already
@@ -364,11 +484,12 @@ StageIntent  ◄─────────────────────�
   can start from a polled position too — Windows coalesces a quick movement out of the
   235 px window into one move that is never delivered; a release ends the press or drag
   and emits the intent.
-- **Overlay window during a drag.** While the presenter reports a drag, the strip thread
-  resizes the overlay window and its canvas to the monitor's whole working area
-  (`StripState::sync_drag_window`: `StripWindow::set_window_rect`, then
-  `StageCanvas::resize`, outside any open frame, followed by a fresh frame in the same
-  iteration), so the dragged card can be drawn anywhere on the monitor. The presenter
+- **Overlay window during a drag or a flight.** While the presenter reports a drag,
+  or while at least one flight is active (`StripState::sync_window_rect`), the strip
+  thread resizes the overlay window and its canvas to the monitor's whole working area
+  (`StripWindow::set_window_rect`, then `StageCanvas::resize`, outside any open frame,
+  followed by a fresh frame in the same iteration), so the dragged card or the flying
+  picture can be drawn anywhere on the monitor. The presenter
   keeps working in **strip-local** coordinates (origin: the strip rect's top-left;
   `StripGeometry` keeps the strip's reserved size, so layout and right-docked mirroring
   never depend on the enlarged window). The renderer translates the whole frame by
@@ -383,6 +504,22 @@ StageIntent  ◄─────────────────────�
   area) or the poll path (a release outside it: the taskbar or another monitor) — and
   when the drag is cancelled by a pause, a hidden strip, a geometry change or a rebuilt
   canvas; `on_button_up` yields the intent at most once, so both paths are idempotent.
+  It shrinks back likewise on the iteration after the last flight landed (and a rebuilt
+  canvas starts at the strip rect again, dropping the flights in progress).
+- **Flights on the strip thread.** `StripCommand::Flight` carries the window's screen
+  rect and the direction; the strip thread converts the rect to strip-local, resolves
+  the card-side rect from the presenter (`Presenter::card_front_rect`: the front layer
+  rect of the visible card showing the window; `Presenter::inner_edge_rect` when there
+  is none) at the moment the command is processed — which is why flights into a card
+  are forwarded after the snapshot that creates it and flights out of a card before
+  the snapshot that removes it — and keeps the flight with its start time. Each frame,
+  the active flights are turned into `DrawOp::Card` ops (`flight::pose`: interpolated
+  rect and tilt about the picture's outer edge, opacity 1 with a card and fading
+  without one, the window's still or the placeholder surface with its centered icon)
+  that are appended after the presenter's ops, so they draw above every card and above
+  a dragged card; the presenter itself knows nothing about flights. Flights that
+  landed are dropped before the frame is built; the strip keeps rendering at vblank
+  while any flight is active.
 - **Context menu.** A `RightButtonUp` on a card makes the strip thread call
   `StripWindow::show_context_menu`, which blocks that thread in the menu's own modal loop
   (no frames are rendered meanwhile; the WM thread is never blocked). The menu is tracked
@@ -483,7 +620,11 @@ frames, so nothing holds one.
   pictures, and an axis-aligned clip would truncate the perspective quad (§8). A dragged
   card's ops are translated by the drag delta after they are built, so layers, icons and
   label follow the cursor together; the whole frame is then translated into the overlay
-  window by the drag offset of §5.
+  window by the drag offset of §5. Window flights are appended after these ops as
+  further `DrawOp::Card` ops (§5, *Flights on the strip thread*): the window's still or
+  the placeholder surface — with its centered icon, since a flight is drawn like a front
+  layer — into the interpolated rectangle with the interpolated tilt and the flight's
+  opacity, drawn last, above everything.
 - **Labels** are drawn single-line: line breaks are flattened to spaces, word wrapping
   is disabled, and text wider than the indented label rect is trimmed at the character
   level with an ellipsis (`…`).
@@ -504,7 +645,7 @@ concurrent 1080p capture sessions add 24 MB of GPU memory and keep rendering at 
 | Config reload | `apply_config` compares the `stage_manager` section with the running one. Unchanged: strips keep running. Changed: every strip thread is stopped and new ones start on the next sync, followed by a full redraw. |
 | Pause (`WmTogglePause`) | Strips hide and a drag in progress ends without an intent (the overlay window shrinks back to the strip rect); they reappear on resume. The reservations stay, because nothing is re-laid out while paused. |
 | Display change | A strip follows its monitor's working area and scale factor (window moved, canvas resized, presenter geometry updated). A removed monitor's strip thread is stopped; a new monitor's is started. |
-| Exit | `WindowManager::cleanup` calls `StageManager::shutdown`: every strip thread is stopped within the shutdown budget (dropping its overlay window and the hidden menu owner window), then all reservations are cleared so windows are restored to their unreserved rects. The strip never changes window state itself, so there is nothing else to restore. |
+| Exit | `WindowManager::cleanup` first lands every deferred restore (`flight::land_all`: windows whose flight out of a card had not landed yet are restored natively), then calls `StageManager::shutdown`: every strip thread is stopped within the shutdown budget (dropping its overlay window and the hidden menu owner window), then all reservations are cleared so windows are restored to their unreserved rects. The strip never changes window state itself, so there is nothing else to restore. |
 
 ### 8. Platform constraints the implementation must respect
 
@@ -584,6 +725,27 @@ These were established by hands-on probes on Windows 11 and are load-bearing:
   pick a window the WM did not choose. `apply_intent` therefore restarts the existing
   focus override (`unmanaged_or_minimized_timestamp`) after the switch: for 100 ms
   `handle_window_focused` reassesses focus events against the WM's focus container.
+  The automatic switch of an entering window restarts it the same way.
+- The OS minimize/restore animation is a DWM transition. Setting
+  `DWMWA_TRANSITIONS_FORCEDISABLED` to `TRUE` on the window (`DwmSetWindowAttribute`,
+  `NativeWindowWindowsExt::disable_transitions`, from `manage_window`) turns it off,
+  so the strip's flight is the only animation the user sees; the attribute is
+  harmless on windows that are never minimized.
+- A minimize is asynchronous: `ShowWindowAsync(SW_MINIMIZE)` returns at once, the
+  window's `EVENT_SYSTEM_MINIMIZESTART` arrives later, and by then `IsIconic` is
+  already true and the native frame rect is the minimized placement. The WM state
+  becomes `Minimized` only in `handle_window_minimized`; the rect a flight starts from
+  is therefore taken from the tree (`window_frame_rect`, the layout rect with the
+  border delta) before the state changes, not from the native window.
+- A restore is asynchronous in the other direction: `SetWindowPlacement(SW_RESTORE,
+  WPF_ASYNCWINDOWPLACEMENT)` (`NativeWindowWindowsExt::restore(Some(&rect))`) returns
+  before the window is visible, and `SetForegroundWindow` on an iconic window
+  activates it without restoring it. The WM therefore owns the whole restore of a
+  WM-initiated flight: `needs_native_restore` is false while the window is in flight
+  (the window stays iconic through the redraw that positions it), `sync_focus` skips
+  the native focus of an in-flight window, and the landing restores it to its layout
+  rect and focuses it; the `EVENT_SYSTEM_MINIMIZEEND` the restore produces finds the
+  WM state already visible and changes nothing.
 
 ### 9. Verification status
 
@@ -616,6 +778,23 @@ the PowerShell card and the dark placeholder card; clicking `Close all windows` 
 `CloseWindows` with both windows; each item click also leaves the foreground window
 unchanged. Pausing hides the strip and resuming shows it; shutdown is orderly (about
 31 ms, well within the 2 s budget) with no helper process or screenshots left behind.
+Flights: a flight of window A's still from its frame (267,120)–(429,252) into the
+grouped card (24,472)–(200,584) enlarges the overlay window to the working area
+(1920 × 1038, sampled every 4 ms by a helper) and leaves it back at the strip rect
+(235 × 1038) afterwards; a screenshot taken 60–75 ms into the flight differs from a
+baseline of the 20 px band right of the strip in 22–24 % of its pixels (the picture
+crossing the band) and a screenshot after the flight in 0.00 % (the desktop again).
+A WM-initiated restore of a natively minimized helper window (`update_window_state`
+→ Tiling) keeps the window iconic through a `flight::land_due` before the landing
+time and through the 450 ms the probe observes (overlay 1920 wide during the flight,
+235 after it), and the landing restores it; its `handle_window_minimize_ended` leaves
+the WM state unchanged. A new helper window shown and managed with the stage manager
+enabled is marked entering (consumed once); the switch minimizes the window of the
+application outside the entering window's own application and group (natively iconic,
+then `Minimized` in the tree), whose minimize event reports a flight (overlay 1920
+wide, 235 after it), while the windows of the entering window's own application and of
+its group stay visible and natively shown; the strip then shows the flight
+application's card first (a captured still, brightness 214, ahead of the group card).
 The menu owner pattern was first confirmed with a throwaway Win32 harness (hidden
 `WS_POPUP` owner: Escape returns 0, item clicks return the item ID, the foreground is
 restored, the next click is delivered). Hover, wheel paging, edge fade, stacking
@@ -624,15 +803,33 @@ geometry, app icon placement (including group card icons), the drag state machin
 strip, outside the working area —, cancel cases, wheel ignored, right-docked mirroring
 with negative x), `commands_for` (switch, close, add to stage), the grouping rule
 (`stage_group_keys`) and the group rules including the switch-minimize recordings
-(kept, consumed once, expired after 10 s) are covered by unit tests; the perspective
+(kept, consumed once, expired after 10 s), the entering predicate (`is_entering`: tiling
+and fullscreen windows of a displayed workspace, not floats, minimized, stowed,
+startup or paused windows), the automatic switch plan (`windows_to_minimize_for`: own
+application and group kept, floats of other applications included, minimized, hidden,
+pending and stowed windows skipped), the entering marks (consumed once, dropped by
+`sync` when the window stops qualifying or the stage manager is disabled), the deferred
+landings (`take_due_landings`, `next_landing`, `forget_flight`), `needs_native_restore`
+with an in-flight window, the flight motion (`flight::pose` at 0, half and full
+duration with worked rectangles and tilts, the inner-edge fallback and its fades, the
+right-docked tilt sign, the 220 ms end time) and the presenter's flight targets
+(`card_front_rect`, `inner_edge_rect`) are covered by unit tests; the perspective
 transform's geometry by `wm-platform` unit tests, as is the menu owner window (hidden,
 activatable, destroyed with the strip).
 
-Not verified on real hardware: the stage switch against real applications (the
+Not verified on real hardware: the automatic switch triggered by a real OS focus event
+(the smoke test calls `switch_stage_to_entering` directly because `handle_window_focused`
+compares against the real foreground window, which the test must not take), the stage
+switch against real applications (the
 minimize → restore → focus sequence with the 100 ms focus override, in particular with
-slow or foreground-locking apps), the detach-on-minimize rule against real minimize
+slow or foreground-locking apps), the landing's native focus against real applications,
+the detach-on-minimize rule against real minimize
 events, `AddToStage` applied by the real WM thread (the smoke test applies it in a mock),
-visual flicker of the overlay window when it is enlarged and shrunk around a drag, other
+the flight deferral with several concurrent flights (a real card click restores several
+windows and minimizes others at once), the OS's own minimize/restore animation being
+really suppressed by `DWMWA_TRANSITIONS_FORCEDISABLED` on real applications,
+visual flicker of the overlay window when it is enlarged and shrunk around a drag or a
+flight, other
 Windows 11 builds (including stable 24H2/25H2), multi-monitor behaviour (a release on
 another monitor), the GPU-device-loss recovery path, right-docked strips (the enlarged
 window's leftward growth and the negative-x translation are covered by unit tests only),
