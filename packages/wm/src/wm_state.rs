@@ -105,6 +105,20 @@ impl WmState {
     }
   }
 
+  /// Whether the initial state has been populated.
+  ///
+  /// Windows managed before this is true (the windows existing when the WM
+  /// starts) form the initial stage and never count as entering it.
+  pub fn has_initialized(&self) -> bool {
+    self.has_initialized
+  }
+
+  /// Marks the state as initialized without populating it, for tests.
+  #[cfg(test)]
+  pub fn set_has_initialized(&mut self, has_initialized: bool) {
+    self.has_initialized = has_initialized;
+  }
+
   /// Populates the initial WM state by creating containers for all
   /// existing windows and monitors.
   pub fn populate(

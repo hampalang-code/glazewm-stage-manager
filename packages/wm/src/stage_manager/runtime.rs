@@ -31,6 +31,7 @@ use wm_platform::{
 
 use super::{
   design_unit,
+  flight::{self, FlightKind, FlightPose, FlightRequest},
   intent::StageIntent,
   presenter::{DrawOp, Presenter, StripGeometry},
   reserved_width,
@@ -88,6 +89,10 @@ enum StripCommand {
     /// Vertical wheel delta in wheel units.
     delta: i32,
   },
+
+  /// A window flies into or out of its card (its screen rects are in
+  /// physical screen pixels).
+  Flight(FlightRequest),
 
   /// Stops the strip thread.
   Shutdown,
@@ -373,6 +378,20 @@ impl StageRuntime {
     }
   }
 
+  /// Forwards a window's flight to the strip of the given monitor.
+  ///
+  /// The command is a no-op when the monitor has no strip thread (e.g. its
+  /// thread failed to start).
+  pub(super) fn flight(&self, device_name: &str, request: FlightRequest) {
+    if let Some(thread) = self
+      .strips
+      .iter()
+      .find(|thread| thread.device_name == device_name)
+    {
+      thread.send(StripCommand::Flight(request));
+    }
+  }
+
   /// Stops every strip thread within the shutdown budget.
   pub(super) fn shutdown(mut self) {
     let deadline = Instant::now() + SHUTDOWN_BUDGET;
@@ -639,6 +658,56 @@ struct Still {
   last_used: Instant,
 }
 
+/// A window picture flying between the stage and a card, on the strip
+/// thread.
+#[derive(Debug)]
+struct Flight {
+  /// ID of the flying window (its still is drawn, or the placeholder).
+  window_id: Uuid,
+
+  /// Strip-local rectangle of the window on the stage: its frame before
+  /// it was minimized (into the card) or the rectangle it is restored to
+  /// (out of the card).
+  window_rect: Rect,
+
+  /// Strip-local front layer rectangle of the window's card, resolved
+  /// when the flight starts; `None` when the window has no visible card
+  /// (the flight then goes to the strip's inner edge and fades).
+  card_rect: Option<Rect>,
+
+  /// Direction of the flight.
+  kind: FlightKind,
+
+  /// When the flight started.
+  started: Instant,
+}
+
+impl Flight {
+  /// Pose of the picture at `now`.
+  fn pose(
+    &self,
+    inner_edge: &Rect,
+    side: StripSide,
+    now: Instant,
+  ) -> FlightPose {
+    let elapsed = now.saturating_duration_since(self.started);
+
+    flight::pose(
+      self.kind,
+      &self.window_rect,
+      self.card_rect.as_ref(),
+      inner_edge,
+      side,
+      elapsed,
+    )
+  }
+
+  /// Whether the flight has landed at `now`.
+  fn is_finished(&self, now: Instant) -> bool {
+    flight::is_finished(now.saturating_duration_since(self.started))
+  }
+}
+
 /// Cached surface of placeholder card layers: a dark rounded rect of the
 /// still size, with transparent corners.
 struct CardSurface {
@@ -707,9 +776,13 @@ struct StripState {
   still_size: (u32, u32),
 
   /// Whether the overlay window and canvas currently cover the monitor's
-  /// whole working area (while a card is dragged) instead of the strip
-  /// rect.
+  /// whole working area (while a card is dragged or a window flies)
+  /// instead of the strip rect.
   enlarged: bool,
+
+  /// Window pictures flying between the stage and the cards, drawn above
+  /// everything else.
+  flights: Vec<Flight>,
 
   /// Whether the WM is paused.
   paused: bool,
@@ -756,6 +829,7 @@ impl StripState {
       waker,
       still_size,
       enlarged: false,
+      flights: Vec::new(),
       paused: false,
       render: RenderState {
         dirty: false,
@@ -787,7 +861,7 @@ impl StripState {
 
     self.drain_input(intent_tx);
     self.poll_drag(intent_tx);
-    self.sync_drag_window()?;
+    self.sync_window_rect()?;
     self.poll_frames()?;
     self.reconcile_captures()?;
     self.render_frame()?;
@@ -823,10 +897,43 @@ impl StripState {
           screen_y,
           delta,
         } => self.on_wheel(screen_x, screen_y, delta),
+        StripCommand::Flight(request) => self.start_flight(&request),
       }
     }
 
     Ok(shutdown)
+  }
+
+  /// Starts a window's flight: its card-side rectangle is resolved from
+  /// the presenter's current cards (for a flight into a card, the
+  /// snapshot that creates the card was applied first), and the window
+  /// rectangle is converted from screen to strip-local coordinates.
+  ///
+  /// A flight into a card that has no card (yet) falls back to the strip's
+  /// inner edge and fades out; a flight out of a card without one fades
+  /// in from the inner edge.
+  fn start_flight(&mut self, request: &FlightRequest) {
+    let strip_rect = window_rect(&self.config, &self.strip);
+    let to_local = |rect: &Rect| {
+      Rect::from_xy(
+        rect.x() - strip_rect.x(),
+        rect.y() - strip_rect.y(),
+        rect.width(),
+        rect.height(),
+      )
+    };
+
+    let card_rect = self.presenter.card_front_rect(request.window_id);
+
+    self.flights.push(Flight {
+      window_id: request.window_id,
+      window_rect: to_local(&request.window_rect),
+      card_rect,
+      kind: request.kind,
+      started: Instant::now(),
+    });
+
+    self.render.dirty = true;
   }
 
   /// Applies a new snapshot of the monitor's strip, updating the overlay
@@ -909,17 +1016,19 @@ impl StripState {
     (strip.x() - origin.x(), strip.y() - origin.y())
   }
 
-  /// Matches the overlay window and canvas to the drag state: while a
-  /// card is dragged they cover the monitor's whole working area, so the
-  /// card can follow the cursor anywhere on it; otherwise they cover the
-  /// strip rect.
+  /// Matches the overlay window and canvas to the drag and flight state:
+  /// while a card is dragged or a window flies between the stage and a
+  /// card, they cover the monitor's whole working area, so the dragged
+  /// card can follow the cursor anywhere on it and the flight picture can
+  /// be drawn anywhere; otherwise they cover the strip rect.
   ///
   /// The presenter's coordinates stay strip-local: the frame is drawn
   /// translated by [`StripState::strip_offset`], and window-local input
   /// and polled cursor positions are converted to strip-local by
   /// subtracting it.
-  fn sync_drag_window(&mut self) -> Result<(), Error> {
-    let enlarged = self.presenter.is_dragging();
+  fn sync_window_rect(&mut self) -> Result<(), Error> {
+    let enlarged =
+      self.presenter.is_dragging() || !self.flights.is_empty();
 
     if enlarged == self.enlarged {
       return Ok(());
@@ -1450,8 +1559,12 @@ impl StripState {
   }
 
   /// Advances the presenter and renders a frame when something changed
-  /// or an animation is running, then matches the overlay window's
-  /// visibility to the strip's state.
+  /// or an animation (or flight) is running, then matches the overlay
+  /// window's visibility to the strip's state.
+  ///
+  /// Window flights are appended after the presenter's drawing
+  /// instructions, so they are drawn above every card and above a dragged
+  /// card; the presenter itself knows nothing about flights.
   fn render_frame(&mut self) -> Result<(), Error> {
     if !self.render.dirty && !self.render.animating {
       return Ok(());
@@ -1473,8 +1586,13 @@ impl StripState {
     self.render.last_tick = now;
     self.render.dirty = false;
 
+    // Flights that landed are dropped before the frame is built.
+    self.flights.retain(|flight| !flight.is_finished(now));
+
     let frame = self.presenter.frame(dt);
-    self.render.animating = frame.is_animating;
+    let mut ops = frame.ops;
+    ops.extend(self.flight_ops(now));
+    self.render.animating = frame.is_animating || !self.flights.is_empty();
 
     let (offset_x, offset_y) = self.strip_offset();
     let painter = FramePainter {
@@ -1490,11 +1608,11 @@ impl StripState {
     };
 
     let mut canvas = self.surface.canvas.begin()?;
-    let drawn = painter.draw_frame(&mut canvas, &frame.ops);
+    let drawn = painter.draw_frame(&mut canvas, &ops);
     let presented = canvas.end_and_present();
     let result = drawn.and(presented);
 
-    for op in &frame.ops {
+    for op in &ops {
       if let DrawOp::Card {
         window_id,
         has_picture: true,
@@ -1509,6 +1627,40 @@ impl StripState {
 
     self.update_visibility();
     result
+  }
+
+  /// Drawing instructions of the active flights at `now`, one per flight.
+  ///
+  /// A flight draws like a card layer of the flying window: its still, or
+  /// the placeholder surface with the centered icon when the window has
+  /// no still, into the interpolated rectangle with the interpolated tilt
+  /// about the rectangle's outer edge and the flight's opacity.
+  fn flight_ops(&self, now: Instant) -> Vec<DrawOp> {
+    if self.flights.is_empty() {
+      return Vec::new();
+    }
+
+    let inner_edge = self.presenter.inner_edge_rect();
+    let side = self.config.side;
+
+    self
+      .flights
+      .iter()
+      .map(|flight| {
+        let pose = flight.pose(&inner_edge, side, now);
+
+        DrawOp::Card {
+          window_id: flight.window_id,
+          rect: pose.rect,
+          tilt_deg: pose.tilt_deg,
+          scale: 1.0,
+          opacity: pose.opacity,
+          has_picture: self.stills.contains_key(&flight.window_id),
+          blur: false,
+          is_front: true,
+        }
+      })
+      .collect()
   }
 
   /// Shows the overlay window once a frame was rendered, and hides it
@@ -1663,8 +1815,10 @@ fn rebuild_after_device_loss(
     config,
     strip,
     waker,
-    // The rebuilt canvas covers the strip rect again.
+    // The rebuilt canvas covers the strip rect again; flights in progress
+    // are dropped with the pictures they drew.
     enlarged: false,
+    flights: Vec::new(),
     paused,
     render: RenderState {
       dirty: true,
@@ -2111,11 +2265,16 @@ mod tests {
   use tokio::sync::mpsc::UnboundedReceiver;
   use tracing::Level;
   use wm_common::{ParsedConfig, StageManagerConfig, WindowState};
-  use wm_platform::{NativeWindow, NativeWindowWindowsExt, Point, Rect};
+  use wm_platform::{
+    Dispatcher, NativeWindow, NativeWindowWindowsExt, Point, Rect,
+  };
 
   use crate::{
     commands::container::attach_container,
-    models::{Monitor, RootContainer, TilingWindow, Workspace},
+    models::{
+      Monitor, NonTilingWindow, RootContainer, TilingWindow,
+      WindowContainer, Workspace,
+    },
     stage_manager::{
       design_unit,
       intent::{self, StageIntent},
@@ -2128,6 +2287,8 @@ mod tests {
       StageManager,
     },
     traits::{CommonGetters, PositionGetters, WindowGetters},
+    user_config::UserConfig,
+    wm_state::WmState,
   };
 
   /// Windows `CREATE_NO_WINDOW` process creation flag, so helper
@@ -2155,6 +2316,14 @@ mod tests {
     /// placeholder card's application).
     hwnd_c: isize,
 
+    /// Handle of the fourth window (stays lime; hidden until the
+    /// `show-d` trigger, then shown on the stage and restored from it).
+    hwnd_d: isize,
+
+    /// Handle of the fifth window (stays black; hidden until the
+    /// `show-e` trigger, then a new window appearing on the stage).
+    hwnd_e: isize,
+
     /// Physical bounds of the primary monitor.
     bounds: Rect,
 
@@ -2177,7 +2346,26 @@ mod tests {
   }
 
   /// Everything the smoke test phases operate on.
+  ///
+  /// Fields drop in declaration order: the WM state (and its tokio
+  /// runtime context) before the helper, so a failing assertion never
+  /// leaves the state redrawing windows whose handles are already gone.
   struct Fixture {
+    /// Tokio runtime the flight phases run under: the WM's native calls
+    /// (`set_z_order`, border effects) spawn tasks on it.
+    _runtime: tokio::runtime::Runtime,
+
+    /// Handle of the runtime, entered by the phases that call the WM's
+    /// sync (`platform_sync`), which spawns tasks on the runtime.
+    runtime_handle: tokio::runtime::Handle,
+
+    /// WM state holding the mock tree and the stage manager under test.
+    state: WmState,
+
+    /// User config of the flight phases (stage manager enabled, default
+    /// everything else).
+    user_config: UserConfig,
+
     /// Helper process owning the test windows.
     helper: WindowHelper,
 
@@ -2221,9 +2409,6 @@ mod tests {
     /// cards are grouped, on the one-card page.
     group_card_rect: Rect,
 
-    /// The stage manager under test.
-    stage_manager: StageManager,
-
     /// Intents reported by the strip.
     intent_rx: UnboundedReceiver<StageIntent>,
   }
@@ -2231,7 +2416,10 @@ mod tests {
   impl Fixture {
     /// Syncs the stage manager with the current mock tree.
     fn sync(&mut self) {
-      self.stage_manager.sync(&self.root, &self.config);
+      self
+        .state
+        .stage_manager
+        .sync(&self.state.root_container, &self.config);
     }
   }
 
@@ -2266,12 +2454,12 @@ public static class Native {
 "@
 Add-Type -TypeDefinition $src -ReferencedAssemblies System.Windows.Forms
 [void][Native]::SetProcessDpiAwarenessContext([IntPtr](-4))
-function New-Form($title, $color, $x, $y) {
+function New-Form($title, $color, $x, $y, $border) {
   $f = New-Object NoActivateForm
   $f.Text = $title
   $f.BackColor = $color
   $f.StartPosition = 'Manual'
-  $f.FormBorderStyle = 'FixedSingle'
+  $f.FormBorderStyle = $border
   $f.ClientSize = New-Object System.Drawing.Size(160, 100)
   $f.Location = New-Object System.Drawing.Point($x, $y)
   # `WS_EX_NOACTIVATE` keeps `Show()` from taking the foreground. It is
@@ -2282,27 +2470,39 @@ function New-Form($title, $color, $x, $y) {
   return $f
 }
 $fgBefore = [Native]::GetForegroundWindow()
-$a = New-Form 'stage-smoke-A' ([System.Drawing.Color]::Red) 260 120
-$b = New-Form 'stage-smoke-B' ([System.Drawing.Color]::Blue) 260 300
-$c = New-Form 'stage-smoke-C' ([System.Drawing.Color]::Black) 260 480
+$a = New-Form 'stage-smoke-A' ([System.Drawing.Color]::Red) 260 120 'FixedSingle'
+$b = New-Form 'stage-smoke-B' ([System.Drawing.Color]::Blue) 260 300 'FixedSingle'
+$c = New-Form 'stage-smoke-C' ([System.Drawing.Color]::Black) 260 480 'FixedSingle'
+# Windows D and E start hidden; `show-d` / `show-e` files show them. E is
+# resizable, so the WM manages it as a tiling window.
+$d = New-Form 'stage-smoke-D' ([System.Drawing.Color]::Lime) 260 640 'FixedSingle'
+$e = New-Form 'stage-smoke-E' ([System.Drawing.Color]::Black) 260 800 'Sizable'
+$d.Hide()
+$e.Hide()
 [System.Windows.Forms.Application]::DoEvents()
 $a.SetNoActivate($false)
 $b.SetNoActivate($false)
 $c.SetNoActivate($false)
+$d.SetNoActivate($false)
+$e.SetNoActivate($false)
 [System.Windows.Forms.Application]::DoEvents()
 $fgAfter = [Native]::GetForegroundWindow()
 $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 $dpi = [Native]::GetDpiForWindow($a.Handle)
-"HWND_A=$($a.Handle) HWND_B=$($b.Handle) HWND_C=$($c.Handle) WA=$($wa.X),$($wa.Y),$($wa.Width),$($wa.Height) BOUNDS=$($bounds.X),$($bounds.Y),$($bounds.Width),$($bounds.Height) DPI=$dpi FG=$fgAfter FG_SAME=$($fgBefore -eq $fgAfter) FG_OURS=$($fgAfter.ToInt64() -eq $a.Handle.ToInt64() -or $fgAfter.ToInt64() -eq $b.Handle.ToInt64() -or $fgAfter.ToInt64() -eq $c.Handle.ToInt64())" | Out-File -Encoding ascii "$dir\windows.txt"
+"HWND_A=$($a.Handle) HWND_B=$($b.Handle) HWND_C=$($c.Handle) HWND_D=$($d.Handle) HWND_E=$($e.Handle) WA=$($wa.X),$($wa.Y),$($wa.Width),$($wa.Height) BOUNDS=$($bounds.X),$($bounds.Y),$($bounds.Width),$($bounds.Height) DPI=$dpi FG=$fgAfter FG_SAME=$($fgBefore -eq $fgAfter) FG_OURS=$($fgAfter.ToInt64() -eq $a.Handle.ToInt64() -or $fgAfter.ToInt64() -eq $b.Handle.ToInt64() -or $fgAfter.ToInt64() -eq $c.Handle.ToInt64() -or $fgAfter.ToInt64() -eq $d.Handle.ToInt64() -or $fgAfter.ToInt64() -eq $e.Handle.ToInt64())" | Out-File -Encoding ascii "$dir\windows.txt"
 while (-not (Test-Path "$dir\stop")) {
   if (Test-Path "$dir\toggle") { $a.BackColor = [System.Drawing.Color]::Lime } else { $a.BackColor = [System.Drawing.Color]::Red }
+  if (Test-Path "$dir\show-d") { $d.Show() }
+  if (Test-Path "$dir\show-e") { $e.Show() }
   [System.Windows.Forms.Application]::DoEvents()
   Start-Sleep -Milliseconds 40
 }
 $a.Close()
 $b.Close()
 $c.Close()
+$d.Close()
+$e.Close()
 "#;
 
   /// Waits up to a timeout for the strip window (class
@@ -2593,6 +2793,78 @@ $fgAfter = [Menu]::GetForegroundWindow()
 "OK FG_BEFORE=$fgBefore FG_AFTER=$fgAfter FG_SAME=$($fgBefore -eq $fgAfter) MENU_OPEN=$([int]$open) MENU_CLOSED=$([int]$closed)"
 "##;
 
+  /// Waits for a `go` file, then captures a window flight of the strip of
+  /// the given process while it happens: a screenshot of a screen region
+  /// right at the start of the flight and one after it, and the strip
+  /// overlay window's rectangle sampled every few milliseconds for 450 ms
+  /// (the widest rectangle seen and the final one).
+  ///
+  /// Writes `flight.txt` (`MAX_W`, `MAX_H`, `FINAL`, `MID_MS`) and creates
+  /// `flight_done`. With a region width of 0 the screenshots are skipped.
+  const FLIGHT_SCRIPT: &str = r#"param([uint32]$targetPid, [string]$dir, [string]$outMid, [string]$outAfter, [int]$x, [int]$y, [int]$w, [int]$h)
+Add-Type -AssemblyName System.Drawing
+$src = @"
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class FlightProbe {
+  public delegate bool EnumProc(IntPtr hwnd, IntPtr lparam);
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lparam);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd, StringBuilder sb, int n);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
+  public static IntPtr Find(uint pid) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((h, l) => {
+      uint p; GetWindowThreadProcessId(h, out p);
+      if (p == pid) {
+        var cls = new StringBuilder(256); GetClassName(h, cls, 256);
+        if (cls.ToString() == "GlazeWMStageStrip") { found = h; return false; }
+      }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+  public static string RectStr(IntPtr hwnd) {
+    RECT r;
+    GetWindowRect(hwnd, out r);
+    return r.Left + "," + r.Top + "," + (r.Right - r.Left) + "," + (r.Bottom - r.Top);
+  }
+}
+"@
+Add-Type -TypeDefinition $src
+function Save-Shot($path) {
+  if ($w -le 0) { return }
+  $bmp = New-Object System.Drawing.Bitmap $w, $h
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.CopyFromScreen($x, $y, 0, 0, (New-Object System.Drawing.Size $w, $h))
+  $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+  $g.Dispose()
+  $bmp.Dispose()
+}
+Set-Content -Path "$dir\flight_ready" -Value "ready"
+while (-not (Test-Path "$dir\go")) { Start-Sleep -Milliseconds 5 }
+$sw = [Diagnostics.Stopwatch]::StartNew()
+Save-Shot $outMid
+$midMs = $sw.ElapsedMilliseconds
+$hwnd = [FlightProbe]::Find($targetPid)
+$maxW = 0
+$maxH = 0
+$final = ""
+while ($sw.ElapsedMilliseconds -lt 450 -and $hwnd -ne [IntPtr]::Zero) {
+  $rect = [FlightProbe]::RectStr($hwnd)
+  $parts = $rect.Split(',')
+  if ([int]$parts[2] -gt $maxW) { $maxW = [int]$parts[2] }
+  if ([int]$parts[3] -gt $maxH) { $maxH = [int]$parts[3] }
+  $final = $rect
+  Start-Sleep -Milliseconds 4
+}
+Save-Shot $outAfter
+"MAX_W=$maxW MAX_H=$maxH FINAL=$final MID_MS=$midMs" | Out-File -Encoding ascii "$dir\flight.txt"
+Set-Content -Path "$dir\flight_done" -Value "done"
+"#;
+
   /// Recreates the scratch directory with the helper scripts in it.
   fn prepare_dir() -> PathBuf {
     let dir = std::env::temp_dir().join("glazewm-stage-smoke");
@@ -2611,6 +2883,7 @@ $fgAfter = [Menu]::GetForegroundWindow()
       ("drag.ps1", DRAG_SCRIPT),
       ("drag_hold.ps1", DRAG_HOLD_SCRIPT),
       ("menu.ps1", MENU_SCRIPT),
+      ("flight.ps1", FLIGHT_SCRIPT),
     ] {
       fs::write(dir.join(name), script).unwrap();
     }
@@ -2718,6 +2991,8 @@ $fgAfter = [Menu]::GetForegroundWindow()
         hwnd_a: hwnd("HWND_A"),
         hwnd_b: hwnd("HWND_B"),
         hwnd_c: hwnd("HWND_C"),
+        hwnd_d: hwnd("HWND_D"),
+        hwnd_e: hwnd("HWND_E"),
         bounds: parse_rect(value_of(&report, "BOUNDS")),
         working_area: parse_rect(value_of(&report, "WA")),
         scale_factor: value_of(&report, "DPI").parse::<f32>().unwrap()
@@ -3235,6 +3510,50 @@ $fgAfter = [Menu]::GetForegroundWindow()
     (card_height, slot_box)
   }
 
+  /// Strip-local front card rects the smoke test phases expect: the first
+  /// (PowerShell) and second (placeholder) card of the two-card page, and
+  /// the single card of the one-card page.
+  ///
+  /// The front card sits at the bottom of the slot box (which holds the
+  /// three-layer stack).
+  fn expected_card_rects(
+    stage_config: &StageManagerConfig,
+    working_area: &Rect,
+    scale_factor: f32,
+  ) -> (Rect, Rect, Rect) {
+    let layout = StripLayout::new(
+      stage_config,
+      scale_factor,
+      working_area.height(),
+      2,
+      Scroll::start(),
+    );
+    let group_layout = StripLayout::new(
+      stage_config,
+      scale_factor,
+      working_area.height(),
+      1,
+      Scroll::start(),
+    );
+
+    let unit = design_unit(stage_config, scale_factor);
+    let (card_height, slot_box) = card_metrics(unit);
+    let front_card_rect = |slot: &Rect| {
+      Rect::from_xy(
+        slot.x(),
+        slot.y() + slot_box - card_height,
+        slot.width(),
+        card_height,
+      )
+    };
+
+    (
+      front_card_rect(&layout.cards[0].rect),
+      front_card_rect(&layout.cards[1].rect),
+      front_card_rect(&group_layout.cards[0].rect),
+    )
+  }
+
   /// Starts the helper, builds the mock tree (the two PowerShell test
   /// windows, the placeholder window minimized from the start, and the
   /// visible window of the placeholder's application), and starts the
@@ -3274,6 +3593,24 @@ $fgAfter = [Menu]::GetForegroundWindow()
     stage_manager.apply_config(&config);
     stage_manager.sync(&root, &stage_config);
 
+    // The flight phases drive the real WM state: the mock tree in a
+    // `WmState` whose stage manager is the one under test, and a user
+    // config that enables the stage manager.
+    let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut state = WmState::new(Dispatcher::mock(), event_tx, exit_tx);
+    state.root_container = root.clone();
+    state.stage_manager = stage_manager;
+
+    let config_path = dir.join("config.yaml");
+    fs::write(&config_path, "stage_manager:\n  enabled: true\n").unwrap();
+    let user_config = UserConfig::new(Some(config_path)).unwrap();
+
+    // The WM's native calls (z-order, border effects) spawn tasks on a
+    // tokio runtime.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let runtime_handle = runtime.handle().clone();
+
     let monitor = root.monitors().pop().unwrap();
     assert_eq!(
       monitor.reserved_working_area(),
@@ -3291,43 +3628,18 @@ $fgAfter = [Menu]::GetForegroundWindow()
     println!("strip visible: {}", probe_output.trim());
     assert_eq!(value_of(&probe_output, "FG_OURS"), "False");
 
-    // Once both test windows are minimized, the strip shows two cards: the
-    // PowerShell card and the placeholder card, on a centered page.
-    let layout = StripLayout::new(
-      &stage_config,
-      windows.scale_factor,
-      working_area.height(),
-      2,
-      Scroll::start(),
-    );
-
-    // The front card sits at the bottom of the slot box (which holds the
-    // three-layer stack).
-    let unit = design_unit(&stage_config, windows.scale_factor);
-    let (card_height, slot_box) = card_metrics(unit);
-    let front_card_rect = |slot: &Rect| {
-      Rect::from_xy(
-        slot.x(),
-        slot.y() + slot_box - card_height,
-        slot.width(),
-        card_height,
-      )
-    };
-    let card_rect = front_card_rect(&layout.cards[0].rect);
-    let placeholder_card_rect = front_card_rect(&layout.cards[1].rect);
-
-    // Once both cards are grouped, the strip shows one card on a page
-    // of its own, centered.
-    let group_layout = StripLayout::new(
-      &stage_config,
-      windows.scale_factor,
-      working_area.height(),
-      1,
-      Scroll::start(),
-    );
-    let group_card_rect = front_card_rect(&group_layout.cards[0].rect);
+    let (card_rect, placeholder_card_rect, group_card_rect) =
+      expected_card_rects(
+        &stage_config,
+        &working_area,
+        windows.scale_factor,
+      );
 
     Fixture {
+      _runtime: runtime,
+      runtime_handle,
+      state,
+      user_config,
       helper,
       windows,
       config: stage_config,
@@ -3346,7 +3658,6 @@ $fgAfter = [Menu]::GetForegroundWindow()
       card_rect,
       placeholder_card_rect,
       group_card_rect,
-      stage_manager,
       intent_rx,
     }
   }
@@ -3393,7 +3704,7 @@ $fgAfter = [Menu]::GetForegroundWindow()
     // Minimize window A in the tree: its card shows the cached still.
     let lime_id = fixture.window_a.id();
     fixture.window_a.set_state(WindowState::Minimized);
-    fixture.stage_manager.record_minimized(lime_id);
+    fixture.state.stage_manager.record_minimized(lime_id);
     fixture.sync();
     thread::sleep(Duration::from_millis(800));
 
@@ -3409,7 +3720,7 @@ $fgAfter = [Menu]::GetForegroundWindow()
     // PowerShell processes), B in front because it was minimized last.
     let blue_id = fixture.window_b.id();
     fixture.window_b.set_state(WindowState::Minimized);
-    fixture.stage_manager.record_minimized(blue_id);
+    fixture.state.stage_manager.record_minimized(blue_id);
     fixture.sync();
     thread::sleep(Duration::from_millis(800));
 
@@ -3423,7 +3734,7 @@ $fgAfter = [Menu]::GetForegroundWindow()
 
     // Re-minimizing window A (simulated by recording it again) moves it
     // to the front layer of the same card: its lime still was kept.
-    fixture.stage_manager.record_minimized(lime_id);
+    fixture.state.stage_manager.record_minimized(lime_id);
     fixture.sync();
     thread::sleep(Duration::from_millis(800));
 
@@ -3684,13 +3995,14 @@ $fgAfter = [Menu]::GetForegroundWindow()
     assert_eq!(visible_apps, vec!["placeholder-app".to_string()]);
 
     fixture
+      .state
       .stage_manager
       .group(&["powershell".to_string()], &visible_apps);
     fixture.window_a.set_state(WindowState::Tiling);
     fixture.window_b.set_state(WindowState::Tiling);
     fixture.sync();
     assert_eq!(
-      fixture.stage_manager.groups().groups(),
+      fixture.state.stage_manager.groups().groups(),
       &[vec![
         "placeholder-app".to_string(),
         "powershell".to_string()
@@ -3703,6 +4015,7 @@ $fgAfter = [Menu]::GetForegroundWindow()
     // survived being added to the stage.
     fixture.window_a.set_state(WindowState::Minimized);
     fixture
+      .state
       .stage_manager
       .record_minimized(fixture.window_a.id());
     fixture.sync();
@@ -3721,7 +4034,7 @@ $fgAfter = [Menu]::GetForegroundWindow()
       }
     );
     assert_eq!(
-      fixture.stage_manager.groups().groups(),
+      fixture.state.stage_manager.groups().groups(),
       &[vec![
         "placeholder-app".to_string(),
         "powershell".to_string()
@@ -3892,7 +4205,7 @@ $fgAfter = [Menu]::GetForegroundWindow()
       }
     );
 
-    fixture.stage_manager.ungroup(&grouped_apps);
+    fixture.state.stage_manager.ungroup(&grouped_apps);
     fixture.sync();
     thread::sleep(Duration::from_millis(1200));
 
@@ -3920,7 +4233,7 @@ $fgAfter = [Menu]::GetForegroundWindow()
     // card. Dragging a card to the stage only groups it with visible
     // applications, so the group is set like `apply_intent` does for an
     // `AddToStage` whose workspace shows the placeholder application.
-    fixture.stage_manager.group(
+    fixture.state.stage_manager.group(
       &["powershell".to_string()],
       &["placeholder-app".to_string()],
     );
@@ -3979,7 +4292,7 @@ $fgAfter = [Menu]::GetForegroundWindow()
 
     fixture.window_a.set_state(WindowState::Minimized);
     let restored_id = fixture.window_a.id();
-    fixture.stage_manager.record_minimized(restored_id);
+    fixture.state.stage_manager.record_minimized(restored_id);
     fixture.sync();
     thread::sleep(Duration::from_millis(800));
 
@@ -3999,10 +4312,10 @@ $fgAfter = [Menu]::GetForegroundWindow()
   fn verify_pause(fixture: &mut Fixture) {
     let dir = fixture.helper.dir.clone();
 
-    fixture.stage_manager.set_paused(true);
+    fixture.state.stage_manager.set_paused(true);
     println!("paused: {}", probe(&dir, Some(false)).trim());
 
-    fixture.stage_manager.set_paused(false);
+    fixture.state.stage_manager.set_paused(false);
     let probe_output = probe(&dir, Some(true));
     println!("unpaused: {}", probe_output.trim());
     assert_eq!(value_of(&probe_output, "FG_OURS"), "False");
@@ -4014,23 +4327,563 @@ $fgAfter = [Menu]::GetForegroundWindow()
     println!("strip screenshot: {}", dir.join("strip.png").display());
   }
 
+  /// A running flight probe helper: it waits for a `go` file and then
+  /// captures a screen region and the strip overlay window's rectangle
+  /// every few milliseconds while a flight runs.
+  struct FlightProbe {
+    /// The helper process, until it exited or was killed.
+    child: Option<Child>,
+
+    /// Scratch directory holding the helper's trigger files.
+    dir: PathBuf,
+  }
+
+  impl FlightProbe {
+    /// Starts the probe for a screen region (or without screenshots when
+    /// `region` is `None`); waits until it listens for `go`.
+    fn start(dir: &Path, region: Option<&Rect>) -> Self {
+      let _ = fs::remove_file(dir.join("go"));
+      let _ = fs::remove_file(dir.join("flight_ready"));
+      let _ = fs::remove_file(dir.join("flight_done"));
+      let (x, y, w, h) = region.map_or((0, 0, 0, 0), |rect| {
+        (rect.x(), rect.y(), rect.width(), rect.height())
+      });
+
+      let child = Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(dir.join("flight.ps1"))
+        .args([
+          &std::process::id().to_string(),
+          &dir.to_string_lossy().to_string(),
+          &dir.join("flight-mid.png").to_string_lossy().to_string(),
+          &dir.join("flight-after.png").to_string_lossy().to_string(),
+          &x.to_string(),
+          &y.to_string(),
+          &w.to_string(),
+          &h.to_string(),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+      let probe = Self {
+        child: Some(child),
+        dir: dir.to_path_buf(),
+      };
+
+      wait_until("the flight probe to listen", || {
+        dir.join("flight_ready").exists()
+      });
+
+      probe
+    }
+
+    /// Starts the flight, waits for the probe to finish its observations
+    /// and returns its report.
+    fn go(mut self) -> String {
+      fs::write(self.dir.join("go"), b"").unwrap();
+
+      wait_until("the flight probe to finish", || {
+        self.dir.join("flight_done").exists()
+      });
+
+      if let Some(mut child) = self.child.take() {
+        let _ = child.wait();
+      }
+
+      fs::read_to_string(self.dir.join("flight.txt")).unwrap()
+    }
+  }
+
+  impl Drop for FlightProbe {
+    fn drop(&mut self) {
+      if let Some(mut child) = self.child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+      }
+    }
+  }
+
+  /// Overlay width and final rect reported by a flight probe.
+  fn flight_report(report: &str) -> (i32, Rect) {
+    (
+      value_of(report, "MAX_W").parse().unwrap(),
+      parse_rect(value_of(report, "FINAL")),
+    )
+  }
+
+  /// Verifies that minimizing a window of the displayed workspace draws
+  /// its picture flying into its card: the picture is drawn on the stage
+  /// mid-flight (the band between the strip and the window changes, and
+  /// shows the desktop again once the flight landed), the overlay window
+  /// covers the working area while the flight is active and shrinks back
+  /// to the strip rect afterwards.
+  fn verify_flight_into_card(fixture: &mut Fixture) {
+    let dir = fixture.helper.dir.clone();
+    let working_area = fixture.windows.working_area.clone();
+    let strip_rect = fixture.strip_rect.clone();
+
+    // Window A is minimized in the mock tree and is the front window of
+    // the grouped card; its still is in the strip.
+    assert_eq!(fixture.window_a.state(), WindowState::Minimized);
+    let frame = NativeWindow::from_handle(fixture.windows.hwnd_a)
+      .frame()
+      .unwrap();
+    let card = fixture.group_card_rect.translate_to_coordinates(
+      working_area.left + fixture.group_card_rect.x(),
+      working_area.top + fixture.group_card_rect.y(),
+    );
+    println!("flight from {frame:?} to {card:?}");
+
+    // The band right of the strip, over the y range the flight picture
+    // sweeps (from the window's frame to the card): the card-wide still
+    // travelling from window A's frame to the grouped card covers part
+    // of it at every instant of the flight, and nothing covers it once
+    // the flight landed.
+    let band = Rect::from_xy(
+      working_area.left + strip_rect.width(),
+      frame.top.min(card.top),
+      20,
+      frame.bottom.max(card.bottom) - frame.top.min(card.top),
+    );
+    let baseline = screenshot(&dir, &band);
+
+    let probe = FlightProbe::start(&dir, Some(&band));
+    fixture.state.stage_manager.fly_to_card(
+      "DISPLAY1",
+      fixture.window_a.id(),
+      frame,
+    );
+    fixture.sync();
+    let report = probe.go();
+    println!("flight into card probe: {}", report.trim());
+
+    let (max_width, final_rect) = flight_report(&report);
+    assert_eq!(
+      max_width,
+      working_area.width(),
+      "the overlay window must cover the working area while a window flies"
+    );
+    assert_eq!(
+      final_rect, strip_rect,
+      "the overlay window must shrink back to the strip rect after the \
+       flight"
+    );
+
+    let local_band = Rect::from_xy(0, 0, band.width(), band.height());
+    let mid = load_shot(&dir, "flight-mid.png");
+    let after = load_shot(&dir, "flight-after.png");
+    let mid_changed = differing_fraction(&baseline, &mid, &local_band);
+    let after_changed = differing_fraction(&baseline, &after, &local_band);
+    println!(
+      "flight into card pixels: mid={mid_changed:.2} after={after_changed:.2}"
+    );
+
+    // The picture is at least a card height tall (112 px) over the ~500 px
+    // band while it flies.
+    assert!(
+      mid_changed > 0.1,
+      "the flying picture should be drawn on the stage mid-flight, got \
+       {mid_changed:.2} changed pixels"
+    );
+    assert!(
+      after_changed < 0.05,
+      "the stage should show the desktop again after the flight, got \
+       {after_changed:.2} changed pixels"
+    );
+  }
+
+  /// A minimized tiling-like container of the flight phase window, so the
+  /// automatic switch phase can address it.
+  fn attach_flight_window(
+    fixture: &mut Fixture,
+    native: &NativeWindow,
+  ) -> WindowContainer {
+    let container = NonTilingWindow::mock()
+      .title("smoke-flight".to_string())
+      .process_name("flight-app".to_string())
+      .native(native.clone())
+      .call();
+    container.set_state(WindowState::Minimized);
+
+    let container: crate::models::Container = container.into();
+    attach_container(&container, &fixture.displayed.clone().into(), None)
+      .unwrap();
+
+    container.as_window_container().unwrap()
+  }
+
+  /// Converts the mock tree's minimized-from-the-start windows (A and C)
+  /// from tiling containers with a minimized state into the non-tiling
+  /// minimized containers the WM would have, without touching their
+  /// native windows (their pending-minimize flag is set first, so the
+  /// state change calls no platform API).
+  ///
+  /// The WM's sync, which the later phases run, then neither redraws them
+  /// as tiling windows nor minimizes their native handles: window C's
+  /// container shares window B's handle, which must stay visible.
+  fn make_minimized_containers_faithful(fixture: &mut Fixture) {
+    let minimized: [WindowContainer; 2] = [
+      fixture.window_a.clone().into(),
+      fixture.window_c.clone().into(),
+    ];
+
+    for window in minimized {
+      window.set_state(WindowState::Tiling);
+      window.update_native_properties(|properties| {
+        properties.is_minimized = true;
+      });
+
+      crate::commands::window::update_window_state(
+        window,
+        WindowState::Minimized,
+        &mut fixture.state,
+        &fixture.user_config,
+      )
+      .unwrap();
+    }
+
+    // The conversion queued the two containers for a redraw like a real
+    // minimize would; the WM's sync would then minimize their (shared,
+    // visible) native windows, which the real event never does because its
+    // window is already minimized. Drop those redraws.
+    fixture.state.pending_sync.clear();
+    assert!(
+      !NativeWindow::from_handle(fixture.windows.hwnd_b)
+        .is_minimized()
+        .unwrap(),
+      "converting the mock containers must not minimize window B"
+    );
+  }
+
+  /// Verifies a WM-initiated restore of a minimized window: the window's
+  /// picture flies out of its card for 220 ms while the window itself
+  /// stays natively minimized, and only the landing (`flight::land_due`,
+  /// which the WM event loop runs when the landing time elapses) restores
+  /// the window; the overlay window covers the working area during the
+  /// flight and is back at the strip rect afterwards.
+  fn verify_deferred_restore(fixture: &mut Fixture) -> WindowContainer {
+    let dir = fixture.helper.dir.clone();
+    let working_area = fixture.windows.working_area.clone();
+    let strip_rect = fixture.strip_rect.clone();
+    // The landing runs the WM's sync, which spawns tasks on the runtime.
+    let _runtime_guard = fixture.runtime_handle.clone().enter();
+
+    make_minimized_containers_faithful(fixture);
+
+    // The fourth helper window (lime) appears and is minimized natively.
+    fs::write(dir.join("show-d"), b"").unwrap();
+    let native_d = NativeWindow::from_handle(fixture.windows.hwnd_d);
+    wait_until("window D to appear", || {
+      native_d.is_visible().unwrap_or(false)
+    });
+    native_d.minimize().unwrap();
+    wait_until("window D to be minimized", || {
+      native_d.is_minimized().unwrap_or(false)
+    });
+
+    // The window is minimized on the displayed workspace; restoring it
+    // through `update_window_state` is what `ToggleMinimized` runs.
+    let container = attach_flight_window(fixture, &native_d);
+    let window_id = container.id();
+
+    // The strip shows the window's card, so its flight starts from it.
+    fixture.sync();
+    thread::sleep(Duration::from_millis(400));
+
+    let probe = FlightProbe::start(&dir, None);
+    let restored = crate::commands::window::update_window_state(
+      container,
+      WindowState::Tiling,
+      &mut fixture.state,
+      &fixture.user_config,
+    )
+    .unwrap();
+    let restored_id = restored.id();
+    assert_eq!(restored_id, window_id);
+
+    // The native restore is deferred until the flight lands.
+    assert!(
+      fixture.state.stage_manager.is_in_flight(restored_id),
+      "a WM-initiated restore must be deferred until its flight lands"
+    );
+    fixture.sync();
+
+    // The landing time has not come yet: nothing is restored.
+    crate::stage_manager::flight::land_due(
+      &mut fixture.state,
+      &fixture.user_config,
+    )
+    .unwrap();
+    assert!(fixture.state.stage_manager.is_in_flight(restored_id));
+    assert!(
+      native_d.is_minimized().unwrap_or(false),
+      "the window must stay minimized until its flight lands"
+    );
+
+    // Let the flight run out (the probe observes for 450 ms): the overlay
+    // window covered the working area and shrank back, and the window is
+    // still minimized even though its flight is over.
+    let report = probe.go();
+    println!("restore flight probe: {}", report.trim());
+    let (max_width, final_rect) = flight_report(&report);
+    assert_eq!(
+      max_width,
+      working_area.width(),
+      "the overlay window must cover the working area while the window flies"
+    );
+    assert_eq!(
+      final_rect, strip_rect,
+      "the overlay window must shrink back to the strip rect after the \
+       flight"
+    );
+    assert!(
+      native_d.is_minimized().unwrap_or(false),
+      "the window must stay minimized until the landing runs"
+    );
+
+    // Landing restores the window natively and focuses it when it is the
+    // focused container.
+    crate::stage_manager::flight::land_due(
+      &mut fixture.state,
+      &fixture.user_config,
+    )
+    .unwrap();
+    assert!(!fixture.state.stage_manager.is_in_flight(restored_id));
+    wait_until("window D to be restored at landing", || {
+      !native_d.is_minimized().unwrap_or(true)
+    });
+    // `handle_window_minimize_ended` for the delayed restore is a no-op:
+    // the window's WM state is already visible.
+    crate::events::handle_window_minimize_ended(
+      &native_d,
+      &mut fixture.state,
+      &fixture.user_config,
+    )
+    .unwrap();
+    assert_eq!(
+      fixture
+        .state
+        .container_by_id(restored_id)
+        .unwrap()
+        .as_window_container()
+        .unwrap()
+        .state(),
+      WindowState::Tiling
+    );
+
+    // Let the live capture session of the restored window deliver its
+    // still for the automatic switch phase.
+    thread::sleep(Duration::from_millis(800));
+
+    fixture
+      .state
+      .container_by_id(restored_id)
+      .unwrap()
+      .as_window_container()
+      .unwrap()
+  }
+
+  /// Shows the fifth helper window (resizable, so the WM manages it as a
+  /// tiling window) and manages it as a new window of the displayed
+  /// workspace; returns it.
+  fn manage_entering_window(fixture: &mut Fixture) -> WindowContainer {
+    let dir = fixture.helper.dir.clone();
+
+    fs::write(dir.join("show-e"), b"").unwrap();
+    let native_e = NativeWindow::from_handle(fixture.windows.hwnd_e);
+    wait_until("window E to appear", || {
+      native_e.is_visible().unwrap_or(false)
+    });
+
+    fixture.state.set_has_initialized(true);
+    crate::commands::window::manage_window(
+      native_e.clone(),
+      None,
+      &mut fixture.state,
+      &mut fixture.user_config,
+    )
+    .unwrap();
+
+    let window_e = fixture.state.window_from_native(&native_e).unwrap();
+    println!("new window managed: {window_e}");
+    assert_eq!(window_e.state(), WindowState::Tiling);
+
+    // The new window entered the stage: its mark is consumed by its
+    // first focus event, and only once.
+    assert!(
+      fixture.state.stage_manager.take_entering(window_e.id()),
+      "a new tiling window of the displayed workspace enters the stage"
+    );
+    assert!(!fixture.state.stage_manager.take_entering(window_e.id()));
+
+    window_e
+  }
+
+  /// Verifies the automatic stage switch: the focus event of the new
+  /// window switches the stage to it, every visible window of an
+  /// application outside its own application and group is minimized
+  /// natively (`SetMinimized`), and its minimize event makes its picture
+  /// fly into its card while the overlay window covers the working area;
+  /// the windows of the entering window's own application (window B) and
+  /// of its group (window D) stay visible, and the strip shows the new
+  /// card afterwards.
+  fn verify_automatic_switch(
+    fixture: &mut Fixture,
+    flight_window: &WindowContainer,
+  ) {
+    let dir = fixture.helper.dir.clone();
+    let working_area = fixture.windows.working_area.clone();
+    let strip_rect = fixture.strip_rect.clone();
+    // The WM's sync spawns tasks on the runtime.
+    let _runtime_guard = fixture.runtime_handle.clone().enter();
+
+    let window_e = manage_entering_window(fixture);
+
+    let probe = FlightProbe::start(&dir, None);
+    intent::switch_stage_to_entering(
+      &mut fixture.state,
+      &window_e,
+      &fixture.user_config,
+    )
+    .unwrap();
+
+    // The new window is a PowerShell window like window B (its own
+    // application) and shares the placeholder application's group with
+    // window D, so both stay visible; only the flight window (flight-app)
+    // is minimized. The minimize is asynchronous: the helper window
+    // becomes iconic, then its minimize event updates the WM state and
+    // reports the flight into the card.
+    let native_flight = NativeWindow::from_handle(fixture.windows.hwnd_d);
+    wait_until("the flight window to minimize", || {
+      native_flight.is_minimized().unwrap_or(false)
+    });
+    crate::events::handle_window_minimized(
+      &native_flight,
+      &mut fixture.state,
+      &fixture.user_config,
+    )
+    .unwrap();
+
+    fixture.sync();
+    let report = probe.go();
+    println!("automatic switch flight probe: {}", report.trim());
+    let (max_width, final_rect) = flight_report(&report);
+    assert_eq!(
+      max_width,
+      working_area.width(),
+      "the overlay window must cover the working area while the switched \
+       window flies into its card"
+    );
+    assert_eq!(
+      final_rect, strip_rect,
+      "the overlay window must shrink back to the strip rect once the \
+       flight landed"
+    );
+
+    assert_switched_states(fixture, &window_e, flight_window);
+
+    // The strip shows the switched window's card (its captured still, not
+    // a placeholder) first, ahead of the group card.
+    let snapshot = crate::stage_manager::snapshot::build_snapshot(
+      &fixture.state.root_container,
+      fixture.state.stage_manager.minimize_order(),
+      fixture.state.stage_manager.groups(),
+      &fixture.config,
+    );
+    let cards = &snapshot.monitors[0].cards;
+    assert_eq!(cards.len(), 2, "the flight card and the group card");
+    assert_eq!(cards[0].app_keys, vec!["flight-app".to_string()]);
+    assert_eq!(cards[0].windows[0].window_id, flight_window.id());
+    assert_eq!(
+      cards[1].app_keys,
+      vec!["placeholder-app".to_string(), "powershell".to_string()]
+    );
+
+    let shot = screenshot(&dir, &fixture.strip_rect);
+    let brightness =
+      mean_brightness(&shot, &placeholder_sample(&fixture.card_rect));
+    println!("automatic switch first card brightness: {brightness:.1}");
+    assert!(
+      brightness > 70.0,
+      "the switched window's card should show its captured still rather \
+       than a placeholder, got brightness {brightness:.1}"
+    );
+  }
+
+  /// After the automatic switch: the switched window is minimized (in the
+  /// WM state and natively), the entering window stays visible, and so do
+  /// the windows of its own application (window B) and of its group
+  /// (window D).
+  fn assert_switched_states(
+    fixture: &mut Fixture,
+    window_e: &WindowContainer,
+    flight_window: &WindowContainer,
+  ) {
+    let state_of = |fixture: &Fixture, id| {
+      fixture
+        .state
+        .container_by_id(id)
+        .unwrap()
+        .as_window_container()
+        .unwrap()
+        .state()
+    };
+
+    assert_eq!(
+      state_of(fixture, flight_window.id()),
+      WindowState::Minimized,
+      "the switched window must be minimized"
+    );
+    assert_eq!(state_of(fixture, window_e.id()), WindowState::Tiling);
+
+    for (id, hwnd, what) in [
+      (
+        fixture.window_b.id(),
+        fixture.windows.hwnd_b,
+        "own application",
+      ),
+      (
+        fixture.window_d.id(),
+        fixture.windows.hwnd_c,
+        "group application",
+      ),
+    ] {
+      assert_eq!(
+        state_of(fixture, id),
+        WindowState::Tiling,
+        "a window of the entering window's {what} stays visible"
+      );
+      assert!(
+        !NativeWindow::from_handle(hwnd)
+          .is_minimized()
+          .unwrap_or(true),
+        "a window of the entering window's {what} must not be minimized \
+         natively"
+      );
+    }
+  }
+
   /// Verifies that shutdown joins within budget, releases the
   /// reservation, destroys the strip window, and stops the helper.
   fn verify_shutdown(fixture: Fixture) {
     let Fixture {
       mut helper,
       windows,
-      root,
       displayed,
-      mut stage_manager,
+      mut state,
       ..
     } = fixture;
 
     let dir = helper.dir.clone();
     let working_area = windows.working_area.clone();
+    let root = state.root_container.clone();
 
     let started = Instant::now();
-    stage_manager.shutdown(&root);
+    state.stage_manager.shutdown(&root);
     let shutdown_time = started.elapsed();
     println!("shutdown took {shutdown_time:?}");
     assert!(shutdown_time < Duration::from_secs(2));
@@ -4049,7 +4902,7 @@ $fgAfter = [Menu]::GetForegroundWindow()
     println!("after shutdown: {}", probe_output.trim());
 
     let dir_path = helper.dir.clone();
-    drop(stage_manager);
+    drop(state);
     helper.stop();
     println!("helper processes exited");
 
@@ -4082,7 +4935,11 @@ $fgAfter = [Menu]::GetForegroundWindow()
   /// right click, dismisses it with Escape (foreground restored, no
   /// swallowed click), reports `UngroupCard` and `CloseWindows` from its
   /// items, splits the grouped card on ungroup and groups it again, hides
-  /// while paused, and shuts down within budget leaving no helper process
+  /// while paused, draws a window's picture flying into its card while the
+  /// overlay covers the working area, defers a WM-initiated restore until
+  /// its flight out of the card lands, switches the stage automatically
+  /// when a new window appears and switches the other windows into cards
+  /// with flights, and shuts down within budget leaving no helper process
   /// or screenshots behind.
   #[test]
   #[ignore = "shows test windows on the desktop; run explicitly with --ignored"]
@@ -4102,6 +4959,9 @@ $fgAfter = [Menu]::GetForegroundWindow()
     verify_context_menu(&mut fixture);
     verify_capture_plan_follows_snapshot(&mut fixture);
     verify_pause(&mut fixture);
+    verify_flight_into_card(&mut fixture);
+    let flight_window = verify_deferred_restore(&mut fixture);
+    verify_automatic_switch(&mut fixture, &flight_window);
     verify_shutdown(fixture);
   }
 }

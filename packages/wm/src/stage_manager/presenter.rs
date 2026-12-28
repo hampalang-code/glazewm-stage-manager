@@ -648,6 +648,46 @@ impl Presenter {
     self.visible
   }
 
+  /// Strip-local front layer rectangle of the card that shows the window,
+  /// if a visible card does: the flight target of a window minimized into
+  /// the card, and the flight source of a window restored from it.
+  pub fn card_front_rect(&self, window_id: Uuid) -> Option<Rect> {
+    let card = self.cards.iter().find(|card| {
+      card.visible
+        && card
+          .data
+          .windows
+          .iter()
+          .any(|window| window.window_id == window_id)
+    })?;
+
+    Some(self.mirrored(self.layer_rect(card, 0)))
+  }
+
+  /// Card-sized rectangle centred on the midpoint of the strip's inner
+  /// edge (the edge facing the stage), in strip-local physical pixels.
+  ///
+  /// Flights of windows that have no card land on (or leave from) this
+  /// rectangle and fade.
+  pub fn inner_edge_rect(&self) -> Rect {
+    let (card_width, card_height) = self.card_size();
+    #[allow(clippy::cast_precision_loss)]
+    let inner_x = if self.is_right_docked() {
+      0.0
+    } else {
+      self.geometry.width as f32
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let center_y = self.geometry.height as f32 / 2.0;
+
+    rounded_rect(
+      inner_x - card_width / 2.0,
+      center_y - card_height / 2.0,
+      card_width,
+      card_height,
+    )
+  }
+
   /// Whether a card is currently dragged with the left button.
   ///
   /// While dragging, the runtime enlarges the overlay window to the
@@ -1596,6 +1636,55 @@ mod tests {
         _ => None,
       })
       .unwrap_or_else(|| panic!("expected a label op"))
+  }
+
+  /// The front layer rect of the card showing a window (the flight
+  /// target into the card and the flight source out of it), and `None`
+  /// for a window without a visible card.
+  ///
+  /// Two-card page at height 1030: content 2 * 130 + 36 = 296, first slot
+  /// y = (1030 - 296) / 2 = 367; a front layer sits at slot y + 130 - 112
+  /// = slot y + 18.
+  #[test]
+  fn card_front_rect_finds_the_visible_card_of_a_window() {
+    let w1 = Uuid::new_v4();
+    let w2 = Uuid::new_v4();
+    let mut presenter = Presenter::new(config(), geometry());
+    presenter.apply_snapshot(strip(vec![
+      single_card("app-1", w1, "1"),
+      single_card("app-2", w2, "2"),
+    ]));
+
+    assert_eq!(
+      presenter.card_front_rect(w1),
+      Some(Rect::from_xy(24, 385, 176, 112))
+    );
+    assert_eq!(
+      presenter.card_front_rect(w2),
+      Some(Rect::from_xy(24, 551, 176, 112))
+    );
+    assert_eq!(presenter.card_front_rect(Uuid::new_v4()), None);
+  }
+
+  /// The flight fallback without a card: the card-sized rectangle
+  /// centred on the midpoint of the strip's inner edge (x = 235, y =
+  /// 515 at the 1030 px strip), mirrored for a right-docked strip.
+  #[test]
+  fn inner_edge_rect_is_centred_on_the_strip_inner_edge() {
+    let left = Presenter::new(config(), geometry());
+    // 235 - 176 / 2 = 147; 515 - 112 / 2 = 459.
+    assert_eq!(left.inner_edge_rect(), Rect::from_xy(147, 459, 176, 112));
+
+    let right_config = StageManagerConfig {
+      side: StripSide::Right,
+      ..config()
+    };
+    let right = Presenter::new(right_config, geometry());
+    assert_eq!(
+      right.inner_edge_rect(),
+      Rect::from_xy(-88, 459, 176, 112),
+      "a right-docked strip's inner edge is at x = 0"
+    );
   }
 
   #[test]

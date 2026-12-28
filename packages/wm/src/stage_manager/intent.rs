@@ -1,11 +1,18 @@
 use std::time::Instant;
 
 use anyhow::Result;
+use tracing::warn;
 use uuid::Uuid;
-use wm_common::{InvokeCommand, InvokeFocusCommand, WindowState};
+use wm_common::{
+  DisplayState, InvokeCommand, InvokeFocusCommand, StageManagerConfig,
+  WindowState,
+};
 
 use crate::{
-  commands::general::platform_sync,
+  commands::{
+    general::{platform_sync, window_frame_rect},
+    window::update_window_state,
+  },
   models::{RootContainer, WindowContainer},
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
@@ -217,6 +224,175 @@ fn switch_commands(
   commands
 }
 
+/// Whether a window is entering the stage: a `Tiling` or `Fullscreen`
+/// window that is visible on its monitor's displayed workspace.
+///
+/// This is the state-only half of [`is_entering`]: it ignores whether the
+/// WM finished its initial population, so `StageManager::sync` can use it
+/// to drop entering marks of windows that stopped qualifying.
+pub(crate) fn is_entering_window(window: &WindowContainer) -> bool {
+  let is_tiling_or_fullscreen = matches!(
+    window.state(),
+    WindowState::Tiling | WindowState::Fullscreen(_)
+  );
+
+  is_tiling_or_fullscreen
+    && window
+      .workspace()
+      .is_some_and(|workspace| workspace.is_displayed())
+}
+
+/// Whether a window that becomes visible on the stage is **entering** it:
+/// a `Tiling` or `Fullscreen` window of a displayed workspace, once the WM
+/// has finished its initial population, while the stage manager is
+/// enabled and the WM is not paused.
+///
+/// Entering windows become the stage when they receive focus (see
+/// [`windows_to_minimize_for`]); floating windows, minimized windows,
+/// windows on hidden workspaces and the windows managed during startup
+/// never enter.
+pub fn is_entering(
+  state: &WmState,
+  window: &WindowContainer,
+  stage_manager: &StageManagerConfig,
+) -> bool {
+  stage_manager.enabled
+    && state.has_initialized()
+    && !state.is_paused
+    && is_entering_window(window)
+}
+
+/// Plans the switch of an entering window becoming the stage: every other
+/// visible window of the entering window's workspace whose application is
+/// not in its group, in focus order.
+///
+/// Windows of the entering window's own application and of its
+/// [`StageManager::group_of`](crate::stage_manager::StageManager::group_of)
+/// group stay; minimized windows, hidden windows, windows whose minimize
+/// is already pending and windows on other workspaces are not included.
+/// Floating windows of other applications are included. The entering
+/// window itself is never included.
+pub fn windows_to_minimize_for(
+  state: &WmState,
+  window: &WindowContainer,
+) -> Vec<WindowContainer> {
+  let Some(workspace) = window.workspace() else {
+    return Vec::new();
+  };
+
+  let app_key = window.native_properties().process_name;
+
+  let mut kept_app_keys: Vec<String> = state
+    .stage_manager
+    .group_of(&app_key)
+    .map_or_else(|| vec![app_key], <[String]>::to_vec);
+  kept_app_keys.dedup();
+
+  workspace
+    .descendant_focus_order()
+    .filter_map(|container| container.as_window_container().ok())
+    .filter(|other| other.id() != window.id())
+    .filter(|other| other.state() != WindowState::Minimized)
+    .filter(|other| {
+      !matches!(
+        other.display_state(),
+        DisplayState::Hidden | DisplayState::Hiding
+      )
+    })
+    .filter(|other| !other.native_properties().is_minimized)
+    .filter(|other| {
+      !kept_app_keys.contains(&other.native_properties().process_name)
+    })
+    .collect()
+}
+
+/// Switches the stage to an entering window that received focus: every
+/// other visible window of its workspace outside its group is minimized
+/// (`SetMinimized` semantics) and the focus override is restarted, like
+/// the minimize step of a card click.
+///
+/// The minimized windows are recorded beforehand
+/// ([`StageManager::note_switch_minimized`](crate::stage_manager::StageManager::note_switch_minimized)),
+/// so their minimize keeps their applications in their groups. Focus stays
+/// on the entering window. The caller syncs the WM afterwards.
+pub fn switch_stage_to_entering(
+  state: &mut WmState,
+  window: &WindowContainer,
+  config: &UserConfig,
+) -> Result<()> {
+  let to_minimize = windows_to_minimize_for(state, window);
+
+  if to_minimize.is_empty() {
+    return Ok(());
+  }
+
+  let window_ids: Vec<Uuid> =
+    to_minimize.iter().map(WindowContainer::id).collect();
+  state.stage_manager.note_switch_minimized(&window_ids);
+
+  for other in to_minimize {
+    update_window_state(other, WindowState::Minimized, state, config)?;
+  }
+
+  state.unmanaged_or_minimized_timestamp = Some(Instant::now());
+
+  Ok(())
+}
+
+/// Records a window that was restored from `Minimized` on the WM thread.
+///
+/// - The window enters the stage when it qualifies ([`is_entering`]): its
+///   next focus event switches the stage to it.
+/// - On a displayed workspace its picture flies out of its card
+///   ([`StageManager::fly_from_card`]). A WM-initiated restore (the window
+///   is still natively minimized) additionally defers the native restore
+///   until the flight lands ([`StageManager::defer_restore`]); an
+///   OS-initiated restore (the OS already showed the window, e.g. from the
+///   taskbar or Alt+Tab) only plays the flight over the visible window.
+pub fn window_restored(
+  window: &WindowContainer,
+  state: &mut WmState,
+  config: &UserConfig,
+) {
+  if is_entering(state, window, &config.value.stage_manager) {
+    state.stage_manager.note_entering(window.id());
+  }
+
+  let Some(workspace) = window.workspace() else {
+    return;
+  };
+
+  if !workspace.is_displayed() {
+    return;
+  }
+
+  let Some(device_name) = window
+    .monitor()
+    .map(|monitor| monitor.native_properties().device_name)
+  else {
+    return;
+  };
+
+  let to_rect = match window_frame_rect(window) {
+    Ok(rect) => rect,
+    Err(err) => {
+      warn!("Could not compute the restore flight of {window}: {err}");
+      return;
+    }
+  };
+
+  // A WM-initiated restore leaves the window natively minimized while it
+  // flies; the landing restores it. An OS-initiated restore has already
+  // shown the window.
+  if window.native().is_minimized().unwrap_or(false) {
+    state.stage_manager.defer_restore(window.id());
+  }
+
+  state
+    .stage_manager
+    .fly_from_card(&device_name, window.id(), to_rect);
+}
+
 /// Runs a strip intent on the WM thread.
 ///
 /// Switching and closing run the commands planned by [`commands_for`]
@@ -257,14 +433,16 @@ pub fn apply_intent(
   }
 }
 
-/// Runs the commands planned for a stage switch or a close, one after
-/// another.
+/// Runs the commands planned for a stage switch, an add-to-stage or a
+/// close, one after another.
 ///
 /// A switch first records the windows its planned `SetMinimized`
 /// commands will minimize, so their minimize events keep their
 /// applications in their groups (see
 /// `StageManager::window_minimized`), and afterwards restarts the focus
-/// override.
+/// override. The windows a switch or an add-to-stage restores form the
+/// stage themselves, so their entering marks are dropped: their focus
+/// events never switch the stage again.
 fn run_commands(
   intent: &StageIntent,
   wm: &mut WindowManager,
@@ -272,6 +450,12 @@ fn run_commands(
 ) -> Result<()> {
   let commands = commands_for(&wm.state, intent);
   let is_switch = matches!(intent, StageIntent::SwitchToCard { .. });
+
+  let restored_window_ids: &[Uuid] = match intent {
+    StageIntent::SwitchToCard { window_ids, .. }
+    | StageIntent::AddToStage { window_ids, .. } => window_ids,
+    _ => &[],
+  };
 
   if is_switch {
     let minimized: Vec<Uuid> = commands
@@ -288,6 +472,8 @@ fn run_commands(
   for (command, subject_container_id) in commands {
     wm.process_commands(&vec![command], subject_container_id, config)?;
   }
+
+  wm.state.stage_manager.drop_entering(restored_window_ids);
 
   if is_switch {
     wm.state.unmanaged_or_minimized_timestamp = Some(Instant::now());
@@ -308,7 +494,10 @@ fn sync_strips(
 mod tests {
   use tokio::sync::mpsc;
   use uuid::Uuid;
-  use wm_common::{InvokeCommand, InvokeFocusCommand, WindowState};
+  use wm_common::{
+    DisplayState, InvokeCommand, InvokeFocusCommand, StageManagerConfig,
+    WindowState,
+  };
   use wm_platform::Dispatcher;
 
   use crate::{
@@ -316,7 +505,10 @@ mod tests {
     models::{
       Monitor, NonTilingWindow, RootContainer, TilingWindow, Workspace,
     },
-    stage_manager::intent::{commands_for, stage_group_keys, StageIntent},
+    stage_manager::intent::{
+      commands_for, is_entering, stage_group_keys,
+      windows_to_minimize_for, StageIntent,
+    },
     traits::{CommonGetters, WindowGetters},
     wm_state::WmState,
   };
@@ -720,6 +912,293 @@ mod tests {
         }
       ),
       Vec::new()
+    );
+  }
+
+  /// The entering predicate: a tiling or fullscreen window of a displayed
+  /// workspace enters once the WM finished populating and while the stage
+  /// manager is enabled; floating windows, minimized windows, windows on
+  /// hidden workspaces, windows managed during startup and windows managed
+  /// while paused do not.
+  #[test]
+  fn entering_windows_are_visible_tiling_or_fullscreen_windows_on_a_displayed_workspace(
+  ) {
+    let mut tree = entering_tree();
+    let window = |state: &WmState, id: Uuid| {
+      state
+        .container_by_id(id)
+        .unwrap()
+        .as_window_container()
+        .unwrap()
+    };
+    let enabled = StageManagerConfig {
+      enabled: true,
+      ..StageManagerConfig::default()
+    };
+    let disabled = StageManagerConfig::default();
+    let beta = tree.beta.id();
+
+    // `beta` is a visible tiling window of the displayed workspace, but
+    // the WM has not finished its initial population yet.
+    tree.state.set_has_initialized(false);
+    assert!(!is_entering(
+      &tree.state,
+      &window(&tree.state, beta),
+      &enabled
+    ));
+
+    tree.state.set_has_initialized(true);
+    assert!(is_entering(
+      &tree.state,
+      &window(&tree.state, beta),
+      &enabled
+    ));
+
+    // A disabled stage manager never enters.
+    assert!(!is_entering(
+      &tree.state,
+      &window(&tree.state, beta),
+      &disabled
+    ));
+
+    // Fullscreen windows enter as well.
+    window(&tree.state, beta).set_state(WindowState::Fullscreen(
+      wm_common::FullscreenStateConfig::default(),
+    ));
+    assert!(is_entering(
+      &tree.state,
+      &window(&tree.state, beta),
+      &enabled
+    ));
+    window(&tree.state, beta).set_state(WindowState::Tiling);
+
+    // Floating windows never enter.
+    let gamma = tree.gamma.id();
+    assert!(!is_entering(
+      &tree.state,
+      &window(&tree.state, gamma),
+      &enabled
+    ));
+
+    // Minimized windows never enter.
+    let gamma_min = tree.gamma_min.id();
+    assert!(!is_entering(
+      &tree.state,
+      &window(&tree.state, gamma_min),
+      &enabled
+    ));
+
+    // A tiling window of a hidden (stowed) workspace does not enter.
+    let gamma_stowed = tree.gamma_stowed.id();
+    assert!(!is_entering(
+      &tree.state,
+      &window(&tree.state, gamma_stowed),
+      &enabled
+    ));
+
+    // A visible tiling window managed while the WM is paused does not
+    // enter.
+    tree.state.is_paused = true;
+    assert!(!is_entering(
+      &tree.state,
+      &window(&tree.state, beta),
+      &enabled
+    ));
+    tree.state.is_paused = false;
+    assert!(is_entering(
+      &tree.state,
+      &window(&tree.state, beta),
+      &enabled
+    ));
+  }
+
+  /// A visible tiling window `beta` enters, with a visible window of its
+  /// own application (`beta2`), a floating window of another application
+  /// (`gamma`), a floating window of its own group (`delta`), a minimized
+  /// window (`gamma-min`), a window whose minimize is pending
+  /// (`gamma-pending`), a hidden window (`gamma-hidden`) and a window on a
+  /// stowed workspace (`gamma-stowed`).
+  fn entering_tree() -> EnteringTree {
+    let alpha = TilingWindow::mock()
+      .title("alpha".to_string())
+      .process_name("alpha".to_string())
+      .call();
+    let alpha2 = TilingWindow::mock()
+      .title("alpha2".to_string())
+      .process_name("alpha".to_string())
+      .call();
+    let beta = TilingWindow::mock()
+      .title("beta".to_string())
+      .process_name("beta".to_string())
+      .call();
+    let beta2 = TilingWindow::mock()
+      .title("beta2".to_string())
+      .process_name("beta".to_string())
+      .call();
+    let gamma = NonTilingWindow::mock()
+      .title("gamma".to_string())
+      .process_name("gamma".to_string())
+      .call();
+    let delta = NonTilingWindow::mock()
+      .title("delta".to_string())
+      .process_name("delta".to_string())
+      .call();
+    let gamma_min = TilingWindow::mock()
+      .title("gamma-min".to_string())
+      .process_name("gamma".to_string())
+      .call();
+    gamma_min.set_state(WindowState::Minimized);
+    let gamma_pending = TilingWindow::mock()
+      .title("gamma-pending".to_string())
+      .process_name("gamma".to_string())
+      .call();
+    gamma_pending.update_native_properties(|properties| {
+      properties.is_minimized = true;
+    });
+    let gamma_hidden = TilingWindow::mock()
+      .title("gamma-hidden".to_string())
+      .process_name("gamma".to_string())
+      .call();
+    gamma_hidden.set_display_state(DisplayState::Hidden);
+    let gamma_stowed = TilingWindow::mock()
+      .title("gamma-stowed".to_string())
+      .process_name("gamma".to_string())
+      .call();
+
+    let displayed = Workspace::mock()
+      .name("1".to_string())
+      .tiling_containers(vec![
+        alpha.clone().into(),
+        alpha2.clone().into(),
+        beta2.clone().into(),
+        gamma_min.clone().into(),
+        gamma_pending.clone().into(),
+        gamma_hidden.clone().into(),
+        beta.clone().into(),
+      ])
+      .non_tiling_windows(vec![gamma.clone(), delta.clone()])
+      .call();
+    let stowed = Workspace::mock()
+      .name("2".to_string())
+      .tiling_containers(vec![gamma_stowed.clone().into()])
+      .call();
+    let monitor =
+      Monitor::mock().workspaces(vec![displayed, stowed]).call();
+    let root = RootContainer::new();
+    attach_container(&monitor.clone().into(), &root.clone().into(), None)
+      .unwrap();
+
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    let mut state = WmState::new(Dispatcher::mock(), event_tx, exit_tx);
+    state.root_container = root;
+    state.set_has_initialized(true);
+
+    EnteringTree {
+      state,
+      alpha,
+      beta,
+      gamma,
+      gamma_min,
+      gamma_stowed,
+    }
+  }
+
+  /// Windows of [`entering_tree`] that the tests refer to.
+  struct EnteringTree {
+    state: WmState,
+    alpha: TilingWindow,
+    beta: TilingWindow,
+    gamma: NonTilingWindow,
+    gamma_min: TilingWindow,
+    gamma_stowed: TilingWindow,
+  }
+
+  /// The switch of an entering window minimizes the visible windows of
+  /// other applications in its workspace, floating ones included, and
+  /// keeps its own application's windows; minimized, hidden, pending and
+  /// other-workspace windows are left alone.
+  #[test]
+  fn windows_to_minimize_for_keeps_the_entering_app_and_skips_non_visible_windows(
+  ) {
+    let tree = entering_tree();
+
+    let titles: Vec<String> =
+      windows_to_minimize_for(&tree.state, &tree.alpha.clone().into())
+        .iter()
+        .map(|window| window.native_properties().title)
+        .collect();
+
+    assert_eq!(
+      titles,
+      vec![
+        "beta2".to_string(),
+        "beta".to_string(),
+        "gamma".to_string(),
+        "delta".to_string()
+      ],
+      "other applications' visible windows (floating ones included) are \
+       minimized, in focus order; alpha's own windows stay, and minimized, \
+       pending, hidden and stowed windows are left alone"
+    );
+
+    // The entering window itself never appears.
+    assert!(!windows_to_minimize_for(
+      &tree.state,
+      &tree.alpha.clone().into()
+    )
+    .iter()
+    .any(|window| window.id() == tree.alpha.id()));
+  }
+
+  /// The entering window's group stays visible: only applications outside
+  /// the group are minimized, including a floating window of the group
+  /// while a group member enters, and a floating window of another group
+  /// while a member of the entering window's group has no window.
+  #[test]
+  fn windows_to_minimize_for_keeps_the_group_of_the_entering_window() {
+    // `alpha` is grouped with the floating `delta`.
+    let mut tree = entering_tree();
+    tree
+      .state
+      .stage_manager
+      .group(&keys(&["alpha"]), &keys(&["delta"]));
+
+    let titles: Vec<String> =
+      windows_to_minimize_for(&tree.state, &tree.alpha.clone().into())
+        .iter()
+        .map(|window| window.native_properties().title)
+        .collect();
+
+    assert_eq!(
+      titles,
+      vec!["beta2".to_string(), "beta".to_string(), "gamma".to_string()],
+      "the floating window of the entering window's group stays visible"
+    );
+
+    // `beta` is grouped with the floating `delta`; delta is a window of
+    // another application of beta's group, so it stays too.
+    let mut tree = entering_tree();
+    tree
+      .state
+      .stage_manager
+      .group(&keys(&["beta"]), &keys(&["delta"]));
+
+    let titles: Vec<String> =
+      windows_to_minimize_for(&tree.state, &tree.beta.clone().into())
+        .iter()
+        .map(|window| window.native_properties().title)
+        .collect();
+
+    assert_eq!(
+      titles,
+      vec![
+        "alpha".to_string(),
+        "alpha2".to_string(),
+        "gamma".to_string()
+      ],
+      "the entering app's windows and the window of its group's other \
+       application (delta) stay; beta2 is beta's own application"
     );
   }
 }

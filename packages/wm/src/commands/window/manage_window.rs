@@ -1,5 +1,5 @@
 use anyhow::Context;
-use tracing::info;
+use tracing::{info, warn};
 use wm_common::{try_warn, WindowRuleEvent, WindowState, WmEvent};
 use wm_platform::{NativeWindow, RectDelta};
 
@@ -12,6 +12,7 @@ use crate::{
     Container, Monitor, NativeWindowProperties, NonTilingWindow,
     TilingWindow, WindowContainer,
   },
+  stage_manager::intent,
   traits::{CommonGetters, PositionGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -53,6 +54,24 @@ pub fn manage_window(
 
   if let Some(window) = updated_window {
     info!("New window managed: {window}");
+
+    // A window that appears on the stage enters it: its focus switches
+    // the stage to it. Windows managed during startup, floats, minimized
+    // windows and windows on hidden workspaces never enter.
+    if intent::is_entering(state, &window, &config.value.stage_manager) {
+      state.stage_manager.note_entering(window.id());
+    }
+
+    // The stage manager animates minimizes and restores with its own
+    // flight pictures, so DWM plays no transition for the window.
+    #[cfg(target_os = "windows")]
+    {
+      use wm_platform::NativeWindowWindowsExt;
+
+      if let Err(err) = window.native().disable_transitions() {
+        warn!("Failed to disable window transitions: {}", err);
+      }
+    }
 
     state.emit_event(WmEvent::WindowManaged {
       managed_window: window.to_dto()?,

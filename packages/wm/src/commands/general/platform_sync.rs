@@ -103,8 +103,18 @@ fn sync_focus(
   // In either case, a `PlatformEvent::WindowFocused` event is subsequently
   // triggered.
   let result = if let Some(window) = native_window {
-    tracing::info!("Setting focus to window: {window}");
-    window.native().focus()
+    if state.stage_manager.is_in_flight(window.id()) {
+      // The window's native restore is deferred until its flight from the
+      // card lands; the landing focuses the window once it is visible, so
+      // focusing it now would fight the deferral.
+      tracing::info!(
+        "Deferring focus to the landing of the in-flight restore: {window}"
+      );
+      Ok(())
+    } else {
+      tracing::info!("Setting focus to window: {window}");
+      window.native().focus()
+    }
   } else {
     tracing::info!("Setting focus to the desktop window.");
     state.dispatcher.reset_focus()
@@ -306,9 +316,14 @@ fn redraw_containers(
       DisplayState::Showing | DisplayState::Shown
     );
 
-    if let Err(err) =
-      reposition_window(window, *hide_corner, &z_order, is_visible, config)
-    {
+    if let Err(err) = reposition_window(
+      window,
+      *hide_corner,
+      &z_order,
+      is_visible,
+      state,
+      config,
+    ) {
       tracing::warn!("Failed to set window position: {}", err);
     }
 
@@ -366,10 +381,16 @@ fn redraw_containers(
 /// still a visible one, so a redraw in the meantime (e.g. the sibling
 /// redraw another window's minimize queues) must not restore it — that
 /// would silently undo the minimize.
+///
+/// `in_flight` is true while a WM-initiated restore of the window is
+/// deferred until its flight out of the card lands (`StageManager`): the
+/// window stays natively minimized and is restored by the landing, so a
+/// redraw in the meantime must not restore it early either.
 #[allow(clippy::fn_params_excessive_bools)]
 fn needs_native_restore(
   state: &WindowState,
   minimize_pending: bool,
+  in_flight: bool,
   native_minimized: bool,
   native_maximized: bool,
 ) -> bool {
@@ -377,13 +398,30 @@ fn needs_native_restore(
     // Restore when transitioning from maximized fullscreen to
     // non-maximized fullscreen.
     WindowState::Fullscreen(fullscreen) => {
-      !fullscreen.maximized && native_maximized
+      !in_flight && !fullscreen.maximized && native_maximized
     }
     // No need to restore a window that will be minimized; transitioning
     // from maximized to minimized works without restoring.
     WindowState::Minimized => false,
-    _ => !minimize_pending && (native_minimized || native_maximized),
+    _ => {
+      !minimize_pending
+        && !in_flight
+        && (native_minimized || native_maximized)
+    }
   }
+}
+
+/// Outer frame rectangle of a window: its layout rect with its border
+/// delta applied, as `reposition_window` positions it and as native
+/// minimize/restore calls place it.
+pub(crate) fn window_frame_rect(
+  window: &WindowContainer,
+) -> anyhow::Result<Rect> {
+  Ok(
+    window
+      .to_rect()?
+      .apply_delta(&window.total_border_delta()?, None),
+  )
 }
 
 fn reposition_window(
@@ -393,11 +431,12 @@ fn reposition_window(
   #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
   z_order: &WindowZOrder,
   is_visible: bool,
+  // LINT: `state` is only used on Windows.
+  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+  state: &WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
-  let rect = window
-    .to_rect()?
-    .apply_delta(&window.total_border_delta()?, None);
+  let rect = window_frame_rect(window)?;
 
   // For `HideMethod::PlaceInCorner`, we need to reposition hidden windows
   // to the corner of the monitor.
@@ -453,6 +492,7 @@ fn reposition_window(
       let should_restore = needs_native_restore(
         &window.state(),
         window.native_properties().is_minimized,
+        state.stage_manager.is_in_flight(window.id()),
         window.native().is_minimized()?,
         window.native().is_maximized()?,
       );
@@ -750,11 +790,14 @@ mod tests {
   /// A redraw must not restore a window whose minimize the WM requested
   /// but whose `Minimized` event has not arrived yet; only a window that
   /// is natively minimized or maximized without such a pending request is
-  /// restored, and a window about to be minimized never is.
+  /// restored, and a window about to be minimized never is. A window
+  /// whose restore is deferred until its flight lands (`in_flight`) is
+  /// not restored either; the landing restores it.
   #[test]
   fn pending_minimize_is_not_undone_by_a_redraw() {
     assert!(needs_native_restore(
       &WindowState::Tiling,
+      false,
       false,
       true,
       false
@@ -762,12 +805,14 @@ mod tests {
     assert!(!needs_native_restore(
       &WindowState::Tiling,
       true,
+      false,
       true,
       false
     ));
     assert!(!needs_native_restore(
       &WindowState::Tiling,
       true,
+      false,
       false,
       true
     ));
@@ -781,6 +826,14 @@ mod tests {
       &WindowState::Fullscreen(fullscreen.clone()),
       false,
       false,
+      false,
+      true
+    ));
+    assert!(!needs_native_restore(
+      &WindowState::Fullscreen(fullscreen.clone()),
+      false,
+      true,
+      true,
       true
     ));
     assert!(!needs_native_restore(
@@ -790,13 +843,44 @@ mod tests {
       }),
       false,
       false,
+      false,
       true
     ));
     assert!(!needs_native_restore(
       &WindowState::Minimized,
       false,
+      false,
       true,
       true
     ));
+  }
+
+  /// A window whose restore is deferred until its flight out of the card
+  /// lands stays natively minimized through any redraw: its WM state is
+  /// visible, but `in_flight` keeps `needs_native_restore` false.
+  #[test]
+  fn in_flight_restore_is_not_done_by_a_redraw() {
+    for state in [
+      WindowState::Tiling,
+      WindowState::Floating(wm_common::FloatingStateConfig::default()),
+    ] {
+      assert!(
+        needs_native_restore(&state, false, false, true, false),
+        "{state:?} should be restored once the flight landed"
+      );
+      assert!(
+        !needs_native_restore(&state, false, true, true, false),
+        "{state:?} must stay minimized while its restore is in flight"
+      );
+    }
+
+    // A non-maximized fullscreen window that a redraw would restore
+    // (because it is natively maximized) also waits for its landing.
+    let fullscreen = WindowState::Fullscreen(FullscreenStateConfig {
+      maximized: false,
+      ..FullscreenStateConfig::default()
+    });
+    assert!(needs_native_restore(&fullscreen, false, false, false, true));
+    assert!(!needs_native_restore(&fullscreen, false, true, false, true));
   }
 }

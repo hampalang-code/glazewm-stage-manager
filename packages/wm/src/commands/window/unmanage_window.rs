@@ -24,6 +24,11 @@ pub fn unmanage_window(
 
   detach_container(window.clone().into())?;
 
+  // A window that left the tree can neither be entering the stage nor
+  // wait for a deferred restore anymore.
+  state.stage_manager.drop_entering(&[window.id()]);
+  state.stage_manager.forget_flight(window.id());
+
   // The stage manager's cards, minimize order and groups derive from the
   // windows in the tree, so its snapshot must be rebuilt even when the
   // window needs no redraw (e.g. a minimized window being closed).

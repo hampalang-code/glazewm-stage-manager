@@ -9,6 +9,7 @@ use crate::{
     workspace::focus_workspace,
   },
   models::WorkspaceTarget,
+  stage_manager::intent,
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -78,42 +79,49 @@ pub fn handle_window_focused(
     if focused_container == window.clone().into() {
       state.is_focus_synced = true;
       state.pending_sync.queue_workspace_to_reorder(workspace);
-      return Ok(());
-    }
+    } else {
+      info!("Window manually focused: {window}");
 
-    info!("Window manually focused: {window}");
+      // Handle focus events from windows on hidden workspaces. For
+      // example, if Discord is forcefully shown by the OS when it's on a
+      // hidden workspace, switch focus to Discord's workspace.
+      if window.display_state() == DisplayState::Hidden {
+        info!("Focusing off-screen window: {window}");
 
-    // Handle focus events from windows on hidden workspaces. For example,
-    // if Discord is forcefully shown by the OS when it's on a hidden
-    // workspace, switch focus to Discord's workspace.
-    if window.display_state() == DisplayState::Hidden {
-      info!("Focusing off-screen window: {window}");
+        focus_workspace(
+          WorkspaceTarget::Name(workspace.config().name),
+          state,
+          config,
+        )?;
+      }
 
-      focus_workspace(
-        WorkspaceTarget::Name(workspace.config().name),
+      // Update the WM's focus state.
+      set_focused_descendant(&window.clone().into(), None);
+
+      // Run window rules for focus events.
+      run_window_rules(
+        window.clone(),
+        &WindowRuleEvent::Focus,
         state,
         config,
       )?;
+
+      state.is_focus_synced = true;
+      state.pending_sync.queue_workspace_to_reorder(workspace);
+
+      // Broadcast the focus change event.
+      state.emit_event(WmEvent::FocusChanged {
+        focused_container: window.to_dto()?,
+      });
     }
 
-    // Update the WM's focus state.
-    set_focused_descendant(&window.clone().into(), None);
-
-    // Run window rules for focus events.
-    run_window_rules(
-      window.clone(),
-      &WindowRuleEvent::Focus,
-      state,
-      config,
-    )?;
-
-    state.is_focus_synced = true;
-    state.pending_sync.queue_workspace_to_reorder(workspace);
-
-    // Broadcast the focus change event.
-    state.emit_event(WmEvent::FocusChanged {
-      focused_container: window.to_dto()?,
-    });
+    // A window that just entered the stage becomes the stage: the other
+    // applications' visible windows of its workspace are minimized. The
+    // entering mark is consumed by this focus event, so focus changes
+    // between windows already on the stage never switch.
+    if !state.is_paused && state.stage_manager.take_entering(window.id()) {
+      intent::switch_stage_to_entering(state, &window, config)?;
+    }
   }
 
   Ok(())

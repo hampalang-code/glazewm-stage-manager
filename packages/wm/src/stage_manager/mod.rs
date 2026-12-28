@@ -1,3 +1,4 @@
+pub mod flight;
 pub mod groups;
 pub mod intent;
 pub mod layout;
@@ -20,13 +21,14 @@ use wm_common::{
 };
 #[cfg(target_os = "windows")]
 use wm_platform::stage_capture;
-use wm_platform::Point;
+use wm_platform::{Point, Rect};
 
 use crate::{
   models::{Monitor, RootContainer},
   stage_manager::{
+    flight::{FlightKind, FlightRequest},
     groups::AppGroups,
-    intent::StageIntent,
+    intent::{is_entering_window, StageIntent},
     snapshot::{build_snapshot, MinimizeOrder, StageSnapshot},
   },
   traits::{CommonGetters, WindowGetters},
@@ -73,6 +75,26 @@ pub struct StageManager {
   /// groups.
   switch_minimized: HashMap<Uuid, Instant>,
 
+  /// Windows that entered the stage and wait for a focus event to switch
+  /// the stage to them.
+  ///
+  /// A mark is consumed by the focus event of its window
+  /// ([`StageManager::take_entering`]) and dropped by
+  /// [`StageManager::sync`] once the window is not a visible tiling or
+  /// fullscreen window of a displayed workspace anymore (minimized,
+  /// hidden, unmanaged or on another workspace).
+  entering: HashSet<Uuid>,
+
+  /// Windows whose native restore is deferred until their flight from
+  /// the card lands, mapped to the landing time (`flight::land_due`).
+  in_flight: HashMap<Uuid, Instant>,
+
+  /// Flights into a card waiting to be sent to the strip threads.
+  ///
+  /// They are forwarded at the end of [`StageManager::sync`], after the
+  /// snapshot that creates the card, so a flight always finds its card.
+  pending_flights: Vec<(String, FlightRequest)>,
+
   /// Sender kept alive by the stage manager so the receiver never
   /// closes; cloned into every strip thread.
   intent_tx: UnboundedSender<StageIntent>,
@@ -101,11 +123,166 @@ impl StageManager {
       minimize_order: MinimizeOrder::new(),
       groups: AppGroups::new(),
       switch_minimized: HashMap::new(),
+      entering: HashSet::new(),
+      in_flight: HashMap::new(),
+      pending_flights: Vec::new(),
       intent_tx,
       intent_rx: Some(intent_rx),
       #[cfg(target_os = "windows")]
       runtime: None,
     }
+  }
+
+  /// Whether strips are running, i.e. the stage manager is enabled and
+  /// supported on this platform.
+  #[cfg_attr(not(target_os = "windows"), allow(clippy::unused_self))]
+  fn is_running(&self) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+      self.runtime.is_some()
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    false
+  }
+
+  /// Marks `window_id` as entering the stage: it just became visible on a
+  /// displayed workspace and switches the stage to itself when it
+  /// receives focus (`StageManager::take_entering`).
+  pub fn note_entering(&mut self, window_id: Uuid) {
+    self.entering.insert(window_id);
+  }
+
+  /// Consumes the entering mark of `window_id`, returning whether it had
+  /// one.
+  pub fn take_entering(&mut self, window_id: Uuid) -> bool {
+    self.entering.remove(&window_id)
+  }
+
+  /// Drops the entering marks of the given windows.
+  pub fn drop_entering(&mut self, window_ids: &[Uuid]) {
+    for window_id in window_ids {
+      self.entering.remove(window_id);
+    }
+  }
+
+  /// Reports a window's flight into its card: its frame `from_rect` (in
+  /// screen pixels) is where the flight starts.
+  ///
+  /// The flight is sent to the monitor's strip after the next
+  /// [`StageManager::sync`] forwarded the snapshot that creates the card.
+  pub fn fly_to_card(
+    &mut self,
+    device_name: &str,
+    window_id: Uuid,
+    from_rect: Rect,
+  ) {
+    if !self.is_running() {
+      return;
+    }
+
+    self.pending_flights.push((
+      device_name.to_string(),
+      FlightRequest {
+        window_id,
+        window_rect: from_rect,
+        kind: FlightKind::IntoCard,
+      },
+    ));
+  }
+
+  /// Reports a window's flight out of its card: its picture lands on
+  /// `to_rect` (in screen pixels).
+  ///
+  /// The flight is sent to the monitor's strip at once, before the next
+  /// snapshot removes the card it starts from.
+  pub fn fly_from_card(
+    &mut self,
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+    device_name: &str,
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+    window_id: Uuid,
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+    to_rect: Rect,
+  ) {
+    if !self.is_running() {
+      return;
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Some(runtime) = &self.runtime {
+      runtime.flight(
+        device_name,
+        FlightRequest {
+          window_id,
+          window_rect: to_rect,
+          kind: FlightKind::OutOfCard,
+        },
+      );
+    }
+  }
+
+  /// Defers the native restore of `window_id` until its flight out of its
+  /// card lands ([`flight::land_due`]), so the window appears at the end
+  /// of the flight instead of when its WM state changes.
+  pub fn defer_restore(&mut self, window_id: Uuid) {
+    if !self.is_running() {
+      return;
+    }
+
+    self
+      .in_flight
+      .insert(window_id, Instant::now() + flight::FLIGHT_DURATION);
+  }
+
+  /// Whether the native restore of `window_id` is deferred until its
+  /// flight lands.
+  pub fn is_in_flight(&self, window_id: Uuid) -> bool {
+    self.in_flight.contains_key(&window_id)
+  }
+
+  /// Forgets the deferred restore of a window that stopped wanting to be
+  /// visible (minimized again or unmanaged) before its flight landed.
+  pub fn forget_flight(&mut self, window_id: Uuid) {
+    self.in_flight.remove(&window_id);
+  }
+
+  /// Earliest landing time of a deferred restore, or `None` when no
+  /// restore is in flight.
+  pub fn next_landing(&self) -> Option<Instant> {
+    self.in_flight.values().copied().min()
+  }
+
+  /// Removes and returns the windows whose deferred restore is due at
+  /// `now`, earliest landing first.
+  pub fn take_due_landings(&mut self, now: Instant) -> Vec<Uuid> {
+    let mut due: Vec<(Uuid, Instant)> = self
+      .in_flight
+      .iter()
+      .filter(|(_, landing)| **landing <= now)
+      .map(|(window_id, landing)| (*window_id, *landing))
+      .collect();
+
+    due.sort_by_key(|(_, landing)| *landing);
+
+    let due: Vec<Uuid> =
+      due.into_iter().map(|(window_id, _)| window_id).collect();
+
+    for window_id in &due {
+      self.in_flight.remove(window_id);
+    }
+
+    due
+  }
+
+  /// Removes and returns every window whose deferred restore is still in
+  /// flight, regardless of its landing time.
+  pub fn take_all_in_flight(&mut self) -> Vec<Uuid> {
+    self
+      .in_flight
+      .drain()
+      .map(|(window_id, _)| window_id)
+      .collect()
   }
 
   /// Records that a window became minimized, making it the most recently
@@ -241,6 +418,10 @@ impl StageManager {
       if let Some(runtime) = self.runtime.take() {
         info!("Stopping stage manager strips because the config changed.");
         runtime.shutdown();
+        // Entering marks and unsent flights belong to the stopped strips;
+        // deferred restores still land (see `flight::land_due`).
+        self.entering.clear();
+        self.pending_flights.clear();
       }
 
       if !stage_manager.enabled {
@@ -270,8 +451,11 @@ impl StageManager {
 
   /// Prunes the minimize order of windows that are no longer minimized,
   /// prunes the app groups of applications without windows in the tree,
-  /// and feeds the strips with a snapshot of the container tree while
-  /// applying the strip reservations to the monitors.
+  /// drops entering marks of windows that are not visible tiling or
+  /// fullscreen windows of a displayed workspace anymore, and feeds the
+  /// strips with a snapshot of the container tree while applying the strip
+  /// reservations to the monitors. Flights into cards reported since the
+  /// last sync are forwarded after the snapshot that creates their cards.
   ///
   /// Call before any layout is computed (e.g. as the first statement of
   /// `platform_sync`) so the reservations affect the rects computed from
@@ -300,6 +484,22 @@ impl StageManager {
 
     self.minimize_order.prune(minimized_window_ids);
 
+    // An entering window's mark survives only while the window is still a
+    // visible tiling or fullscreen window of a displayed workspace; the
+    // stage manager being disabled or paused drops every mark.
+    if config.enabled {
+      let entering: HashSet<Uuid> = windows()
+        .filter(is_entering_window)
+        .map(|window| window.id())
+        .collect();
+
+      self
+        .entering
+        .retain(|window_id| entering.contains(window_id));
+    } else {
+      self.entering.clear();
+    }
+
     // A switch minimize that never happened must not protect the window's
     // application from detaching forever.
     let now = Instant::now();
@@ -319,17 +519,25 @@ impl StageManager {
       let order = &self.minimize_order;
 
       let Some(runtime) = &mut self.runtime else {
+        self.pending_flights.clear();
         return clear_reservations(root);
       };
 
       let snapshot = build_snapshot(root, order, &self.groups, config);
       runtime.update(&snapshot);
 
+      for (device_name, request) in self.pending_flights.drain(..) {
+        runtime.flight(&device_name, request);
+      }
+
       apply_reservations(root, &snapshot, config, runtime)
     }
 
     #[cfg(not(target_os = "windows"))]
-    clear_reservations(root)
+    {
+      self.pending_flights.clear();
+      clear_reservations(root)
+    }
   }
 
   /// Hides the strips while the WM is paused and shows them again on
@@ -651,14 +859,16 @@ pub fn reserved_width(
 
 #[cfg(test)]
 mod tests {
-  use std::time::Duration;
+  use std::time::{Duration, Instant};
 
   use uuid::Uuid;
   use wm_common::{StageManagerConfig, WindowState};
 
   use crate::{
     commands::container::attach_container,
-    models::{Monitor, NonTilingWindow, RootContainer, Workspace},
+    models::{
+      Monitor, NonTilingWindow, RootContainer, TilingWindow, Workspace,
+    },
     stage_manager::{
       reserved_width,
       snapshot::{build_snapshot, CardSnapshot, CardWindowSnapshot},
@@ -846,6 +1056,161 @@ mod tests {
           }],
         },
       ]
+    );
+  }
+
+  /// A window's entering mark is consumed by the first
+  /// `take_entering`; `sync` drops the marks of windows that are not
+  /// visible tiling or fullscreen windows of a displayed workspace
+  /// anymore (floating, minimized, on a stowed workspace or gone), and a
+  /// disabled config drops every mark.
+  #[test]
+  fn entering_marks_are_consumed_once_and_dropped_by_sync() {
+    let tiling = TilingWindow::mock()
+      .title("tiling".to_string())
+      .process_name("app-tiling".to_string())
+      .call();
+    let floating = NonTilingWindow::mock()
+      .title("floating".to_string())
+      .process_name("app-floating".to_string())
+      .call();
+    let minimized = TilingWindow::mock()
+      .title("minimized".to_string())
+      .process_name("app-minimized".to_string())
+      .call();
+    minimized.set_state(WindowState::Minimized);
+    let stowed = TilingWindow::mock()
+      .title("stowed".to_string())
+      .process_name("app-stowed".to_string())
+      .call();
+
+    let displayed = Workspace::mock()
+      .name("1".to_string())
+      .tiling_containers(vec![
+        tiling.clone().into(),
+        minimized.clone().into(),
+      ])
+      .non_tiling_windows(vec![floating.clone()])
+      .call();
+    let hidden = Workspace::mock()
+      .name("2".to_string())
+      .tiling_containers(vec![stowed.clone().into()])
+      .call();
+    let monitor =
+      Monitor::mock().workspaces(vec![displayed, hidden]).call();
+    let root = RootContainer::new();
+    attach_container(&monitor.clone().into(), &root.clone().into(), None)
+      .unwrap();
+
+    let config = enabled_config();
+    let mut state = StageManager::new();
+
+    let tiling_id = tiling.id();
+    state.note_entering(tiling_id);
+    state.note_entering(floating.id());
+    state.note_entering(minimized.id());
+    state.note_entering(stowed.id());
+    state.sync(&root, &config);
+
+    assert!(
+      state.take_entering(tiling_id),
+      "a tiling window of the displayed workspace keeps its mark"
+    );
+    assert!(
+      !state.take_entering(tiling_id),
+      "the mark is consumed by the first focus event"
+    );
+    assert!(
+      !state.take_entering(floating.id()),
+      "a floating window loses its mark"
+    );
+    assert!(
+      !state.take_entering(minimized.id()),
+      "a minimized window loses its mark"
+    );
+    assert!(
+      !state.take_entering(stowed.id()),
+      "a window of a hidden workspace loses its mark"
+    );
+
+    // A window minimized after its mark was set loses it on the next sync.
+    state.note_entering(tiling_id);
+    tiling.set_state(WindowState::Minimized);
+    state.sync(&root, &config);
+    assert!(!state.take_entering(tiling_id));
+
+    // A window that left the tree loses its mark.
+    let other = TilingWindow::mock()
+      .title("other".to_string())
+      .process_name("app-other".to_string())
+      .call();
+    let other_id = other.id();
+    let displayed = root
+      .monitors()
+      .pop()
+      .unwrap()
+      .displayed_workspace()
+      .unwrap();
+    attach_container(
+      &other.clone().into(),
+      &displayed.clone().into(),
+      None,
+    )
+    .unwrap();
+    state.note_entering(other_id);
+    crate::commands::container::detach_container(other.clone().into())
+      .unwrap();
+    state.sync(&root, &config);
+    assert!(!state.take_entering(other_id));
+
+    // A disabled stage manager drops every mark.
+    attach_container(&other.clone().into(), &displayed.into(), None)
+      .unwrap();
+    state.note_entering(other_id);
+    state.sync(&root, &StageManagerConfig::default());
+    assert!(!state.take_entering(other_id));
+
+    // `drop_entering` drops the marks of the given windows.
+    state.note_entering(other_id);
+    state.drop_entering(&[other_id]);
+    assert!(!state.take_entering(other_id));
+  }
+
+  /// `take_due_landings` returns only the deferred restores whose landing
+  /// time has come, earliest first by time, and removes them;
+  /// `forget_flight` cancels one.
+  #[test]
+  fn deferred_restores_land_when_due() {
+    let mut state = StageManager::new();
+    let now = Instant::now();
+    let (first, second, third) =
+      (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    state.in_flight.insert(first, now);
+    state
+      .in_flight
+      .insert(second, now + Duration::from_millis(50));
+    state
+      .in_flight
+      .insert(third, now + Duration::from_millis(100));
+
+    assert_eq!(state.next_landing(), Some(now));
+    assert!(state.is_in_flight(second));
+    assert_eq!(
+      state.take_due_landings(now + Duration::from_millis(60)),
+      vec![first, second]
+    );
+    assert!(!state.is_in_flight(first));
+    assert!(state.is_in_flight(third));
+    assert_eq!(
+      state.next_landing(),
+      Some(now + Duration::from_millis(100))
+    );
+
+    state.forget_flight(third);
+    assert_eq!(state.next_landing(), None);
+    assert_eq!(
+      state.take_due_landings(now + Duration::from_secs(1)),
+      Vec::<Uuid>::new()
     );
   }
 
