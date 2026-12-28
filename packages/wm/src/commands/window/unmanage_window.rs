@@ -24,6 +24,11 @@ pub fn unmanage_window(
 
   detach_container(window.clone().into())?;
 
+  // The stage manager's cards, minimize order and groups derive from the
+  // windows in the tree, so its snapshot must be rebuilt even when the
+  // window needs no redraw (e.g. a minimized window being closed).
+  state.pending_sync.queue_stage_sync();
+
   // After detaching the container, flatten any redundant split containers.
   // For example, in the layout V[1 H[2]] where container 1 is detached to
   // become V[H[2]], this will then need to be flattened to V[2].

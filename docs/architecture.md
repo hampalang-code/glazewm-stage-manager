@@ -294,10 +294,14 @@ StageIntent  ◄─────────────────────�
 
 - **WM thread.** `handle_window_minimized` records a window's minimize right after its
   state becomes `WindowState::Minimized`. `StageManager::sync` runs inside
-  `platform_sync`. It prunes the minimize order and the app groups, builds one snapshot
-  of the whole tree, applies the reservations, and forwards to each strip thread only the
-  monitors whose `MonitorStrip` changed (`PartialEq`), so an idle window manager produces
-  no work on the strip threads.
+  `platform_sync`, which only runs while `PendingSync` has changes. Events that change the
+  snapshot without a redraw or focus change therefore request one explicitly
+  (`PendingSync::queue_stage_sync`): a window leaving the tree (`unmanage_window`, e.g. a
+  minimized window closed from its card) and a title change (`handle_window_title_changed`,
+  the card's label). `sync` prunes the minimize order and the app groups, builds one
+  snapshot of the whole tree, applies the reservations, and forwards to each strip thread
+  only the monitors whose `MonitorStrip` changed (`PartialEq`), so an idle window manager
+  produces no work on the strip threads.
 - **Intents.** Every intent is applied on the WM thread by `intent::apply_intent`, which
   turns a `SwitchToCard` or `CloseWindows` into the commands planned by `commands_for`
   (each processed in order), and a `GroupCards` or `UngroupCard` into a change of the

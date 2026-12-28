@@ -30,6 +30,11 @@ pub struct PendingSync {
   /// Whether to jump the cursor to the focused container (if enabled in
   /// user config).
   needs_cursor_jump: bool,
+
+  /// Whether the stage manager's snapshot has to be rebuilt even though
+  /// no window needs a redraw or focus change: a window left the tree
+  /// (its card must go) or a title changed (a card's label follows it).
+  needs_stage_sync: bool,
 }
 
 impl PendingSync {
@@ -40,6 +45,7 @@ impl PendingSync {
       || self.needs_focused_effect_update
       || self.needs_all_effects_update
       || self.needs_cursor_jump
+      || self.needs_stage_sync
   }
 
   pub fn clear(&mut self) -> &mut Self {
@@ -49,6 +55,7 @@ impl PendingSync {
     self.needs_focused_effect_update = false;
     self.needs_all_effects_update = false;
     self.needs_cursor_jump = false;
+    self.needs_stage_sync = false;
     self
   }
 
@@ -116,6 +123,12 @@ impl PendingSync {
     self
   }
 
+  /// Requests a rebuild of the stage manager snapshot on the next sync.
+  pub fn queue_stage_sync(&mut self) -> &mut Self {
+    self.needs_stage_sync = true;
+    self
+  }
+
   pub fn needs_focus_update(&self) -> bool {
     self.needs_focus_update
   }
@@ -138,5 +151,25 @@ impl PendingSync {
 
   pub fn workspaces_to_reorder(&self) -> &Vec<Workspace> {
     &self.workspaces_to_reorder
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::PendingSync;
+
+  /// A requested stage manager sync alone counts as a pending change, so
+  /// `platform_sync` (which rebuilds the stage snapshot first) runs even
+  /// when nothing else is queued; `clear` consumes it.
+  #[test]
+  fn stage_sync_request_alone_is_a_pending_change() {
+    let mut pending = PendingSync::default();
+    assert!(!pending.has_changes());
+
+    pending.queue_stage_sync();
+    assert!(pending.has_changes());
+
+    pending.clear();
+    assert!(!pending.has_changes());
   }
 }
