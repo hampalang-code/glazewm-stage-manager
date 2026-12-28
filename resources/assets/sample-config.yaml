@@ -40,9 +40,8 @@ general:
   # - 'false': Only show windows from the currently shown workspaces.
   show_all_in_taskbar: false
 
-# Optional stage manager side strip. Stowed workspaces (workspaces that
-# aren't displayed on any monitor) are shown as piles, each stacking up
-# to 3 window pictures of its workspace.
+# Optional stage manager side strip. Shows the minimized windows of the
+# workspace currently displayed on each monitor as a strip of cards.
 # ** Exclusive to Windows 11 due to API limitations.
 # stage_manager:
 #   # Whether the stage manager strip is enabled.
@@ -52,16 +51,12 @@ general:
 #   # Allowed values: 'left', 'right'.
 #   side: 'left'
 #
-#   # Width of a pile card in logical pixels (between 64 and 1024).
+#   # Width of a card in logical pixels (between 64 and 1024).
 #   card_width: 176
 #
-#   # Maximum number of piles shown in the strip at once (between 1 and
-#   # 20). Defaults to as many piles as fit on the monitor.
+#   # Maximum number of cards shown in the strip at once (between 1 and
+#   # 20). Defaults to as many cards as fit on the monitor.
 #   # max_cards: 6
-#
-#   # Note: window pictures require `general.hide_method: 'cloak'`.
-#   # With 'hide' or 'place_in_corner', piles are shown without window
-#   # pictures.
 
 gaps:
   # Whether to scale the gaps with the DPI of the monitor.

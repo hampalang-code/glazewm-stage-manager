@@ -37,7 +37,7 @@ pub struct WmState {
 
   pub pending_sync: PendingSync,
 
-  /// State of the stage manager (e.g. workspace activation history).
+  /// State of the stage manager (e.g. window minimize order).
   pub stage_manager: StageManager,
 
   /// Name of the most recently focused workspace.

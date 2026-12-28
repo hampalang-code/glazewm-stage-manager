@@ -1,18 +1,18 @@
-/// Duration (in seconds) of the spring used when piles shift position.
+/// Duration (in seconds) of the spring used when cards shift position.
 pub const SHIFT_DURATION_SECS: f32 = 0.42;
 
-/// Damping ratio of the spring used when piles shift position.
+/// Damping ratio of the spring used when cards shift position.
 ///
-/// Slightly underdamped, giving piles a subtle overshoot of roughly
+/// Slightly underdamped, giving cards a subtle overshoot of roughly
 /// `e^(-pi * zeta / sqrt(1 - zeta^2))` ≈ 0.5% of the distance.
 pub const SHIFT_ZETA: f32 = 0.86;
 
-/// Duration (in seconds) of the spring used when piles appear or leave.
+/// Duration (in seconds) of the spring used when cards appear or leave.
 pub const APPEAR_DURATION_SECS: f32 = 0.3;
 
-/// Damping ratio of the spring used when piles appear or leave.
+/// Damping ratio of the spring used when cards appear or leave.
 ///
-/// Critically damped, so appearing and leaving piles never overshoot
+/// Critically damped, so appearing and leaving cards never overshoot
 /// their target.
 pub const APPEAR_ZETA: f32 = 1.0;
 

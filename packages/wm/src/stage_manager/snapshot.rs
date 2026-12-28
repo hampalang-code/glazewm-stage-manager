@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use uuid::Uuid;
-use wm_common::StageManagerConfig;
+use wm_common::{StageManagerConfig, WindowState};
 use wm_platform::{Rect, WindowId};
 
 use crate::{
@@ -9,46 +9,46 @@ use crate::{
   traits::{CommonGetters, WindowGetters},
 };
 
-/// Activation history of workspaces.
+/// Minimize order of windows.
 ///
-/// Ordered from most to least recently activated; the front of the list
-/// is the most recently activated workspace.
+/// Ordered from most to least recently minimized; the front of the list
+/// is the most recently minimized window.
 #[derive(Debug, Default)]
-pub struct ActivationHistory {
-  workspace_ids: Vec<Uuid>,
+pub struct MinimizeOrder {
+  window_ids: Vec<Uuid>,
 }
 
-impl ActivationHistory {
-  /// Creates an empty activation history.
+impl MinimizeOrder {
+  /// Creates an empty minimize order.
   pub fn new() -> Self {
     Self {
-      workspace_ids: Vec::new(),
+      window_ids: Vec::new(),
     }
   }
 
-  /// Records a workspace activation, making it the most recently
-  /// activated workspace.
-  pub fn record(&mut self, workspace_id: Uuid) {
-    self.workspace_ids.retain(|id| *id != workspace_id);
-    self.workspace_ids.insert(0, workspace_id);
+  /// Records a window minimize, making it the most recently minimized
+  /// window.
+  pub fn record(&mut self, window_id: Uuid) {
+    self.window_ids.retain(|id| *id != window_id);
+    self.window_ids.insert(0, window_id);
   }
 
-  /// Forgets workspaces that are not in `live_workspace_ids`, so the
-  /// history does not grow forever as workspaces are destroyed.
+  /// Forgets windows that are not in `live_window_ids`, so the order does
+  /// not grow forever as windows are restored or destroyed.
   pub fn prune(
     &mut self,
-    live_workspace_ids: impl IntoIterator<Item = Uuid>,
+    live_window_ids: impl IntoIterator<Item = Uuid>,
   ) {
-    let live: HashSet<Uuid> = live_workspace_ids.into_iter().collect();
+    let live: HashSet<Uuid> = live_window_ids.into_iter().collect();
 
-    self.workspace_ids.retain(|id| live.contains(id));
+    self.window_ids.retain(|id| live.contains(id));
   }
 
-  /// Position of the workspace in the activation history.
+  /// Position of the window in the minimize order.
   ///
-  /// Returns `None` if the workspace has never been activated.
-  fn position_of(&self, workspace_id: Uuid) -> Option<usize> {
-    self.workspace_ids.iter().position(|id| *id == workspace_id)
+  /// Returns `None` if the window has never been recorded.
+  fn position_of(&self, window_id: Uuid) -> Option<usize> {
+    self.window_ids.iter().position(|id| *id == window_id)
   }
 }
 
@@ -80,50 +80,38 @@ pub struct MonitorStrip {
   /// displayed workspace has a fullscreen window.
   pub is_visible: bool,
 
-  /// Stowed workspaces that can be activated on this monitor, ordered
-  /// from most to least recently activated.
-  pub piles: Vec<PileSnapshot>,
+  /// Minimized windows of the displayed workspace, most recently
+  /// minimized first.
+  pub cards: Vec<CardSnapshot>,
+
+  /// Non-minimized windows of the displayed workspace, in focus order,
+  /// whose capture sessions keep their stills warm.
+  pub live_windows: Vec<LiveWindowSnapshot>,
 }
 
-/// Snapshot of a stowed workspace (i.e. a pile).
+/// Snapshot of a minimized window shown as a card in the strip.
 #[derive(Clone, Debug, PartialEq)]
-pub struct PileSnapshot {
-  /// ID of the stowed workspace.
-  pub workspace_id: Uuid,
-
-  /// Name of the stowed workspace, used to focus it via
-  /// `StageIntent::FocusWorkspace`.
-  pub workspace_name: String,
-
-  /// User-facing label of the pile. Uses the workspace's display name if
-  /// set and non-empty, otherwise its name.
-  pub label: String,
-
-  /// Up to 3 window pictures of the workspace, ordered from most to
-  /// least recently focused.
-  pub layers: Vec<LayerSnapshot>,
-
-  /// Number of non-minimized windows of the workspace that are not shown
-  /// as layers.
-  pub hidden_window_count: u32,
-}
-
-/// Snapshot of a window shown as a layer of a pile.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LayerSnapshot {
-  /// ID of the window's container in the WM tree, used to close it via
-  /// `StageIntent::CloseWindow`.
+pub struct CardSnapshot {
+  /// ID of the window's container in the WM tree, used to restore or
+  /// close it via a [`StageIntent`](crate::stage_manager::intent::StageIntent).
   pub window_id: Uuid,
 
-  /// Native window handle ID, used by the presenter to capture a window
-  /// picture.
+  /// Native window handle ID.
   pub native_window_id: WindowId,
 
-  /// Cached title of the window.
+  /// Cached title of the window, shown as the card's label.
   pub title: String,
+}
 
-  /// Cached process name of the window.
-  pub process_name: String,
+/// Snapshot of a non-minimized window of the displayed workspace.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveWindowSnapshot {
+  /// ID of the window's container in the WM tree.
+  pub window_id: Uuid,
+
+  /// Native window handle ID, used by the runtime to start a live
+  /// capture session.
+  pub native_window_id: WindowId,
 }
 
 /// Builds a snapshot of the stage manager strips for all monitors.
@@ -131,7 +119,7 @@ pub struct LayerSnapshot {
 /// Returns a snapshot without monitors if the stage manager is disabled.
 pub fn build_snapshot(
   root: &RootContainer,
-  history: &ActivationHistory,
+  order: &MinimizeOrder,
   config: &StageManagerConfig,
 ) -> StageSnapshot {
   if !config.enabled {
@@ -143,123 +131,64 @@ pub fn build_snapshot(
   let monitors = root
     .monitors()
     .iter()
-    .map(|monitor| {
-      let native_properties = monitor.native_properties();
-
-      MonitorStrip {
-        device_name: native_properties.device_name.clone(),
-        bounds: native_properties.bounds.clone(),
-        working_area: native_properties.working_area.clone(),
-        scale_factor: native_properties.scale_factor,
-        is_visible: is_strip_visible(monitor),
-        piles: piles_for_monitor(root, monitor, history),
-      }
-    })
+    .map(|monitor| monitor_strip(monitor, order))
     .collect();
 
   StageSnapshot { monitors }
 }
 
-/// Whether the strip of the given monitor should be visible.
-///
-/// The strip is hidden while any window of the monitor's displayed
-/// workspace is fullscreen (this covers both maximized and true
-/// fullscreen windows).
-fn is_strip_visible(monitor: &crate::models::Monitor) -> bool {
-  let Some(workspace) = monitor.displayed_workspace() else {
-    return true;
-  };
-
-  !windows_of(&workspace).iter().any(|window| {
-    matches!(window.state(), wm_common::WindowState::Fullscreen(_))
-  })
-}
-
-/// Stowed workspaces that can be activated on the given monitor, ordered
-/// from most to least recently activated.
-///
-/// A pile exists for every workspace that is not displayed, has at least
-/// one window, and can be activated on this monitor (i.e. its
-/// `bind_to_monitor` config is unset or matches this monitor's index).
-/// Workspaces never activated come after activated ones, keeping their
-/// attach order.
-fn piles_for_monitor(
-  root: &RootContainer,
+/// Builds the snapshot of a single monitor's strip from the windows of
+/// the monitor's displayed workspace.
+fn monitor_strip(
   monitor: &crate::models::Monitor,
-  history: &ActivationHistory,
-) -> Vec<PileSnapshot> {
-  let monitor_index = monitor.index();
+  order: &MinimizeOrder,
+) -> MonitorStrip {
+  let native_properties = monitor.native_properties();
 
-  let stowed_workspaces: Vec<_> = root
-    .descendants()
-    .filter_map(|container| container.as_workspace().cloned())
-    .filter(|workspace| {
-      !workspace.is_displayed()
-        && !windows_of(workspace).is_empty()
-        && workspace
-          .config()
-          .bind_to_monitor
-          .is_none_or(|index| index as usize == monitor_index)
-    })
-    .collect();
+  let windows = monitor
+    .displayed_workspace()
+    .map_or_default(|workspace| windows_of(&workspace));
 
-  let mut stowed_workspaces = stowed_workspaces;
-  stowed_workspaces.sort_by_key(|workspace| {
-    history.position_of(workspace.id()).unwrap_or(usize::MAX)
-  });
-
-  stowed_workspaces.iter().map(pile_snapshot).collect()
-}
-
-/// Snapshot of a single stowed workspace.
-fn pile_snapshot(workspace: &crate::models::Workspace) -> PileSnapshot {
-  let config = workspace.config();
-
-  let non_minimized: Vec<_> = windows_of(workspace)
-    .into_iter()
-    .filter(|window| window.state() != wm_common::WindowState::Minimized)
-    .collect();
-
-  // At most 3 windows are shown as layers. If every window is minimized,
-  // the single layer is the first window in focus order.
-  let layers: Vec<_> = if non_minimized.is_empty() {
-    windows_of(workspace).into_iter().take(1).collect()
-  } else {
-    non_minimized.iter().take(3).cloned().collect()
-  };
-
-  let hidden_window_count =
-    u32::try_from(non_minimized.len().saturating_sub(layers.len()))
-      .unwrap_or(0);
-
-  let layers = layers
+  let is_visible = !windows
     .iter()
-    .map(|window| LayerSnapshot {
+    .any(|window| matches!(window.state(), WindowState::Fullscreen(_)));
+
+  let live_windows = windows
+    .iter()
+    .filter(|window| window.state() != WindowState::Minimized)
+    .map(|window| LiveWindowSnapshot {
       window_id: window.id(),
       native_window_id: window.native().id(),
-      title: window.native_properties().title.clone(),
-      process_name: window.native_properties().process_name.clone(),
     })
     .collect();
 
-  PileSnapshot {
-    workspace_id: workspace.id(),
-    workspace_name: config.name.clone(),
-    label: pile_label(&config.name, config.display_name.as_deref()),
-    layers,
-    hidden_window_count,
-  }
-}
+  let mut minimized: Vec<_> = windows
+    .iter()
+    .filter(|window| window.state() == WindowState::Minimized)
+    .collect();
 
-/// User-facing label of a pile.
-///
-/// Uses the display name if it is set and non-empty, otherwise the
-/// workspace name.
-fn pile_label(workspace_name: &str, display_name: Option<&str>) -> String {
-  display_name
-    .filter(|display_name| !display_name.is_empty())
-    .unwrap_or(workspace_name)
-    .to_string()
+  minimized.sort_by_key(|window| {
+    order.position_of(window.id()).unwrap_or(usize::MAX)
+  });
+
+  let cards = minimized
+    .into_iter()
+    .map(|window| CardSnapshot {
+      window_id: window.id(),
+      native_window_id: window.native().id(),
+      title: window.native_properties().title,
+    })
+    .collect();
+
+  MonitorStrip {
+    device_name: native_properties.device_name,
+    bounds: native_properties.bounds,
+    working_area: native_properties.working_area,
+    scale_factor: native_properties.scale_factor,
+    is_visible,
+    cards,
+    live_windows,
+  }
 }
 
 /// Windows of the given workspace in focus order (most recently focused
@@ -280,9 +209,9 @@ mod tests {
   };
   use wm_platform::Rect;
 
-  use super::{build_snapshot, ActivationHistory};
+  use super::{build_snapshot, MinimizeOrder};
   use crate::{
-    commands::container::{attach_container, set_focused_descendant},
+    commands::container::attach_container,
     models::{
       Monitor, NonTilingWindow, RootContainer, TilingWindow, Workspace,
     },
@@ -307,13 +236,26 @@ mod tests {
     root
   }
 
+  /// Creates a minimized non-tiling window with the given title.
+  fn minimized_window(title: &str) -> NonTilingWindow {
+    NonTilingWindow::mock()
+      .title(title.to_string())
+      .state(WindowState::Minimized)
+      .call()
+  }
+
+  /// Titles of the cards of a monitor strip, in snapshot order.
+  fn card_titles(strip: &super::MonitorStrip) -> Vec<String> {
+    strip.cards.iter().map(|card| card.title.clone()).collect()
+  }
+
   #[test]
   fn disabled_config_yields_empty_snapshot() {
     let root = RootContainer::new();
-    let history = ActivationHistory::new();
+    let order = MinimizeOrder::new();
     let config = StageManagerConfig::default();
 
-    let snapshot = build_snapshot(&root, &history, &config);
+    let snapshot = build_snapshot(&root, &order, &config);
 
     assert!(
       snapshot.monitors.is_empty(),
@@ -322,30 +264,24 @@ mod tests {
   }
 
   /// Snapshots of an unchanged tree are equal, so the strip thread can
-  /// use snapshot equality to skip redraws. Changing a pile window's
-  /// title makes the next snapshot differ.
+  /// use snapshot equality to skip redraws. Changing a card window's title
+  /// makes the next snapshot differ.
   #[test]
-  fn snapshots_are_equal_until_a_pile_window_title_changes() {
-    let window = TilingWindow::mock().title("w1".to_string()).call();
+  fn snapshots_are_equal_until_a_card_window_title_changes() {
+    let window = minimized_window("w1");
     let window_handle = window.clone();
 
     let displayed = Workspace::mock()
       .name("1".to_string())
-      .tiling_containers(vec![TilingWindow::mock().call().into()])
+      .non_tiling_windows(vec![window])
       .call();
-    let stowed = Workspace::mock()
-      .name("2".to_string())
-      .tiling_containers(vec![window.into()])
-      .call();
-
-    let monitor =
-      Monitor::mock().workspaces(vec![displayed, stowed]).call();
+    let monitor = Monitor::mock().workspaces(vec![displayed]).call();
     let root = root_with_monitor(&monitor);
 
-    let history = ActivationHistory::new();
+    let order = MinimizeOrder::new();
 
-    let first = build_snapshot(&root, &history, &enabled_config());
-    let second = build_snapshot(&root, &history, &enabled_config());
+    let first = build_snapshot(&root, &order, &enabled_config());
+    let second = build_snapshot(&root, &order, &enabled_config());
 
     assert_eq!(first, second);
 
@@ -353,7 +289,7 @@ mod tests {
       properties.title = "Changed".to_string();
     });
 
-    let third = build_snapshot(&root, &history, &enabled_config());
+    let third = build_snapshot(&root, &order, &enabled_config());
 
     assert_ne!(third, second);
   }
@@ -368,9 +304,9 @@ mod tests {
       .call();
 
     let root = root_with_monitor(&monitor);
-    let history = ActivationHistory::new();
+    let order = MinimizeOrder::new();
 
-    let snapshot = build_snapshot(&root, &history, &enabled_config());
+    let snapshot = build_snapshot(&root, &order, &enabled_config());
 
     let strip = &snapshot.monitors[0];
     assert_eq!(strip.device_name, "DISPLAY1");
@@ -379,20 +315,38 @@ mod tests {
     assert_eq!(strip.scale_factor, 1.5);
     assert!(strip.is_visible);
     assert!(
-      strip.piles.is_empty(),
-      "expected no piles on a monitor without stowed workspaces"
+      strip.cards.is_empty(),
+      "expected no cards on a monitor without windows"
+    );
+    assert!(
+      strip.live_windows.is_empty(),
+      "expected no live windows on a monitor without windows"
     );
   }
 
+  /// Cards are the minimized windows of the displayed workspace, whether
+  /// tiling or non-tiling. Minimized windows of a stowed workspace are
+  /// excluded, and non-minimized windows become live windows instead.
   #[test]
-  fn stowed_workspace_with_window_becomes_a_pile() {
+  fn cards_are_minimized_windows_of_displayed_workspace_only() {
+    let live = TilingWindow::mock().title("live".to_string()).call();
+    let minimized_tiling =
+      TilingWindow::mock().title("tiling".to_string()).call();
+    minimized_tiling.set_state(WindowState::Minimized);
+    let minimized_floating = minimized_window("floating");
+
     let displayed = Workspace::mock()
       .name("1".to_string())
-      .tiling_containers(vec![TilingWindow::mock().call().into()])
+      .tiling_containers(vec![
+        live.clone().into(),
+        minimized_tiling.clone().into(),
+      ])
+      .non_tiling_windows(vec![minimized_floating.clone()])
       .call();
+    let stowed_minimized = minimized_window("stowed");
     let stowed = Workspace::mock()
       .name("2".to_string())
-      .tiling_containers(vec![TilingWindow::mock().call().into()])
+      .non_tiling_windows(vec![stowed_minimized])
       .call();
 
     let monitor =
@@ -400,371 +354,243 @@ mod tests {
     let root = root_with_monitor(&monitor);
 
     let snapshot =
-      build_snapshot(&root, &ActivationHistory::new(), &enabled_config());
+      build_snapshot(&root, &MinimizeOrder::new(), &enabled_config());
 
-    let piles = &snapshot.monitors[0].piles;
-    assert_eq!(piles.len(), 1);
-    assert_eq!(piles[0].workspace_name, "2");
-    assert_eq!(piles[0].label, "2");
+    let strip = &snapshot.monitors[0];
+    assert_eq!(card_titles(strip), vec!["tiling", "floating"]);
+
+    let card_ids: Vec<uuid::Uuid> =
+      strip.cards.iter().map(|card| card.window_id).collect();
+    assert_eq!(
+      card_ids,
+      vec![minimized_tiling.id(), minimized_floating.id()]
+    );
+
+    let live_ids: Vec<uuid::Uuid> = strip
+      .live_windows
+      .iter()
+      .map(|window| window.window_id)
+      .collect();
+    assert_eq!(live_ids, vec![live.id()]);
+  }
+
+  /// Cards follow the minimize order (most recently minimized first);
+  /// windows never recorded come after recorded ones in focus order.
+  /// Recording a window again moves it back to the front.
+  #[test]
+  fn cards_follow_minimize_order_then_focus_order() {
+    let windows: Vec<NonTilingWindow> = ["w1", "w2", "w3", "w4"]
+      .iter()
+      .map(|title| minimized_window(title))
+      .collect();
+
+    let displayed = Workspace::mock()
+      .name("1".to_string())
+      .non_tiling_windows(windows.clone())
+      .call();
+    let monitor = Monitor::mock().workspaces(vec![displayed]).call();
+    let root = root_with_monitor(&monitor);
+
+    let mut order = MinimizeOrder::new();
+    order.record(windows[2].id());
+    order.record(windows[1].id());
+    order.record(windows[2].id());
+
+    let snapshot = build_snapshot(&root, &order, &enabled_config());
+
+    // w3 was minimized most recently, then w2; w1 and w4 were never
+    // recorded and keep their focus (attach) order after them.
+    assert_eq!(
+      card_titles(&snapshot.monitors[0]),
+      vec!["w3", "w2", "w1", "w4"]
+    );
   }
 
   #[test]
-  fn empty_stowed_workspace_is_not_a_pile() {
+  fn minimize_order_prune_drops_windows_not_listed() {
+    let w1 = minimized_window("w1");
+    let w2 = minimized_window("w2");
+
     let displayed = Workspace::mock()
       .name("1".to_string())
-      .tiling_containers(vec![TilingWindow::mock().call().into()])
+      .non_tiling_windows(vec![w1.clone(), w2.clone()])
       .call();
-    let stowed = Workspace::mock().name("2".to_string()).call();
+    let monitor = Monitor::mock().workspaces(vec![displayed]).call();
+    let root = root_with_monitor(&monitor);
+
+    let mut order = MinimizeOrder::new();
+    order.record(w1.id());
+    order.record(w2.id());
+    order.prune([w1.id()]);
+
+    let snapshot = build_snapshot(&root, &order, &enabled_config());
+
+    // Only w1 remains recorded, so it comes before the now-unrecorded
+    // w2 despite w2 having been recorded more recently.
+    assert_eq!(card_titles(&snapshot.monitors[0]), vec!["w1", "w2"]);
+  }
+
+  /// Live windows are the non-minimized windows of the displayed
+  /// workspace in focus order; minimized and stowed windows are excluded.
+  #[test]
+  fn live_windows_are_non_minimized_windows_of_displayed_workspace() {
+    let tiling = TilingWindow::mock().title("tiling".to_string()).call();
+    let minimized = minimized_window("minimized");
+    let floating =
+      NonTilingWindow::mock().title("floating".to_string()).call();
+
+    let displayed = Workspace::mock()
+      .name("1".to_string())
+      .tiling_containers(vec![tiling.clone().into()])
+      .non_tiling_windows(vec![minimized, floating.clone()])
+      .call();
+    let stowed_window =
+      TilingWindow::mock().title("stowed".to_string()).call();
+    let stowed = Workspace::mock()
+      .name("2".to_string())
+      .tiling_containers(vec![stowed_window.into()])
+      .call();
 
     let monitor =
       Monitor::mock().workspaces(vec![displayed, stowed]).call();
     let root = root_with_monitor(&monitor);
 
     let snapshot =
-      build_snapshot(&root, &ActivationHistory::new(), &enabled_config());
+      build_snapshot(&root, &MinimizeOrder::new(), &enabled_config());
 
-    assert!(
-      snapshot.monitors[0].piles.is_empty(),
-      "expected no pile for an empty stowed workspace"
-    );
+    let strip = &snapshot.monitors[0];
+    let live_ids: Vec<uuid::Uuid> = strip
+      .live_windows
+      .iter()
+      .map(|window| window.window_id)
+      .collect();
+
+    assert_eq!(live_ids, vec![tiling.id(), floating.id()]);
+    assert_eq!(card_titles(strip), vec!["minimized"]);
   }
 
   #[test]
   fn fullscreen_window_on_displayed_workspace_hides_strip() {
-    let displayed = Workspace::mock()
-      .name("1".to_string())
-      .non_tiling_windows(vec![NonTilingWindow::mock()
-        .state(WindowState::Fullscreen(FullscreenStateConfig::default()))
-        .call()])
-      .call();
-    let stowed = Workspace::mock()
-      .name("2".to_string())
-      .tiling_containers(vec![TilingWindow::mock().call().into()])
+    let fullscreen = NonTilingWindow::mock()
+      .state(WindowState::Fullscreen(FullscreenStateConfig::default()))
       .call();
 
-    let monitor =
-      Monitor::mock().workspaces(vec![displayed, stowed]).call();
+    let displayed = Workspace::mock()
+      .name("1".to_string())
+      .non_tiling_windows(vec![fullscreen, minimized_window("w1")])
+      .call();
+
+    let monitor = Monitor::mock().workspaces(vec![displayed]).call();
     let root = root_with_monitor(&monitor);
 
     let snapshot =
-      build_snapshot(&root, &ActivationHistory::new(), &enabled_config());
+      build_snapshot(&root, &MinimizeOrder::new(), &enabled_config());
 
     let strip = &snapshot.monitors[0];
     assert!(!strip.is_visible);
-    assert_eq!(strip.piles.len(), 1);
+    assert_eq!(strip.cards.len(), 1);
   }
 
+  /// A fullscreen window in a stowed workspace does not hide the strip,
+  /// and that workspace's minimized windows are not cards.
   #[test]
-  fn workspace_bound_to_monitor_shows_only_on_that_monitor() {
-    let displayed_on_first = Workspace::mock()
-      .name("1".to_string())
-      .tiling_containers(vec![TilingWindow::mock().call().into()])
-      .call();
-    let displayed_on_second = Workspace::mock()
-      .name("2".to_string())
-      .tiling_containers(vec![TilingWindow::mock().call().into()])
-      .call();
-    let bound_to_second = Workspace::mock()
-      .name("3".to_string())
-      .bind_to_monitor(1u32)
-      .tiling_containers(vec![TilingWindow::mock().call().into()])
-      .call();
-
-    let first_monitor =
-      Monitor::mock().workspaces(vec![displayed_on_first]).call();
-    let second_monitor = Monitor::mock()
-      .workspaces(vec![displayed_on_second, bound_to_second])
-      .call();
-
-    let root = RootContainer::new();
-    attach_container(
-      &first_monitor.clone().into(),
-      &root.clone().into(),
-      None,
-    )
-    .unwrap();
-    attach_container(
-      &second_monitor.clone().into(),
-      &root.clone().into(),
-      None,
-    )
-    .unwrap();
-
-    let snapshot =
-      build_snapshot(&root, &ActivationHistory::new(), &enabled_config());
-
-    // `bind_to_monitor: 1` is only activatable on the second monitor
-    // (index 1).
-    assert!(
-      snapshot.monitors[0].piles.is_empty(),
-      "expected no pile on the unbound monitor"
-    );
-    assert_eq!(snapshot.monitors[1].piles.len(), 1);
-    assert_eq!(snapshot.monitors[1].piles[0].workspace_name, "3");
-  }
-
-  #[test]
-  fn unbound_stowed_workspace_appears_on_every_monitor() {
-    let displayed_on_first = Workspace::mock()
-      .name("1".to_string())
-      .tiling_containers(vec![TilingWindow::mock().call().into()])
-      .call();
-    let displayed_on_second = Workspace::mock()
-      .name("2".to_string())
-      .tiling_containers(vec![TilingWindow::mock().call().into()])
-      .call();
-    let stowed_on_second = Workspace::mock()
-      .name("3".to_string())
-      .tiling_containers(vec![TilingWindow::mock().call().into()])
-      .call();
-
-    let first_monitor =
-      Monitor::mock().workspaces(vec![displayed_on_first]).call();
-    let second_monitor = Monitor::mock()
-      .workspaces(vec![displayed_on_second, stowed_on_second])
-      .call();
-
-    let root = RootContainer::new();
-    attach_container(
-      &first_monitor.clone().into(),
-      &root.clone().into(),
-      None,
-    )
-    .unwrap();
-    attach_container(
-      &second_monitor.clone().into(),
-      &root.clone().into(),
-      None,
-    )
-    .unwrap();
-
-    let snapshot =
-      build_snapshot(&root, &ActivationHistory::new(), &enabled_config());
-
-    // Unbound workspaces can be activated on any monitor, so the stowed
-    // workspace shows up in both strips.
-    assert_eq!(snapshot.monitors[0].piles[0].workspace_name, "3");
-    assert_eq!(snapshot.monitors[1].piles[0].workspace_name, "3");
-  }
-
-  #[test]
-  fn pile_order_follows_activation_history() {
+  fn fullscreen_and_minimized_windows_in_stowed_workspace_are_ignored() {
     let displayed = Workspace::mock()
-      .name("0".to_string())
-      .tiling_containers(vec![TilingWindow::mock().call().into()])
-      .call();
-    let stowed1 = Workspace::mock()
       .name("1".to_string())
       .tiling_containers(vec![TilingWindow::mock().call().into()])
       .call();
-    let stowed2 = Workspace::mock()
-      .name("2".to_string())
-      .tiling_containers(vec![TilingWindow::mock().call().into()])
+
+    let fullscreen = NonTilingWindow::mock()
+      .state(WindowState::Fullscreen(FullscreenStateConfig::default()))
       .call();
-    let stowed3 = Workspace::mock()
-      .name("3".to_string())
-      .tiling_containers(vec![TilingWindow::mock().call().into()])
-      .call();
-
-    let id2 = stowed2.id();
-    let id3 = stowed3.id();
-
-    // Workspace "3" activated first, then "2"; "1" never activated.
-    let mut history = ActivationHistory::new();
-    history.record(id3);
-    history.record(id2);
-
-    let monitor = Monitor::mock()
-      .workspaces(vec![displayed, stowed1, stowed2, stowed3])
-      .call();
-    let root = root_with_monitor(&monitor);
-
-    let snapshot = build_snapshot(&root, &history, &enabled_config());
-
-    let pile_names: Vec<String> = snapshot.monitors[0]
-      .piles
-      .iter()
-      .map(|pile| pile.workspace_name.clone())
-      .collect();
-
-    // Most recently activated first, then never-activated workspaces in
-    // attach order.
-    assert_eq!(
-      pile_names,
-      vec!["2".to_string(), "3".to_string(), "1".to_string()]
-    );
-  }
-
-  #[test]
-  fn pile_layers_are_three_most_recent_windows() {
-    let window1 = TilingWindow::mock().title("w1".to_string()).call();
-    let window2 = TilingWindow::mock().title("w2".to_string()).call();
-    let window3 = TilingWindow::mock().title("w3".to_string()).call();
-    let window4 = TilingWindow::mock().title("w4".to_string()).call();
-
     let stowed = Workspace::mock()
-      .name("1".to_string())
-      .tiling_containers(vec![
-        window1.into(),
-        window2.clone().into(),
-        window3.into(),
-        window4.into(),
-      ])
+      .name("2".to_string())
+      .non_tiling_windows(vec![fullscreen, minimized_window("w2")])
       .call();
-
-    // Focus `w2` so it is the most recently focused window of the
-    // workspace.
-    set_focused_descendant(&window2.into(), None);
-
-    // The displayed workspace must exist so the other workspace is
-    // stowed.
-    let displayed = Workspace::mock().name("0".to_string()).call();
 
     let monitor =
       Monitor::mock().workspaces(vec![displayed, stowed]).call();
     let root = root_with_monitor(&monitor);
 
     let snapshot =
-      build_snapshot(&root, &ActivationHistory::new(), &enabled_config());
+      build_snapshot(&root, &MinimizeOrder::new(), &enabled_config());
 
-    let pile = &snapshot.monitors[0].piles[0];
-    let layer_titles: Vec<String> = pile
-      .layers
-      .iter()
-      .map(|layer| layer.title.clone())
-      .collect();
+    let strip = &snapshot.monitors[0];
+    assert!(strip.is_visible);
+    assert_eq!(strip.cards.len(), 0);
+  }
 
-    // Focus order first: `w2`, then the rest in focus order, up to 3.
-    assert_eq!(
-      layer_titles,
-      vec!["w2".to_string(), "w1".to_string(), "w3".to_string()]
-    );
-    assert_eq!(pile.hidden_window_count, 1);
+  /// Each monitor's strip only shows cards of the workspace displayed on
+  /// that monitor.
+  #[test]
+  fn each_monitor_shows_only_its_displayed_workspace() {
+    let first_workspace = Workspace::mock()
+      .name("1".to_string())
+      .non_tiling_windows(vec![minimized_window("first")])
+      .call();
+    let second_workspace = Workspace::mock()
+      .name("2".to_string())
+      .non_tiling_windows(vec![minimized_window("second")])
+      .call();
+
+    let first_monitor =
+      Monitor::mock().workspaces(vec![first_workspace]).call();
+    let second_monitor =
+      Monitor::mock().workspaces(vec![second_workspace]).call();
+
+    let root = RootContainer::new();
+    attach_container(
+      &first_monitor.clone().into(),
+      &root.clone().into(),
+      None,
+    )
+    .unwrap();
+    attach_container(
+      &second_monitor.clone().into(),
+      &root.clone().into(),
+      None,
+    )
+    .unwrap();
+
+    let snapshot =
+      build_snapshot(&root, &MinimizeOrder::new(), &enabled_config());
+
+    assert_eq!(card_titles(&snapshot.monitors[0]), vec!["first"]);
+    assert_eq!(card_titles(&snapshot.monitors[1]), vec!["second"]);
   }
 
   #[test]
-  fn minimized_windows_are_not_pile_layers() {
-    let window1 = TilingWindow::mock().title("w1".to_string()).call();
-    let window2 = TilingWindow::mock().title("w2".to_string()).call();
+  fn cards_and_live_windows_carry_window_metadata() {
     let minimized = NonTilingWindow::mock()
-      .title("w3".to_string())
-      .state(WindowState::Minimized)
-      .call();
-
-    let stowed = Workspace::mock()
-      .name("1".to_string())
-      .tiling_containers(vec![window1.into(), window2.into()])
-      .non_tiling_windows(vec![minimized])
-      .call();
-
-    let displayed = Workspace::mock().name("0".to_string()).call();
-
-    let monitor =
-      Monitor::mock().workspaces(vec![displayed, stowed]).call();
-    let root = root_with_monitor(&monitor);
-
-    let snapshot =
-      build_snapshot(&root, &ActivationHistory::new(), &enabled_config());
-
-    let pile = &snapshot.monitors[0].piles[0];
-    let layer_titles: Vec<String> = pile
-      .layers
-      .iter()
-      .map(|layer| layer.title.clone())
-      .collect();
-
-    // The minimized window is neither a layer nor counted as hidden.
-    assert_eq!(layer_titles, vec!["w1".to_string(), "w2".to_string()]);
-    assert_eq!(pile.hidden_window_count, 0);
-  }
-
-  #[test]
-  fn all_minimized_pile_shows_first_focused_window() {
-    let minimized1 = NonTilingWindow::mock()
-      .title("w1".to_string())
-      .state(WindowState::Minimized)
-      .call();
-    let minimized2 = NonTilingWindow::mock()
-      .title("w2".to_string())
-      .state(WindowState::Minimized)
-      .call();
-
-    let stowed = Workspace::mock()
-      .name("1".to_string())
-      .non_tiling_windows(vec![minimized1, minimized2])
-      .call();
-
-    let displayed = Workspace::mock().name("0".to_string()).call();
-
-    let monitor =
-      Monitor::mock().workspaces(vec![displayed, stowed]).call();
-    let root = root_with_monitor(&monitor);
-
-    let snapshot =
-      build_snapshot(&root, &ActivationHistory::new(), &enabled_config());
-
-    let pile = &snapshot.monitors[0].piles[0];
-    assert_eq!(pile.layers.len(), 1);
-    assert_eq!(pile.layers[0].title, "w1");
-    assert_eq!(pile.hidden_window_count, 0);
-  }
-
-  #[test]
-  fn pile_label_prefers_non_empty_display_name() {
-    let named = Workspace::mock()
-      .name("1".to_string())
-      .display_name("Work".to_string())
-      .tiling_containers(vec![TilingWindow::mock().call().into()])
-      .call();
-    let empty_display_name = Workspace::mock()
-      .name("2".to_string())
-      .display_name(String::new())
-      .tiling_containers(vec![TilingWindow::mock().call().into()])
-      .call();
-
-    let displayed = Workspace::mock().name("0".to_string()).call();
-
-    let monitor = Monitor::mock()
-      .workspaces(vec![displayed, named, empty_display_name])
-      .call();
-    let root = root_with_monitor(&monitor);
-
-    let snapshot =
-      build_snapshot(&root, &ActivationHistory::new(), &enabled_config());
-
-    let piles = &snapshot.monitors[0].piles;
-    assert_eq!(piles[0].label, "Work");
-    assert_eq!(piles[0].workspace_name, "1");
-
-    // An empty display name falls back to the workspace name.
-    assert_eq!(piles[1].label, "2");
-    assert_eq!(piles[1].workspace_name, "2");
-  }
-
-  #[test]
-  fn pile_layers_carry_window_metadata() {
-    let window = TilingWindow::mock()
       .title("Notepad".to_string())
-      .process_name("notepad".to_string())
+      .state(WindowState::Minimized)
       .call();
+    let live = TilingWindow::mock().title("Terminal".to_string()).call();
 
-    let native_window_id = window.native().id();
+    let minimized_native_id = minimized.native().id();
+    let live_native_id = live.native().id();
 
-    let stowed = Workspace::mock()
+    let displayed = Workspace::mock()
       .name("1".to_string())
-      .tiling_containers(vec![window.into()])
+      .tiling_containers(vec![live.clone().into()])
+      .non_tiling_windows(vec![minimized.clone()])
       .call();
-    let displayed = Workspace::mock().name("0".to_string()).call();
-
-    let monitor =
-      Monitor::mock().workspaces(vec![displayed, stowed]).call();
+    let monitor = Monitor::mock().workspaces(vec![displayed]).call();
     let root = root_with_monitor(&monitor);
 
     let snapshot =
-      build_snapshot(&root, &ActivationHistory::new(), &enabled_config());
+      build_snapshot(&root, &MinimizeOrder::new(), &enabled_config());
 
-    let layer = &snapshot.monitors[0].piles[0].layers[0];
-    assert_eq!(layer.process_name, "notepad");
-    assert_eq!(layer.native_window_id, native_window_id);
+    let strip = &snapshot.monitors[0];
+
+    let card = strip.cards.first().expect("expected a card");
+    assert_eq!(card.window_id, minimized.id());
+    assert_eq!(card.native_window_id, minimized_native_id);
+    assert_eq!(card.title, "Notepad");
+
+    let live_snapshot =
+      strip.live_windows.first().expect("expected a live window");
+    assert_eq!(live_snapshot.window_id, live.id());
+    assert_eq!(live_snapshot.native_window_id, live_native_id);
   }
 }

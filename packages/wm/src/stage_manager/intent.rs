@@ -1,16 +1,16 @@
 use uuid::Uuid;
 use wm_common::{InvokeCommand, InvokeFocusCommand};
 
-/// An interaction with a pile in the stage manager strip.
+/// An interaction with a card in the stage manager strip.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StageIntent {
-  /// Activate the stowed workspace of a pile.
-  FocusWorkspace {
-    /// Name of the workspace to focus.
-    name: String,
+  /// Restore (unminimize) and focus a minimized window.
+  RestoreWindow {
+    /// ID of the window to restore.
+    window_id: Uuid,
   },
 
-  /// Close one of the pile's windows.
+  /// Close a minimized window.
   CloseWindow {
     /// ID of the window to close.
     window_id: Uuid,
@@ -18,20 +18,23 @@ pub enum StageIntent {
 }
 
 impl StageIntent {
-  /// Converts the intent into the command pair that
-  /// `WindowManager::process_commands` takes: the command to run and the
-  /// subject container ID it applies to (if any).
-  pub fn to_command(&self) -> (InvokeCommand, Option<Uuid>) {
+  /// Converts the intent into the sequence of command pairs that
+  /// `WindowManager::process_commands` takes: each command to run and
+  /// the subject container ID it applies to (if any).
+  pub fn to_commands(&self) -> Vec<(InvokeCommand, Option<Uuid>)> {
     match self {
-      StageIntent::FocusWorkspace { name } => (
-        InvokeCommand::Focus(InvokeFocusCommand {
-          workspace: Some(name.clone()),
-          ..InvokeFocusCommand::default()
-        }),
-        None,
-      ),
+      StageIntent::RestoreWindow { window_id } => vec![
+        (InvokeCommand::ToggleMinimized, Some(*window_id)),
+        (
+          InvokeCommand::Focus(InvokeFocusCommand {
+            container_id: Some(*window_id),
+            ..InvokeFocusCommand::default()
+          }),
+          None,
+        ),
+      ],
       StageIntent::CloseWindow { window_id } => {
-        (InvokeCommand::Close, Some(*window_id))
+        vec![(InvokeCommand::Close, Some(*window_id))]
       }
     }
   }
@@ -45,21 +48,24 @@ mod tests {
   use crate::stage_manager::intent::StageIntent;
 
   #[test]
-  fn focus_workspace_intent_maps_to_focus_command() {
-    let intent = StageIntent::FocusWorkspace {
-      name: "2".to_string(),
-    };
+  fn restore_window_intent_unminimizes_then_focuses_window() {
+    let window_id = Uuid::new_v4();
 
-    let (command, subject_container_id) = intent.to_command();
+    let intent = StageIntent::RestoreWindow { window_id };
 
     assert_eq!(
-      command,
-      InvokeCommand::Focus(InvokeFocusCommand {
-        workspace: Some("2".to_string()),
-        ..InvokeFocusCommand::default()
-      })
+      intent.to_commands(),
+      vec![
+        (InvokeCommand::ToggleMinimized, Some(window_id)),
+        (
+          InvokeCommand::Focus(InvokeFocusCommand {
+            container_id: Some(window_id),
+            ..InvokeFocusCommand::default()
+          }),
+          None,
+        ),
+      ]
     );
-    assert_eq!(subject_container_id, None);
   }
 
   #[test]
@@ -68,9 +74,9 @@ mod tests {
 
     let intent = StageIntent::CloseWindow { window_id };
 
-    let (command, subject_container_id) = intent.to_command();
-
-    assert_eq!(command, InvokeCommand::Close);
-    assert_eq!(subject_container_id, Some(window_id));
+    assert_eq!(
+      intent.to_commands(),
+      vec![(InvokeCommand::Close, Some(window_id))]
+    );
   }
 }

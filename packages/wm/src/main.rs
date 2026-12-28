@@ -302,10 +302,16 @@ async fn start_wm(
       Some(intent) = recv_stage_intent(&mut stage_intent_rx) => {
         tracing::debug!("Received stage manager intent: {:?}", intent);
 
-        let (command, subject_container_id) = intent.to_command();
-
-        wm.process_commands(&vec![command], subject_container_id, &mut config)
-          .map(|_| ())
+        intent.to_commands().into_iter().try_for_each(
+          |(command, subject_container_id)| {
+            wm.process_commands(
+              &vec![command],
+              subject_container_id,
+              &mut config,
+            )
+            .map(|_| ())
+          },
+        )
       },
     };
 

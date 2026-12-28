@@ -6,7 +6,7 @@ use crate::{
   commands::{
     container::set_focused_descendant, window::update_window_state,
   },
-  traits::WindowGetters,
+  traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
 };
@@ -35,6 +35,8 @@ pub fn handle_window_minimized(
         state,
         config,
       )?;
+
+      state.stage_manager.record_minimized(window.id());
 
       // Clear the drag state, as a window can be minimized while
       // being dragged (e.g. via `toggle-minimized`).

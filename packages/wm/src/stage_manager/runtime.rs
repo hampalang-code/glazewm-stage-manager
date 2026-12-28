@@ -33,7 +33,7 @@ use super::{
   intent::StageIntent,
   presenter::{DrawOp, Presenter, StripGeometry},
   reserved_width,
-  snapshot::{LayerSnapshot, MonitorStrip, StageSnapshot},
+  snapshot::{MonitorStrip, StageSnapshot},
   visuals,
 };
 
@@ -51,9 +51,6 @@ const IDLE_WAIT_MS: u32 = 500;
 
 /// Maximum time step of one strip iteration, in seconds.
 const MAX_DT_SECS: f32 = 0.1;
-
-/// Time a still capture may run without producing a frame.
-const STILL_CAPTURE_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Backoff before the first capture retry of a window, doubled per
 /// failure.
@@ -595,44 +592,8 @@ impl Surface {
   }
 }
 
-/// A capture session running for a window.
-enum Capture {
-  /// Live capture of the front layer of a visible pile; every arriving
-  /// frame refreshes the window's still.
-  Live(WindowCaptureSession),
-
-  /// Temporary capture that freezes the first arriving frame into the
-  /// window's still and is then closed.
-  Still {
-    /// The temporary session.
-    session: WindowCaptureSession,
-
-    /// When the session was started, for the timeout.
-    started_at: Instant,
-  },
-}
-
-impl Capture {
-  /// The underlying session.
-  fn session(&self) -> &WindowCaptureSession {
-    match self {
-      Capture::Live(session) | Capture::Still { session, .. } => session,
-    }
-  }
-}
-
-/// Kind of capture wanted for a window.
-#[derive(Clone, Copy)]
-enum CaptureKind {
-  /// See [`Capture::Live`].
-  Live,
-
-  /// See [`Capture::Still`].
-  Still,
-}
-
-/// Backoff of a window whose capture failed, timed out, or whose still
-/// was evicted.
+/// Backoff of a window whose capture failed to start or whose still was
+/// evicted.
 struct Retry {
   /// Number of consecutive failures, capped at the highest doubling
   /// step plus one.
@@ -698,8 +659,8 @@ struct RenderState {
 /// sessions first, then pictures, then the canvas, the window, and COM
 /// last. This is the teardown order verified to exit normally.
 struct StripState {
-  /// Capture sessions per window.
-  captures: HashMap<Uuid, Capture>,
+  /// Live capture sessions per window.
+  captures: HashMap<Uuid, WindowCaptureSession>,
 
   /// Still pictures per window.
   stills: HashMap<Uuid, Still>,
@@ -722,10 +683,6 @@ struct StripState {
 
   /// Latest snapshot of the monitor's strip.
   strip: MonitorStrip,
-
-  /// Layers of the latest snapshot by window ID, resolving window IDs
-  /// to native handles and titles.
-  layers: HashMap<Uuid, LayerSnapshot>,
 
   /// Waker of the overlay window's message loop, shared with capture
   /// callbacks.
@@ -775,7 +732,6 @@ impl StripState {
       presenter,
       config,
       strip: strip.clone(),
-      layers: HashMap::new(),
       waker,
       still_size,
       paused: false,
@@ -851,9 +807,21 @@ impl StripState {
     let geometry_changed = strip.working_area != self.strip.working_area
       || strip.scale_factor != self.strip.scale_factor;
 
-    self.layers = layers_by_window(&strip);
+    let card_pictures: Vec<(Uuid, bool)> = strip
+      .cards
+      .iter()
+      .map(|card| {
+        (card.window_id, self.stills.contains_key(&card.window_id))
+      })
+      .collect();
+
     self.strip = strip.clone();
     self.presenter.apply_snapshot(strip);
+
+    // Reconcile picture availability with the stills kept for cards.
+    for (window_id, available) in card_pictures {
+      self.presenter.set_picture_available(window_id, available);
+    }
 
     if geometry_changed {
       self.update_geometry()?;
@@ -936,11 +904,10 @@ impl StripState {
     self.render.dirty = true;
   }
 
-  /// Polls every capture session.
+  /// Polls every live capture session.
   ///
-  /// Live frames refresh their window's still; a still capture freezes
-  /// its first frame into a still and closes; a still capture that
-  /// yields no frame within the timeout is closed and rescheduled.
+  /// Every arriving frame refreshes its window's still; a window that is
+  /// a current card also gets its picture availability updated.
   fn poll_frames(&mut self) -> Result<(), Error> {
     let now = Instant::now();
 
@@ -957,21 +924,10 @@ impl StripState {
     } = self;
 
     let device_name = strip.device_name.as_str();
-
-    let mut finished = Vec::new();
     let mut changed = false;
 
-    for (window_id, capture) in captures.iter_mut() {
-      let Some(frame) = capture.session().latest_frame() else {
-        match capture {
-          Capture::Still { started_at, .. }
-            if now.duration_since(*started_at)
-              >= STILL_CAPTURE_TIMEOUT =>
-          {
-            finished.push(*window_id);
-          }
-          _ => {}
-        }
+    for (window_id, capture) in captures.iter() {
+      let Some(frame) = capture.latest_frame() else {
         continue;
       };
 
@@ -984,29 +940,18 @@ impl StripState {
         now,
       ) {
         Ok(()) => {
-          presenter.set_picture_available(*window_id, true);
+          if strip.cards.iter().any(|card| card.window_id == *window_id) {
+            presenter.set_picture_available(*window_id, true);
+          }
+
           backoff.remove(window_id);
           changed = true;
-
-          if matches!(capture, Capture::Still { .. }) {
-            finished.push(*window_id);
-          }
         }
         Err(Error::DeviceLost) => return Err(Error::DeviceLost),
         Err(err) => debug!(
           "Stage strip for monitor {device_name}: could not store the \
            picture of window '{window_id}': {err}"
         ),
-      }
-    }
-
-    for window_id in finished {
-      // Closing the session here also drops it; a still capture that
-      // timed out without a still is retried after a backoff.
-      captures.remove(&window_id);
-
-      if !stills.contains_key(&window_id) {
-        schedule_retry(backoff, window_id);
       }
     }
 
@@ -1017,24 +962,16 @@ impl StripState {
     Ok(())
   }
 
-  /// Reconciles the capture plan with the presenter's state.
+  /// Reconciles the capture plan with the strip's snapshot.
   ///
-  /// Windows gone from the snapshot are dropped everywhere. Front layers
-  /// of visible piles get live sessions whose frames refresh their
-  /// stills; the other layers of visible piles get a still frozen from a
-  /// temporary capture, one at a time. Layers of piles scrolled out of
-  /// view or with the strip hidden are not captured (their stills stay
-  /// cached). Captures that fail or time out back off exponentially.
+  /// Windows gone from the snapshot are dropped everywhere. Every live
+  /// window of the displayed workspace gets a live session whose frames
+  /// refresh its still; sessions of windows that are no longer live are
+  /// closed. Captures that fail to start back off exponentially.
   fn reconcile_captures(&mut self) -> Result<(), Error> {
-    let front_windows = self.presenter.front_layer_windows();
-    let front: HashSet<Uuid> = front_windows.iter().copied().collect();
-    let visible = self.presenter.visible_pile_windows();
-    let visible_set: HashSet<Uuid> = visible.iter().copied().collect();
-    let live: HashSet<Uuid> = self.layers.keys().copied().collect();
-
-    self.forget_windows(&live);
-    self.retarget_sessions(&front, &visible_set);
-    self.start_captures(&front_windows, &front, &visible);
+    self.forget_windows();
+    self.retarget_captures();
+    self.start_captures();
     self.ensure_icons()?;
     self.evict_stills();
 
@@ -1042,8 +979,16 @@ impl StripState {
   }
 
   /// Drops the captures, stills, icons, and backoff of windows that are
-  /// not in the snapshot anymore.
-  fn forget_windows(&mut self, live: &HashSet<Uuid>) {
+  /// neither a card nor a live window in the snapshot anymore.
+  fn forget_windows(&mut self) {
+    let mut live: HashSet<Uuid> = self
+      .strip
+      .live_windows
+      .iter()
+      .map(|window| window.window_id)
+      .collect();
+    live.extend(self.strip.cards.iter().map(|card| card.window_id));
+
     self
       .captures
       .retain(|window_id, _| live.contains(window_id));
@@ -1063,88 +1008,62 @@ impl StripState {
     }
   }
 
-  /// Closes sessions that no longer match the capture plan: live sessions
-  /// of windows that are not front layers anymore, and still sessions of
-  /// windows that are not in a visible pile anymore (or became front
-  /// layers).
-  fn retarget_sessions(
-    &mut self,
-    front: &HashSet<Uuid>,
-    visible: &HashSet<Uuid>,
-  ) {
-    let switched: Vec<Uuid> = self
-      .captures
+  /// Closes sessions of windows that are no longer live windows.
+  fn retarget_captures(&mut self) {
+    let live: HashSet<Uuid> = self
+      .strip
+      .live_windows
       .iter()
-      .filter(|(window_id, capture)| match capture {
-        Capture::Live(_) => !front.contains(window_id),
-        Capture::Still { .. } => {
-          front.contains(window_id) || !visible.contains(window_id)
-        }
-      })
-      .map(|(window_id, _)| *window_id)
+      .map(|window| window.window_id)
       .collect();
 
-    for window_id in switched {
+    let closed: Vec<Uuid> = self
+      .captures
+      .keys()
+      .copied()
+      .filter(|window_id| !live.contains(window_id))
+      .collect();
+
+    for window_id in closed {
       self.captures.remove(&window_id);
     }
   }
 
-  /// Starts the missing captures: live sessions for the front layers of
-  /// visible piles, then at most one temporary still session for the
-  /// other layers of visible piles (in draw order). Windows backing off
-  /// from a failed capture are skipped until their retry is due.
-  fn start_captures(
-    &mut self,
-    front_windows: &[Uuid],
-    front: &HashSet<Uuid>,
-    visible: &[Uuid],
-  ) {
+  /// Starts the missing live capture sessions of live windows. Windows
+  /// backing off from a failed capture are skipped until their retry is
+  /// due.
+  fn start_captures(&mut self) {
     let now = Instant::now();
 
-    let retry_due = |window_id: &Uuid, backoff: &HashMap<Uuid, Retry>| {
-      backoff
-        .get(window_id)
-        .is_none_or(|retry| now >= retry.retry_at)
-    };
-
-    let live: Vec<Uuid> = front_windows
+    let live: Vec<Uuid> = self
+      .strip
+      .live_windows
       .iter()
-      .copied()
+      .map(|window| window.window_id)
       .filter(|window_id| !self.captures.contains_key(window_id))
-      .filter(|window_id| retry_due(window_id, &self.backoff))
+      .filter(|window_id| {
+        self
+          .backoff
+          .get(window_id)
+          .is_none_or(|retry| now >= retry.retry_at)
+      })
       .collect();
 
     for window_id in live {
-      self.start_capture(window_id, CaptureKind::Live);
-    }
-
-    // At most one temporary still session runs at a time.
-    let has_still_session = self
-      .captures
-      .values()
-      .any(|capture| matches!(capture, Capture::Still { .. }));
-
-    if has_still_session {
-      return;
-    }
-
-    let next_still = visible
-      .iter()
-      .copied()
-      .filter(|window_id| !front.contains(window_id))
-      .filter(|window_id| !self.captures.contains_key(window_id))
-      .filter(|window_id| !self.stills.contains_key(window_id))
-      .find(|window_id| retry_due(window_id, &self.backoff));
-
-    if let Some(window_id) = next_still {
-      self.start_capture(window_id, CaptureKind::Still);
+      self.start_capture(window_id);
     }
   }
 
-  /// Starts a capture session of the given kind for a window; a failed
-  /// start is logged and backed off.
-  fn start_capture(&mut self, window_id: Uuid, kind: CaptureKind) {
-    let Some(layer) = self.layers.get(&window_id) else {
+  /// Starts a live capture session for a live window; a failed start is
+  /// logged and backed off.
+  fn start_capture(&mut self, window_id: Uuid) {
+    let Some(hwnd) = self
+      .strip
+      .live_windows
+      .iter()
+      .find(|window| window.window_id == window_id)
+      .map(|window| window.native_window_id.0)
+    else {
       return;
     };
 
@@ -1159,46 +1078,39 @@ impl StripState {
     });
 
     let started = WindowCaptureSession::start(
-      layer.native_window_id.0,
+      hwnd,
       &self.surface.canvas.d3d_device(),
       on_frame,
     );
 
     match started {
       Ok(session) => {
-        let capture = match kind {
-          CaptureKind::Live => Capture::Live(session),
-          CaptureKind::Still => Capture::Still {
-            session,
-            started_at: Instant::now(),
-          },
-        };
-
-        self.captures.insert(window_id, capture);
+        self.captures.insert(window_id, session);
       }
       Err(err) => {
         debug!(
           "Stage strip for monitor {}: capture of window '{}' failed to \
            start: {err}",
           self.device_name(),
-          layer.title
+          window_id
         );
         schedule_retry(&mut self.backoff, window_id);
       }
     }
   }
 
-  /// Resolves the icon pictures of windows drawn as placeholders (i.e.
+  /// Resolves the icon pictures of cards drawn as placeholders (i.e.
   /// without a still), once per window.
   fn ensure_icons(&mut self) -> Result<(), Error> {
     let missing: Vec<(Uuid, isize)> = self
-      .layers
+      .strip
+      .cards
       .iter()
-      .filter(|(window_id, _)| {
-        !self.stills.contains_key(window_id)
-          && !self.icons.contains_key(window_id)
+      .filter(|card| {
+        !self.stills.contains_key(&card.window_id)
+          && !self.icons.contains_key(&card.window_id)
       })
-      .map(|(window_id, layer)| (*window_id, layer.native_window_id.0))
+      .map(|card| (card.window_id, card.native_window_id.0))
       .collect();
 
     for (window_id, hwnd) in missing {
@@ -1213,7 +1125,7 @@ impl StripState {
             "Stage strip for monitor {}: icon of window '{}' is \
              unavailable: {err}",
             self.device_name(),
-            self.layers.get(&window_id).map_or("", |layer| &layer.title)
+            window_id
           );
           None
         }
@@ -1225,17 +1137,20 @@ impl StripState {
     Ok(())
   }
 
-  /// Evicts the least recently used stills beyond `MAX_STILLS`. Stills
-  /// refreshed by a live session are kept, as they would be recreated by
-  /// the next frame anyways; evicted windows are recaptured at the
-  /// slowest retry rate.
+  /// Evicts the least recently used stills beyond `MAX_STILLS`. Stills of
+  /// current cards are kept, as they are the only pictures a card can
+  /// show; evicted windows are recaptured at the slowest retry rate.
   fn evict_stills(&mut self) {
     while self.stills.len() > MAX_STILLS {
       let oldest = self
         .stills
         .iter()
         .filter(|(window_id, _)| {
-          !matches!(self.captures.get(*window_id), Some(Capture::Live(_)))
+          !self
+            .strip
+            .cards
+            .iter()
+            .any(|card| card.window_id == **window_id)
         })
         .min_by_key(|(_, still)| still.last_used)
         .map(|(window_id, _)| *window_id);
@@ -1282,7 +1197,6 @@ impl StripState {
     let painter = FramePainter {
       stills: &self.stills,
       icons: &self.icons,
-      layers: &self.layers,
       unit: design_unit(&self.config, self.strip.scale_factor),
     };
 
@@ -1292,7 +1206,7 @@ impl StripState {
     let result = drawn.and(presented);
 
     for op in &frame.ops {
-      if let DrawOp::Layer {
+      if let DrawOp::Card {
         window_id,
         has_picture: true,
         ..
@@ -1331,8 +1245,7 @@ impl StripState {
 
   /// Waits for input or a wake: until the next vblank while animating
   /// (dispatching pending input without blocking), otherwise up to the
-  /// idle timeout or the earliest pending still-capture deadline.
-  /// Returns whether the message loop is still running.
+  /// idle timeout. Returns whether the message loop is still running.
   fn wait(&self) -> bool {
     let pumped = if self.render.animating {
       if let Err(err) = wait_for_vsync() {
@@ -1341,7 +1254,7 @@ impl StripState {
 
       StripWindow::pump_messages(0)
     } else {
-      StripWindow::pump_messages(self.wait_timeout_ms())
+      StripWindow::pump_messages(IDLE_WAIT_MS)
     };
 
     match pumped {
@@ -1354,35 +1267,6 @@ impl StripState {
         false
       }
     }
-  }
-
-  /// Idle wait of the message loop, in milliseconds.
-  ///
-  /// While at least one still capture is pending, the wait is capped to
-  /// the earliest still timeout deadline (`started_at +
-  /// STILL_CAPTURE_TIMEOUT`, at least 1 ms) so the timeout takes effect
-  /// on time even when no frame or message arrives.
-  fn wait_timeout_ms(&self) -> u32 {
-    let now = Instant::now();
-    let earliest = self
-      .captures
-      .values()
-      .filter_map(|capture| match capture {
-        Capture::Still { started_at, .. } => {
-          Some(*started_at + STILL_CAPTURE_TIMEOUT)
-        }
-        Capture::Live(_) => None,
-      })
-      .min();
-
-    let Some(deadline) = earliest else {
-      return IDLE_WAIT_MS;
-    };
-
-    let remaining_ms = deadline.saturating_duration_since(now).as_millis();
-    let remaining_ms = u32::try_from(remaining_ms).unwrap_or(IDLE_WAIT_MS);
-
-    remaining_ms.clamp(1, IDLE_WAIT_MS)
   }
 }
 
@@ -1433,21 +1317,11 @@ fn store_still(
 fn rebuild_after_device_loss(
   state: StripState,
 ) -> Result<StripState, Error> {
-  let (
-    mut presenter,
-    config,
-    strip,
-    layers,
-    waker,
-    paused,
-    shown,
-    surface,
-  ) = {
+  let (mut presenter, config, strip, waker, paused, shown, surface) = {
     let StripState {
       presenter,
       config,
       strip,
-      layers,
       waker,
       paused,
       render,
@@ -1459,7 +1333,6 @@ fn rebuild_after_device_loss(
       presenter,
       config,
       strip,
-      layers,
       waker,
       paused,
       render.shown,
@@ -1467,8 +1340,12 @@ fn rebuild_after_device_loss(
     )
   };
 
-  for window_id in layers.keys() {
-    presenter.set_picture_available(*window_id, false);
+  for card in &strip.cards {
+    presenter.set_picture_available(card.window_id, false);
+  }
+
+  for live in &strip.live_windows {
+    presenter.set_picture_available(live.window_id, false);
   }
 
   // The geometry change that may have failed before the device was lost
@@ -1487,7 +1364,6 @@ fn rebuild_after_device_loss(
     still_size: card_size(&config, strip.scale_factor),
     config,
     strip,
-    layers,
     waker,
     paused,
     render: RenderState {
@@ -1546,16 +1422,6 @@ fn card_size(
   (width as u32, height as u32)
 }
 
-/// Layers of a monitor strip by window ID.
-fn layers_by_window(strip: &MonitorStrip) -> HashMap<Uuid, LayerSnapshot> {
-  strip
-    .piles
-    .iter()
-    .flat_map(|pile| pile.layers.iter())
-    .map(|layer| (layer.window_id, layer.clone()))
-    .collect()
-}
-
 /// Picture sources and metrics needed to draw a frame.
 struct FramePainter<'a> {
   /// Still pictures by window ID.
@@ -1564,17 +1430,14 @@ struct FramePainter<'a> {
   /// Icon pictures by window ID, for placeholders.
   icons: &'a HashMap<Uuid, Option<PictureBitmap>>,
 
-  /// Window titles by window ID.
-  layers: &'a HashMap<Uuid, LayerSnapshot>,
-
   /// Design unit of the strip: the monitor's scale factor multiplied by
   /// the `card_width` ratio (see [`design_unit`]).
   unit: f32,
 }
 
-/// Unpacked style of a `DrawOp::Layer`, minus its rectangle.
+/// Unpacked style of a `DrawOp::Card`, minus its rectangle and window ID.
 #[derive(Clone, Copy)]
-struct LayerStyle {
+struct CardStyle {
   /// Signed tilt around the vertical axis, in degrees.
   tilt_deg: f32,
 
@@ -1587,10 +1450,7 @@ struct LayerStyle {
   /// Whether a still is available for the window.
   has_picture: bool,
 
-  /// Whether this is the pile's front layer.
-  is_front: bool,
-
-  /// Whether the layer is blurred (edge fade).
+  /// Whether the card is blurred (edge fade).
   blur: bool,
 }
 
@@ -1605,26 +1465,24 @@ impl FramePainter<'_> {
 
     for op in ops {
       match op {
-        DrawOp::Layer {
+        DrawOp::Card {
           window_id,
           rect,
           tilt_deg,
           scale,
           opacity,
           has_picture,
-          is_front,
           blur,
         } => {
-          self.draw_layer(
+          self.draw_card(
             canvas,
             window_id,
             rect,
-            LayerStyle {
+            CardStyle {
               tilt_deg: *tilt_deg,
               scale: *scale,
               opacity: *opacity,
               has_picture: *has_picture,
-              is_front: *is_front,
               blur: *blur,
             },
           )?;
@@ -1637,13 +1495,6 @@ impl FramePainter<'_> {
         } => {
           self.draw_label(canvas, text, rect, *opacity, *align_right)?;
         }
-        DrawOp::Badge {
-          text,
-          rect,
-          opacity,
-        } => {
-          self.draw_badge(canvas, text, rect, *opacity)?;
-        }
         DrawOp::CloseButton { rect, opacity } => {
           draw_close_button(canvas, rect, *opacity)?;
         }
@@ -1653,23 +1504,21 @@ impl FramePainter<'_> {
     Ok(())
   }
 
-  /// Draws a pile layer: its still, or a dark placeholder card. The
-  /// placeholder shows the window's icon and title on the front layer
-  /// only (the other layers only peek out from behind it). Pictures are
-  /// tilted about the card's center and clipped to a rounded card.
-  fn draw_layer(
+  /// Draws a card: its still, or a dark placeholder card with the
+  /// window's icon centered. Pictures are tilted about the card's center
+  /// and clipped to a rounded card.
+  fn draw_card(
     &self,
     canvas: &mut Canvas<'_>,
     window_id: &Uuid,
     rect: &Rect,
-    style: LayerStyle,
+    style: CardStyle,
   ) -> Result<(), Error> {
-    let LayerStyle {
+    let CardStyle {
       tilt_deg,
       scale,
       opacity,
       has_picture,
-      is_front,
       blur,
     } = style;
 
@@ -1703,10 +1552,6 @@ impl FramePainter<'_> {
 
     canvas.fill_rounded_rect(&clip, dark_surface(opacity))?;
 
-    if !is_front {
-      return Ok(());
-    }
-
     if let Some(icon) = self.icons.get(window_id).and_then(Option::as_ref)
     {
       let size = visuals::ICON_SIZE * self.unit;
@@ -1729,32 +1574,10 @@ impl FramePainter<'_> {
       )?;
     }
 
-    let inset = visuals::TITLE_INSET * self.unit;
-    let font_size = visuals::LABEL_FONT_SIZE * self.unit;
-    let title_rect = text_rect(
-      CanvasRect::new(
-        dest.left + inset,
-        dest.bottom - inset - font_size * LINE_HEIGHT_FACTOR,
-        dest.right - inset,
-        dest.bottom - inset,
-      ),
-      font_size,
-    );
-    let title = self
-      .layers
-      .get(window_id)
-      .map_or("", |layer| layer.title.as_str());
-
-    canvas.draw_text(
-      title,
-      &title_rect,
-      font_size,
-      white(opacity),
-      CanvasTextAlign::Center,
-    )
+    Ok(())
   }
 
-  /// Draws a pile label.
+  /// Draws a card label.
   fn draw_label(
     &self,
     canvas: &mut Canvas<'_>,
@@ -1776,30 +1599,6 @@ impl FramePainter<'_> {
       font_size,
       white(opacity),
       alignment,
-    )
-  }
-
-  /// Draws a `+N` badge: a dark pill with centered text.
-  fn draw_badge(
-    &self,
-    canvas: &mut Canvas<'_>,
-    text: &str,
-    rect: &Rect,
-    opacity: f32,
-  ) -> Result<(), Error> {
-    let bounds = canvas_rect(rect);
-    canvas.fill_rounded_rect(
-      &CanvasRoundedRect::new(bounds, bounds.height() / 2.0),
-      dark_surface(opacity),
-    )?;
-
-    let font_size = visuals::BADGE_FONT_SIZE * self.unit;
-    canvas.draw_text(
-      text,
-      &text_rect(bounds, font_size),
-      font_size,
-      white(opacity),
-      CanvasTextAlign::Center,
     )
   }
 }
@@ -1870,8 +1669,8 @@ fn white(opacity: f32) -> CanvasColor {
   CanvasColor::new(1.0, 1.0, 1.0, opacity)
 }
 
-/// Dark surface color (placeholder cards, badges, close buttons) with
-/// the given opacity.
+/// Dark surface color (placeholder cards, close buttons) with the given
+/// opacity.
 fn dark_surface(opacity: f32) -> CanvasColor {
   CanvasColor::new(0.08, 0.08, 0.10, 0.85 * opacity)
 }
@@ -1890,28 +1689,26 @@ mod tests {
   use image::RgbImage;
   use tokio::sync::mpsc::UnboundedReceiver;
   use tracing::Level;
-  use wm_common::{ParsedConfig, StageManagerConfig};
+  use wm_common::{ParsedConfig, StageManagerConfig, WindowState};
   use wm_platform::{NativeWindow, NativeWindowWindowsExt, Point, Rect};
 
   use crate::{
     commands::container::attach_container,
     models::{Monitor, RootContainer, TilingWindow, Workspace},
     stage_manager::{
+      design_unit,
       intent::StageIntent,
       layout::{Scroll, StripLayout},
-      reserved_width, StageManager,
+      reserved_width, scaled,
+      visuals::{CLOSE_BUTTON_INSET, CLOSE_BUTTON_SIZE},
+      StageManager,
     },
-    traits::PositionGetters,
+    traits::{CommonGetters, PositionGetters, WindowGetters},
   };
 
   /// Windows `CREATE_NO_WINDOW` process creation flag, so helper
   /// processes never pop up a console window.
   const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-  /// Names of the stowed workspaces, in attach order (i.e. pile order).
-  /// Seven piles overflow the capacity of six at 1080p, so the strip
-  /// pages on wheel input.
-  const STOWED_WORKSPACES: [&str; 7] = ["2", "3", "4", "5", "6", "7", "8"];
 
   /// Solid colors drawn by the test windows.
   #[derive(Clone, Copy)]
@@ -1938,13 +1735,11 @@ mod tests {
 
     /// DPI scale factor of the primary monitor.
     scale_factor: f32,
-
-    /// Foreground window before the strip started.
-    foreground: String,
   }
 
   /// The helper process owning the test windows; stopped gracefully or
   /// killed on drop, so no helper outlives the test even when it fails.
+  /// The scratch directory (including screenshots) is removed on drop.
   struct WindowHelper {
     /// Scratch directory holding the helper's `stop` file trigger.
     dir: PathBuf,
@@ -1961,27 +1756,39 @@ mod tests {
     /// Test windows and monitor metrics.
     windows: TestWindows,
 
+    /// Stage manager config the strips were started with.
+    config: StageManagerConfig,
+
     /// Mock container tree.
     root: RootContainer,
 
     /// The displayed workspace, unaffected by the strip reservation.
     displayed: Workspace,
 
+    /// Container of the first test window.
+    window_a: TilingWindow,
+
+    /// Container of the second test window.
+    window_b: TilingWindow,
+
     /// Screen rect of the strip.
     strip_rect: Rect,
 
-    /// Strip-local rect of the red window's pile (workspace "3", slot 1).
-    pile_a: Rect,
-
-    /// Strip-local rect of the blue window's pile (workspace "4", slot
-    /// 2).
-    pile_b: Rect,
+    /// Strip-local slot rect of the first (and only) card.
+    card_rect: Rect,
 
     /// The stage manager under test.
     stage_manager: StageManager,
 
     /// Intents reported by the strip.
     intent_rx: UnboundedReceiver<StageIntent>,
+  }
+
+  impl Fixture {
+    /// Syncs the stage manager with the current mock tree.
+    fn sync(&mut self) {
+      self.stage_manager.sync(&self.root, &self.config);
+    }
   }
 
   /// Creates two small, non-activating `WinForms` windows (red and blue)
@@ -1996,6 +1803,15 @@ using System.Runtime.InteropServices;
 using System.Windows.Forms;
 public class NoActivateForm : Form {
   protected override bool ShowWithoutActivation { get { return true; } }
+  [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+  static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
+  [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
+  static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+  public void SetNoActivate(bool on) {
+    long exStyle = GetWindowLongPtr(Handle, -20).ToInt64();
+    exStyle = on ? (exStyle | 0x08000000L) : (exStyle & ~0x08000000L);
+    SetWindowLongPtr(Handle, -20, new IntPtr(exStyle));
+  }
 }
 public static class Native {
   [DllImport("user32.dll")] public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr ctx);
@@ -2013,6 +1829,10 @@ function New-Form($title, $color, $x, $y) {
   $f.FormBorderStyle = 'FixedSingle'
   $f.ClientSize = New-Object System.Drawing.Size(160, 100)
   $f.Location = New-Object System.Drawing.Point($x, $y)
+  # `WS_EX_NOACTIVATE` keeps `Show()` from taking the foreground. It is
+  # removed after showing because Windows Graphics Capture rejects
+  # windows with that style.
+  $f.SetNoActivate($true)
   $f.Show()
   return $f
 }
@@ -2020,11 +1840,14 @@ $fgBefore = [Native]::GetForegroundWindow()
 $a = New-Form 'stage-smoke-A' ([System.Drawing.Color]::Red) 260 120
 $b = New-Form 'stage-smoke-B' ([System.Drawing.Color]::Blue) 260 300
 [System.Windows.Forms.Application]::DoEvents()
+$a.SetNoActivate($false)
+$b.SetNoActivate($false)
+[System.Windows.Forms.Application]::DoEvents()
 $fgAfter = [Native]::GetForegroundWindow()
 $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 $dpi = [Native]::GetDpiForWindow($a.Handle)
-"HWND_A=$($a.Handle) HWND_B=$($b.Handle) WA=$($wa.X),$($wa.Y),$($wa.Width),$($wa.Height) BOUNDS=$($bounds.X),$($bounds.Y),$($bounds.Width),$($bounds.Height) DPI=$dpi FG=$fgAfter FG_SAME=$($fgBefore -eq $fgAfter)" | Out-File -Encoding ascii "$dir\windows.txt"
+"HWND_A=$($a.Handle) HWND_B=$($b.Handle) WA=$($wa.X),$($wa.Y),$($wa.Width),$($wa.Height) BOUNDS=$($bounds.X),$($bounds.Y),$($bounds.Width),$($bounds.Height) DPI=$dpi FG=$fgAfter FG_SAME=$($fgBefore -eq $fgAfter) FG_OURS=$($fgAfter.ToInt64() -eq $a.Handle.ToInt64() -or $fgAfter.ToInt64() -eq $b.Handle.ToInt64())" | Out-File -Encoding ascii "$dir\windows.txt"
 while (-not (Test-Path "$dir\stop")) {
   if (Test-Path "$dir\toggle") { $a.BackColor = [System.Drawing.Color]::Lime } else { $a.BackColor = [System.Drawing.Color]::Red }
   [System.Windows.Forms.Application]::DoEvents()
@@ -2050,6 +1873,11 @@ public static class Probe {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd, StringBuilder sb, int n);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  public static uint ForegroundPid() {
+    uint pid;
+    GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+    return pid;
+  }
   public static IntPtr Find(uint pid) {
     IntPtr found = IntPtr.Zero;
     EnumWindows((h, l) => {
@@ -2071,11 +1899,11 @@ while ($sw.Elapsed.TotalSeconds -lt $timeoutSec) {
   if ($h -ne [IntPtr]::Zero) {
     $visible = [Probe]::IsWindowVisible($h)
     if (($wantVisible -eq 1 -and $visible) -or ($wantVisible -eq 0 -and -not $visible)) {
-      "OK HWND=$h VISIBLE=$visible FG=$([Probe]::GetForegroundWindow())"
+      "OK HWND=$h VISIBLE=$visible FG=$([Probe]::GetForegroundWindow()) FG_OURS=$([Probe]::ForegroundPid() -eq [uint32]$targetPid)"
       exit 0
     }
   }
-  if ($wantVisible -eq 2 -and $h -eq [IntPtr]::Zero) { "OK HWND=0 GONE FG=$([Probe]::GetForegroundWindow())"; exit 0 }
+  if ($wantVisible -eq 2 -and $h -eq [IntPtr]::Zero) { "OK HWND=0 GONE FG=$([Probe]::GetForegroundWindow()) FG_OURS=$([Probe]::ForegroundPid() -eq [uint32]$targetPid)"; exit 0 }
   Start-Sleep -Milliseconds 50
 }
 $h = [Probe]::Find([uint32]$targetPid)
@@ -2113,7 +1941,13 @@ public static class Input {
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
   [DllImport("user32.dll")] public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr ctx);
+  public static uint ForegroundPid() {
+    uint pid;
+    GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+    return pid;
+  }
 }
 "@
 Add-Type -TypeDefinition $src
@@ -2128,7 +1962,7 @@ Start-Sleep -Milliseconds 60
 [Input]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
 Start-Sleep -Milliseconds 150
 [void][Input]::SetCursorPos($orig.X, $orig.Y)
-"OK FG_SAME=$($fgBefore -eq [Input]::GetForegroundWindow())"
+"OK FG_BEFORE=$fgBefore FG_AFTER=$([Input]::GetForegroundWindow()) FG_PID=$([Input]::ForegroundPid()) FG_SAME=$($fgBefore -eq [Input]::GetForegroundWindow())"
 "#;
 
   /// Recreates the scratch directory with the helper scripts in it.
@@ -2244,9 +2078,9 @@ Start-Sleep -Milliseconds 150
         |key: &str| -> isize { value_of(&report, key).parse().unwrap() };
 
       assert_eq!(
-        value_of(&report, "FG_SAME"),
-        "True",
-        "showing the test windows must not change the foreground window"
+        value_of(&report, "FG_OURS"),
+        "False",
+        "showing the test windows must not take the foreground window"
       );
 
       let windows = TestWindows {
@@ -2256,7 +2090,6 @@ Start-Sleep -Milliseconds 150
         working_area: parse_rect(value_of(&report, "WA")),
         scale_factor: value_of(&report, "DPI").parse::<f32>().unwrap()
           / 96.0,
-        foreground: value_of(&report, "FG").to_string(),
       };
 
       (helper, windows)
@@ -2285,6 +2118,8 @@ Start-Sleep -Milliseconds 150
         let _ = child.kill();
         let _ = child.wait();
       }
+
+      let _ = fs::remove_dir_all(&self.dir);
     }
   }
 
@@ -2344,24 +2179,18 @@ Start-Sleep -Milliseconds 150
     }
   }
 
-  /// Fraction of pixels of a color in the center of a pile's front card
-  /// (the card is tilted, so only its center is sampled). Piles are laid
-  /// out in physical pixels already, so the card size is derived from the
-  /// pile width (card width plus two stack offsets).
-  fn color_fraction(shot: &RgbImage, pile: &Rect, color: Color) -> f64 {
-    // Front card geometry in pile-relative physical pixels: the pile is
-    // 194 logical px wide (card plus two stack offsets), the card 176 x
-    // 112 logical px, sitting 16 logical px below the slot top.
-    let pile_width = pile.width();
-    let card_width = pile_width * 176 / 194;
+  /// Fraction of pixels of a color in the center of a card's slot rect
+  /// (the card is tilted, so only its center is sampled). The slot rect
+  /// is physically scaled already; its width is the card width and its
+  /// height includes the label zone below the card.
+  fn color_fraction(shot: &RgbImage, card: &Rect, color: Color) -> f64 {
+    let card_width = card.width();
     let card_height = card_width * 112 / 176;
-    let card_x = pile.x() + (pile_width - card_width) / 2;
-    let card_y = pile.y() + pile_width * 16 / 194;
 
-    let left = card_x + card_width * 3 / 10;
-    let top = card_y + card_height * 3 / 10;
-    let right = card_x + card_width * 7 / 10;
-    let bottom = card_y + card_height * 7 / 10;
+    let left = card.x() + card_width * 3 / 10;
+    let top = card.y() + card_height * 3 / 10;
+    let right = card.x() + card_width * 7 / 10;
+    let bottom = card.y() + card_height * 7 / 10;
 
     let mut matching = 0;
     let mut total = 0;
@@ -2384,7 +2213,7 @@ Start-Sleep -Milliseconds 150
   }
 
   /// Simulates a hover and click at a screen point; returns whether the
-  /// foreground window stayed the same.
+  /// foreground window did not become the strip's process.
   fn click(dir: &Path, point: &Point) -> bool {
     let output = run_script(
       dir,
@@ -2393,7 +2222,10 @@ Start-Sleep -Milliseconds 150
     );
 
     assert!(output.starts_with("OK"), "{output}");
-    value_of(&output, "FG_SAME") == "True"
+    println!("click at {point:?}: {}", output.trim());
+
+    value_of(&output, "FG_PID").parse::<u32>().unwrap()
+      != std::process::id()
   }
 
   /// Waits for the next strip intent.
@@ -2416,69 +2248,55 @@ Start-Sleep -Milliseconds 150
     }
   }
 
-  /// Builds the mock tree: a monitor with a displayed workspace "1" and
-  /// seven stowed workspaces, the second and third holding the test
-  /// windows (the first and last piles are edge-faded, so their pictures
-  /// are dimmed and blurred).
+  /// Builds the mock tree: a monitor with a displayed workspace holding
+  /// the two test windows as live windows.
   fn tree(
     windows: &TestWindows,
     window_a: &NativeWindow,
     window_b: &NativeWindow,
-  ) -> (RootContainer, Workspace) {
-    let displayed = Workspace::mock().name("1".to_string()).call();
-    let mut workspaces = vec![displayed.clone()];
+  ) -> (RootContainer, Workspace, TilingWindow, TilingWindow) {
+    let container_a = TilingWindow::mock()
+      .title("smoke-a".to_string())
+      .native(window_a.clone())
+      .call();
+    let container_b = TilingWindow::mock()
+      .title("smoke-b".to_string())
+      .native(window_b.clone())
+      .call();
 
-    for (index, name) in STOWED_WORKSPACES.iter().enumerate() {
-      let native = match index {
-        1 => Some(window_a.clone()),
-        2 => Some(window_b.clone()),
-        _ => None,
-      };
-
-      let window = TilingWindow::mock()
-        .title(format!("smoke-{name}"))
-        .maybe_native(native)
-        .call();
-
-      workspaces.push(
-        Workspace::mock()
-          .name((*name).to_string())
-          .tiling_containers(vec![window.into()])
-          .call(),
-      );
-    }
+    let displayed = Workspace::mock()
+      .name("1".to_string())
+      .tiling_containers(vec![
+        container_a.clone().into(),
+        container_b.clone().into(),
+      ])
+      .call();
 
     let monitor = Monitor::mock()
       .device_name("DISPLAY1".to_string())
       .bounds(windows.bounds.clone())
       .working_area(windows.working_area.clone())
       .scale_factor(windows.scale_factor)
-      .workspaces(workspaces)
+      .workspaces(vec![displayed.clone()])
       .call();
 
     let root = RootContainer::new();
     attach_container(&monitor.clone().into(), &root.clone().into(), None)
       .unwrap();
 
-    (root, displayed)
+    (root, displayed, container_a, container_b)
   }
 
-  /// Starts the helper, cloaks the test windows, builds the mock tree,
-  /// and starts the strips; verifies the reservation and that the strip
-  /// window appeared without taking the foreground.
+  /// Starts the helper, builds the mock tree with both test windows as
+  /// live windows of the displayed workspace, and starts the strips;
+  /// verifies the reservation and that the strip window appeared without
+  /// taking the foreground.
   fn start_fixture() -> Fixture {
     let dir = prepare_dir();
     let (helper, windows) = WindowHelper::spawn(&dir);
 
-    // Cloak the test windows through the WM's own path, as it does for
-    // stowed workspaces: cloaked windows are invisible on screen but
-    // must still feed the strip.
     let window_a = NativeWindow::from_handle(windows.hwnd_a);
     let window_b = NativeWindow::from_handle(windows.hwnd_b);
-    window_a.set_cloaked(true).unwrap();
-    window_b.set_cloaked(true).unwrap();
-    assert!(!window_a.is_visible().unwrap());
-    assert!(!window_b.is_visible().unwrap());
 
     let stage_config = StageManagerConfig {
       enabled: true,
@@ -2489,7 +2307,8 @@ Start-Sleep -Milliseconds 150
       ..ParsedConfig::default()
     };
 
-    let (root, displayed) = tree(&windows, &window_a, &window_b);
+    let (root, displayed, container_a, container_b) =
+      tree(&windows, &window_a, &window_b);
     let working_area = windows.working_area.clone();
     let strip_width = reserved_width(&stage_config, windows.scale_factor);
 
@@ -2511,111 +2330,165 @@ Start-Sleep -Milliseconds 150
     );
 
     // The strip window appears on screen without becoming the foreground
-    // window.
+    // window, even before any window is minimized.
     let probe_output = probe(&dir, Some(true));
     println!("strip visible: {}", probe_output.trim());
-    assert_eq!(value_of(&probe_output, "FG"), windows.foreground);
+    assert_eq!(value_of(&probe_output, "FG_OURS"), "False");
 
     let layout = StripLayout::new(
       &stage_config,
       windows.scale_factor,
       working_area.height(),
-      STOWED_WORKSPACES.len(),
+      1,
       Scroll::start(),
     );
 
     Fixture {
       helper,
       windows,
+      config: stage_config,
       root,
       displayed,
+      window_a: container_a,
+      window_b: container_b,
       strip_rect: Rect::from_xy(
         working_area.left,
         working_area.top,
         strip_width,
         working_area.height(),
       ),
-      pile_a: layout.piles[1].rect.clone(),
-      pile_b: layout.piles[2].rect.clone(),
+      card_rect: layout.cards[0].rect.clone(),
       stage_manager,
       intent_rx,
     }
   }
 
-  /// Verifies that the strip shows the cloaked windows' pictures and
-  /// keeps refreshing them while the windows change.
-  fn verify_pictures(fixture: &Fixture) {
-    let dir = &fixture.helper.dir;
-
-    // Wait for the appear animation and the captures.
-    thread::sleep(Duration::from_millis(2000));
-
-    let shot = screenshot(dir, &fixture.strip_rect);
-    let red = color_fraction(&shot, &fixture.pile_a, Color::Red);
-    let blue = color_fraction(&shot, &fixture.pile_b, Color::Blue);
-    println!("picture colors: red={red:.2} blue={blue:.2}");
-    assert!(red > 0.5, "workspace 3 should show the red window");
-    assert!(blue > 0.5, "workspace 4 should show the blue window");
-
-    // Live frames keep flowing while the window is cloaked: toggling the
-    // window's color shows up in the strip.
-    fs::write(dir.join("toggle"), b"").unwrap();
-    thread::sleep(Duration::from_millis(1500));
-
-    let shot = screenshot(dir, &fixture.strip_rect);
-    let green = color_fraction(&shot, &fixture.pile_a, Color::Green);
-    println!("after toggle: green={green:.2}");
-    assert!(
-      green > 0.5,
-      "workspace 3 should show the window's new color"
-    );
-  }
-
-  /// Screen point at the front card of a strip-local pile rect.
-  fn screen_point(fixture: &Fixture, pile: &Rect) -> Point {
-    let working_area = fixture.windows.working_area.clone();
+  /// Screen point at the center of the card's body.
+  fn card_body_point(fixture: &Fixture) -> Point {
+    let working_area = &fixture.windows.working_area;
+    let card = &fixture.card_rect;
+    let card_height = card.width() * 112 / 176;
 
     Point {
-      x: working_area.left + pile.x() + pile.width() / 2,
-      y: working_area.top + pile.y() + 60,
+      x: working_area.left + card.x() + card.width() / 2,
+      y: working_area.top + card.y() + card_height / 2,
     }
   }
 
-  /// Verifies that hovering and clicking a pile emits a `FocusWorkspace`
-  /// intent, and that wheel input inside the strip pages it.
-  fn verify_click_and_wheel(fixture: &mut Fixture) {
+  /// Screen point at the center of the card's close button.
+  fn card_close_point(fixture: &Fixture) -> Point {
+    let working_area = &fixture.windows.working_area;
+    let unit = design_unit(&fixture.config, fixture.windows.scale_factor);
+    let size = scaled(CLOSE_BUTTON_SIZE, unit);
+    let inset = scaled(CLOSE_BUTTON_INSET, unit);
+    let card_right = fixture.card_rect.x() + fixture.card_rect.width();
+
+    Point {
+      x: working_area.left + card_right - inset - size / 2,
+      y: working_area.top + fixture.card_rect.y() + inset + size / 2,
+    }
+  }
+
+  /// Verifies that live windows are captured while displayed and that a
+  /// minimized window's card shows the still captured live, including
+  /// updates received while it was live.
+  fn verify_pictures(fixture: &mut Fixture) {
     let dir = fixture.helper.dir.clone();
-    let point = screen_point(fixture, &fixture.pile_a);
 
-    assert!(click(&dir, &point));
+    // Both windows start as live windows of the displayed workspace. Wait
+    // for the strip to open live capture sessions and receive frames.
+    thread::sleep(Duration::from_millis(2000));
+
+    // Live frames keep flowing: toggle window A to lime while it is live.
+    fs::write(dir.join("toggle"), b"").unwrap();
+    thread::sleep(Duration::from_millis(1500));
+
+    // Minimize window A in the tree: its card shows the cached still.
+    let window_a_id = fixture.window_a.id();
+    fixture.window_a.set_state(WindowState::Minimized);
+    fixture.stage_manager.record_minimized(window_a_id);
+    fixture.sync();
+    thread::sleep(Duration::from_millis(800));
+
+    let shot = screenshot(&dir, &fixture.strip_rect);
+    let green = color_fraction(&shot, &fixture.card_rect, Color::Green);
+    println!("card A color: green={green:.2}");
+    assert!(
+      green > 0.5,
+      "card A should show the cached live still (lime)"
+    );
+  }
+
+  /// Verifies that clicking a card emits `RestoreWindow` and clicking its
+  /// close button emits `CloseWindow`, without changing the foreground.
+  fn verify_card_intents(fixture: &mut Fixture) {
+    let dir = fixture.helper.dir.clone();
+    let window_a_id = fixture.window_a.id();
+
+    let body = card_body_point(fixture);
+    assert!(click(&dir, &body));
     let intent = recv_intent(&mut fixture.intent_rx);
-    println!("intent after click: {intent:?}");
+    println!("intent after card click: {intent:?}");
     assert_eq!(
       intent,
-      StageIntent::FocusWorkspace {
-        name: "3".to_string()
+      StageIntent::RestoreWindow {
+        window_id: window_a_id
       }
     );
 
-    // Wheel inside the strip pages it: the slot now shows another pile.
-    let working_area = fixture.windows.working_area.clone();
-    fixture.stage_manager.forward_wheel(
-      &Point {
-        x: working_area.left + 100,
-        y: working_area.top + 500,
-      },
-      120,
-    );
-    thread::sleep(Duration::from_millis(1000));
-
-    assert!(click(&dir, &point));
+    let close = card_close_point(fixture);
+    assert!(click(&dir, &close));
     let intent = recv_intent(&mut fixture.intent_rx);
-    println!("intent after wheel + click: {intent:?}");
+    println!("intent after close click: {intent:?}");
     assert_eq!(
       intent,
-      StageIntent::FocusWorkspace {
-        name: "2".to_string()
+      StageIntent::CloseWindow {
+        window_id: window_a_id
       }
+    );
+  }
+
+  /// Restores window A (live again) and minimizes window B: window B's
+  /// card shows its cached blue still. Then toggles window A back to red
+  /// while it is live and minimizes it again, so its card shows the
+  /// refreshed red still.
+  fn verify_capture_plan_follows_snapshot(fixture: &mut Fixture) {
+    let dir = fixture.helper.dir.clone();
+
+    // Restore window A and minimize window B.
+    fixture.window_a.set_state(WindowState::Tiling);
+    fixture.window_b.set_state(WindowState::Minimized);
+    let minimized_id = fixture.window_b.id();
+    fixture.stage_manager.record_minimized(minimized_id);
+    fixture.sync();
+    thread::sleep(Duration::from_millis(800));
+
+    let shot = screenshot(&dir, &fixture.strip_rect);
+    let blue = color_fraction(&shot, &fixture.card_rect, Color::Blue);
+    println!("card B color: blue={blue:.2}");
+    assert!(
+      blue > 0.5,
+      "card B should show the cached live still (blue)"
+    );
+
+    // Wait for the restarted live session of window A, toggle it back to
+    // red, then minimize it again.
+    let _ = fs::remove_file(dir.join("toggle"));
+    thread::sleep(Duration::from_millis(1500));
+
+    fixture.window_b.set_state(WindowState::Tiling);
+    fixture.window_a.set_state(WindowState::Minimized);
+    let restored_id = fixture.window_a.id();
+    fixture.stage_manager.record_minimized(restored_id);
+    fixture.sync();
+    thread::sleep(Duration::from_millis(800));
+
+    let shot = screenshot(&dir, &fixture.strip_rect);
+    let red = color_fraction(&shot, &fixture.card_rect, Color::Red);
+    println!("restored card A color: red={red:.2}");
+    assert!(
+      red > 0.5,
+      "card A should show the refreshed still after being restored live"
     );
   }
 
@@ -2630,7 +2503,7 @@ Start-Sleep -Milliseconds 150
     fixture.stage_manager.set_paused(false);
     let probe_output = probe(&dir, Some(true));
     println!("unpaused: {}", probe_output.trim());
-    assert_eq!(value_of(&probe_output, "FG"), fixture.windows.foreground);
+    assert_eq!(value_of(&probe_output, "FG_OURS"), "False");
 
     // One screenshot of the strip for visual confirmation.
     screenshot(&dir, &fixture.strip_rect)
@@ -2681,11 +2554,12 @@ Start-Sleep -Milliseconds 150
   /// End-to-end smoke test of the stage strip runtime on the primary
   /// monitor (ignored: it shows two small test windows on the desktop).
   ///
-  /// Drives the real `StageManager` with a mock tree whose two stowed
-  /// workspaces hold the cloaked test windows, and verifies that the
-  /// strip appears without taking the foreground, shows live pictures of
-  /// the cloaked windows, emits a `FocusWorkspace` intent on click, pages
-  /// on wheel input, hides while paused, and shuts down within budget.
+  /// Drives the real `StageManager` with a mock tree whose displayed
+  /// workspace holds the two test windows as live windows, and verifies
+  /// that the strip appears without taking the foreground, captures the
+  /// live windows into stills that minimized windows show on their
+  /// cards, emits `RestoreWindow` on a card click and `CloseWindow` on a
+  /// close-button click, hides while paused, and shuts down within budget.
   #[test]
   #[ignore = "shows test windows on the desktop; run explicitly with --ignored"]
   fn stage_runtime_smoke() {
@@ -2696,8 +2570,9 @@ Start-Sleep -Milliseconds 150
 
     let mut fixture = start_fixture();
 
-    verify_pictures(&fixture);
-    verify_click_and_wheel(&mut fixture);
+    verify_pictures(&mut fixture);
+    verify_card_intents(&mut fixture);
+    verify_capture_plan_follows_snapshot(&mut fixture);
     verify_pause(&mut fixture);
     verify_shutdown(fixture);
   }

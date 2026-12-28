@@ -6,12 +6,12 @@ mod runtime;
 pub mod snapshot;
 pub mod spring;
 
-use std::collections::HashMap;
-
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tracing::{info, warn};
 use uuid::Uuid;
-use wm_common::{ParsedConfig, StageManagerConfig, StripSide};
+use wm_common::{
+  ParsedConfig, StageManagerConfig, StripSide, WindowState,
+};
 #[cfg(target_os = "windows")]
 use wm_platform::stage_capture;
 use wm_platform::Point;
@@ -20,9 +20,9 @@ use crate::{
   models::{Monitor, RootContainer},
   stage_manager::{
     intent::StageIntent,
-    snapshot::{build_snapshot, ActivationHistory, StageSnapshot},
+    snapshot::{build_snapshot, MinimizeOrder, StageSnapshot},
   },
-  traits::CommonGetters,
+  traits::{CommonGetters, WindowGetters},
 };
 
 /// Width reserved by the stage manager strip on a monitor.
@@ -37,9 +37,9 @@ pub struct StripReservation {
 
 /// State of the stage manager.
 ///
-/// Owns the workspace activation history, the channel through which the
-/// strips report user intents to the WM event loop, and (on Windows) the
-/// runtime that drives one strip thread per monitor.
+/// Owns the window minimize order, the channel through which the strips
+/// report user intents to the WM event loop, and (on Windows) the runtime
+/// that drives one strip thread per monitor.
 ///
 /// # Platform-specific
 ///
@@ -48,12 +48,8 @@ pub struct StripReservation {
 /// - **macOS**: The stage manager is unsupported; reservations are never
 ///   applied and nothing is spawned.
 pub struct StageManager {
-  /// Most to least recently activated workspaces.
-  activation_history: ActivationHistory,
-
-  /// Last displayed workspace per monitor device name, used to record
-  /// activation history whenever a monitor's displayed workspace changes.
-  last_displayed: HashMap<String, Uuid>,
+  /// Most to least recently minimized windows.
+  minimize_order: MinimizeOrder,
 
   /// Sender kept alive by the stage manager so the receiver never
   /// closes; cloned into every strip thread.
@@ -74,13 +70,12 @@ impl Default for StageManager {
 }
 
 impl StageManager {
-  /// Creates the stage manager state with an empty activation history.
+  /// Creates the stage manager state with an empty minimize order.
   pub fn new() -> Self {
     let (intent_tx, intent_rx) = mpsc::unbounded_channel();
 
     Self {
-      activation_history: ActivationHistory::new(),
-      last_displayed: HashMap::new(),
+      minimize_order: MinimizeOrder::new(),
       intent_tx,
       intent_rx: Some(intent_rx),
       #[cfg(target_os = "windows")]
@@ -88,13 +83,19 @@ impl StageManager {
     }
   }
 
-  /// Activation history of workspaces, as used when building snapshots.
+  /// Records that a window became minimized, making it the most recently
+  /// minimized window.
+  pub fn record_minimized(&mut self, window_id: Uuid) {
+    self.minimize_order.record(window_id);
+  }
+
+  /// Minimize order of windows, as used when building snapshots.
   ///
   /// Only for tests that build snapshots directly; the runtime is fed
   /// through [`StageManager::sync`].
   #[cfg(test)]
-  pub fn activation_history(&self) -> &ActivationHistory {
-    &self.activation_history
+  pub fn minimize_order(&self) -> &MinimizeOrder {
+    &self.minimize_order
   }
 
   /// Hands out the receiver of the intents emitted by the strips.
@@ -110,8 +111,7 @@ impl StageManager {
   ///
   /// Call on startup and after every config reload. An unchanged stage
   /// manager config keeps the running strips; a changed one stops them
-  /// and starts new ones on the next [`StageManager::sync`]. Logs the
-  /// `hide_method` warning of the config when it applies.
+  /// and starts new ones on the next [`StageManager::sync`].
   ///
   /// # Platform-specific
   ///
@@ -120,13 +120,6 @@ impl StageManager {
   /// - **macOS**: A warning is logged when the stage manager is enabled.
   #[cfg_attr(not(target_os = "windows"), allow(clippy::unused_self))]
   pub fn apply_config(&mut self, config: &ParsedConfig) {
-    if let Some(warning) = config
-      .stage_manager
-      .hide_method_warning(&config.general.hide_method)
-    {
-      warn!("{warning}");
-    }
-
     #[cfg(target_os = "windows")]
     {
       let stage_manager = &config.stage_manager;
@@ -169,9 +162,8 @@ impl StageManager {
     }
   }
 
-  /// Records each monitor's displayed workspace when it changes, prunes
-  /// workspaces that no longer exist from the activation history, and
-  /// feeds the strips with a snapshot of the container tree while
+  /// Prunes the minimize order of windows that are no longer minimized,
+  /// and feeds the strips with a snapshot of the container tree while
   /// applying the strip reservations to the monitors.
   ///
   /// Call before any layout is computed (e.g. as the first statement of
@@ -188,25 +180,24 @@ impl StageManager {
     #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
     config: &StageManagerConfig,
   ) -> bool {
-    let live_workspace_ids = root
+    let minimized_window_ids = root
       .descendants()
-      .filter_map(|container| {
-        container.as_workspace().map(CommonGetters::id)
-      })
+      .filter_map(|container| container.as_window_container().ok())
+      .filter(|window| window.state() == WindowState::Minimized)
+      .map(|window| window.id())
       .collect::<Vec<_>>();
 
-    self.activation_history.prune(live_workspace_ids);
-    self.record_displayed_workspaces(root);
+    self.minimize_order.prune(minimized_window_ids);
 
     #[cfg(target_os = "windows")]
     {
-      let history = &self.activation_history;
+      let order = &self.minimize_order;
 
       let Some(runtime) = &mut self.runtime else {
         return clear_reservations(root);
       };
 
-      let snapshot = build_snapshot(root, history, config);
+      let snapshot = build_snapshot(root, order, config);
       runtime.update(&snapshot);
 
       apply_reservations(root, &snapshot, config, runtime)
@@ -214,38 +205,6 @@ impl StageManager {
 
     #[cfg(not(target_os = "windows"))]
     clear_reservations(root)
-  }
-
-  /// Records the displayed workspace of every monitor in the activation
-  /// history whenever it differs from the last sync, and forgets monitors
-  /// that no longer exist.
-  fn record_displayed_workspaces(&mut self, root: &RootContainer) {
-    let monitors = root.monitors();
-
-    self.last_displayed.retain(|device_name, _| {
-      monitors.iter().any(|monitor| {
-        monitor.native_properties().device_name.as_str()
-          == device_name.as_str()
-      })
-    });
-
-    for monitor in monitors {
-      let device_name = monitor.native_properties().device_name;
-      let displayed_id = monitor
-        .displayed_workspace()
-        .map(|workspace| workspace.id());
-
-      if self.last_displayed.get(&device_name).copied() == displayed_id {
-        continue;
-      }
-
-      if let Some(workspace_id) = displayed_id {
-        self.activation_history.record(workspace_id);
-        self.last_displayed.insert(device_name, workspace_id);
-      } else {
-        self.last_displayed.remove(&device_name);
-      }
-    }
   }
 
   /// Hides the strips while the WM is paused and shows them again on
@@ -366,92 +325,69 @@ fn set_reservation(
 /// [`design_unit`]) at usage sites, so the whole strip scales
 /// proportionally with `card_width` and the monitor's scale factor.
 mod visuals {
-  /// Width of a pile card (the front layer of a pile).
+  /// Width of a card.
   pub const CARD_WIDTH: u32 = 176;
 
-  /// Height of a pile card (the front layer of a pile).
+  /// Height of a card.
   pub const CARD_HEIGHT: u32 = 112;
 
-  /// Height of a pile card relative to its width.
+  /// Height of a card relative to its width.
   // LINT: Card dimensions are small constants.
   #[allow(clippy::cast_precision_loss)]
   pub const CARD_ASPECT: f32 = CARD_HEIGHT as f32 / CARD_WIDTH as f32;
 
-  /// 3D tilt of a pile around its vertical axis, in degrees.
+  /// 3D tilt of a card around its vertical axis, in degrees.
   pub const TILT_DEG: f32 = 22.0;
 
   /// Distance of the camera in the perspective projection.
   pub const PERSPECTIVE_DISTANCE: f32 = 340.0;
 
-  /// Corner radius of a pile card.
+  /// Corner radius of a card.
   pub const CORNER_RADIUS: f32 = 8.0;
 
-  /// Offset of each extra stacked layer, moving inward (i.e. towards the
-  /// screen center) per extra layer.
-  pub const STACK_INWARD_PX: f32 = 9.0;
+  /// Gap between the bounding boxes of adjacent cards in the strip.
+  pub const CARD_PITCH: f32 = 36.0;
 
-  /// Vertical offset of each extra stacked layer, per extra layer.
-  pub const STACK_UP_PX: f32 = 8.0;
-
-  /// Size reduction of each extra stacked layer, per extra layer (e.g.
-  /// the second layer is 7% smaller than the front card).
-  pub const STACK_SHRINK: f32 = 0.07;
-
-  /// Gap between the bounding boxes of adjacent piles in the strip.
-  pub const PILE_PITCH: f32 = 36.0;
-
-  /// Margin between the screen edge and the piles, and between the piles
+  /// Margin between the screen edge and the cards, and between the cards
   /// and tiled windows.
   pub const EDGE_MARGIN: f32 = 24.0;
 
-  /// Tilt of a pile while hovered, in degrees.
+  /// Tilt of a card while hovered, in degrees.
   pub const HOVER_TILT_DEG: f32 = 7.0;
 
-  /// Scale of a pile while hovered.
+  /// Scale of a card while hovered.
   pub const HOVER_SCALE: f32 = 1.06;
 
-  /// Additional margin kept between the enlarged (hovered) pile and
+  /// Additional margin kept between the enlarged (hovered) card and
   /// tiled windows.
   pub const INNER_MARGIN: f32 = 24.0;
 
-  /// Height of the label shown below a pile.
+  /// Height of the label shown below a card.
   pub const LABEL_HEIGHT: f32 = 24.0;
 
-  /// Font size of pile labels.
+  /// Font size of card labels.
   pub const LABEL_FONT_SIZE: f32 = 12.0;
 
-  /// Font size of pile badges.
-  pub const BADGE_FONT_SIZE: f32 = 11.0;
-
-  /// Size of a pile's badge.
-  pub const BADGE_SIZE: (f32, f32) = (24.0, 16.0);
-
-  /// Inset of a pile's badge from the front card's corner.
-  pub const BADGE_INSET: f32 = 8.0;
-
-  /// Size of a pile's close button.
+  /// Size of a card's close button.
   pub const CLOSE_BUTTON_SIZE: f32 = 20.0;
 
-  /// Inset of a pile's close button from the front card's corner.
+  /// Inset of a card's close button from the card's corner.
   pub const CLOSE_BUTTON_INSET: f32 = 4.0;
 
-  /// Opacity multiplier applied to edge-faded piles.
+  /// Opacity multiplier applied to edge-faded cards.
   pub const EDGE_FADE_OPACITY: f32 = 0.6;
 
-  /// Scale a pile starts at when it appears.
+  /// Scale a card starts at when it appears.
   pub const APPEAR_SCALE: f32 = 0.9;
 
   /// Size of a placeholder card's icon.
   pub const ICON_SIZE: f32 = 48.0;
 
-  /// Gaussian blur sigma of edge-faded piles.
+  /// Gaussian blur sigma of edge-faded cards.
   pub const BLUR_SIGMA: f32 = 6.0;
 
-  /// Inset of a placeholder card's title from the card edges.
-  pub const TITLE_INSET: f32 = 8.0;
-
-  /// Maximum number of piles shown in the strip when `max_cards` is unset
-  /// in the user config.
+  /// Maximum number of cards shown in the strip when `max_cards` is
+  /// unset in the user config.
   pub const DEFAULT_MAX_CARDS: u32 = 6;
 }
 
@@ -482,9 +418,9 @@ pub(crate) fn scaled(value: f32, unit: f32) -> i32 {
 /// pixels.
 ///
 /// The reserved width consists of the edge margin, the on-screen width of
-/// a pile in its hover state, and an inner margin, all scaled by the
+/// a card in its hover state, and an inner margin, all scaled by the
 /// design unit (`scale_factor * card_width / 176`) so that the reserved
-/// width scales proportionally with `card_width` and the enlarged pile
+/// width scales proportionally with `card_width` and the enlarged card
 /// never touches tiled windows.
 ///
 /// Returns 0 when the stage manager is disabled.
@@ -541,9 +477,18 @@ pub fn reserved_width(
 
 #[cfg(test)]
 mod tests {
-  use wm_common::StageManagerConfig;
+  use wm_common::{StageManagerConfig, WindowState};
 
-  use crate::stage_manager::reserved_width;
+  use crate::{
+    commands::container::attach_container,
+    models::{Monitor, NonTilingWindow, RootContainer, Workspace},
+    stage_manager::{
+      reserved_width,
+      snapshot::{build_snapshot, CardSnapshot},
+      StageManager,
+    },
+    traits::{CommonGetters, WindowGetters},
+  };
 
   /// Creates an enabled stage manager config with default visuals.
   fn enabled_config() -> StageManagerConfig {
@@ -551,6 +496,21 @@ mod tests {
       enabled: true,
       ..StageManagerConfig::default()
     }
+  }
+
+  /// Titles of the cards of the first monitor's strip in a snapshot.
+  fn card_titles(
+    root: &RootContainer,
+    state: &StageManager,
+  ) -> Vec<String> {
+    let snapshot =
+      build_snapshot(root, state.minimize_order(), &enabled_config());
+
+    snapshot.monitors[0]
+      .cards
+      .iter()
+      .map(|card| card.title.clone())
+      .collect()
   }
 
   #[test]
@@ -587,5 +547,98 @@ mod tests {
 
     assert_eq!(reserved_width(&enabled_config(), 1.0) * 2, 470);
     assert_eq!(reserved_width(&config, 1.0), 470);
+  }
+
+  /// `sync` prunes windows that are no longer minimized from the minimize
+  /// order, so a window that is minimized again without being recorded
+  /// falls back to focus order behind recorded windows.
+  #[test]
+  fn sync_prunes_restored_windows_from_minimize_order() {
+    let w1 = NonTilingWindow::mock()
+      .title("w1".to_string())
+      .state(WindowState::Minimized)
+      .call();
+    let w2 = NonTilingWindow::mock()
+      .title("w2".to_string())
+      .state(WindowState::Minimized)
+      .call();
+
+    let displayed = Workspace::mock()
+      .name("1".to_string())
+      .non_tiling_windows(vec![w1.clone(), w2.clone()])
+      .call();
+    let monitor = Monitor::mock().workspaces(vec![displayed]).call();
+    let root = RootContainer::new();
+    attach_container(&monitor.clone().into(), &root.clone().into(), None)
+      .unwrap();
+
+    let config = enabled_config();
+    let mut state = StageManager::new();
+
+    // w2 was minimized most recently, so it comes first.
+    state.record_minimized(w1.id());
+    state.record_minimized(w2.id());
+    state.sync(&root, &config);
+    assert_eq!(card_titles(&root, &state), vec!["w2", "w1"]);
+
+    // w2 is restored; `sync` prunes it from the minimize order.
+    w2.set_state(WindowState::Tiling);
+    state.sync(&root, &config);
+
+    // w2 is minimized again without being recorded: being unrecorded, it
+    // follows the still-recorded w1 in focus order.
+    w2.set_state(WindowState::Minimized);
+    assert_eq!(card_titles(&root, &state), vec!["w1", "w2"]);
+
+    // Recording w2 again moves it back to the front.
+    state.record_minimized(w2.id());
+    assert_eq!(card_titles(&root, &state), vec!["w2", "w1"]);
+  }
+
+  /// A recorded minimize is reflected in the next snapshot's cards with
+  /// the window's metadata.
+  #[test]
+  fn record_minimized_orders_cards_in_snapshot() {
+    let w1 = NonTilingWindow::mock()
+      .title("first".to_string())
+      .state(WindowState::Minimized)
+      .call();
+    let w2 = NonTilingWindow::mock()
+      .title("second".to_string())
+      .state(WindowState::Minimized)
+      .call();
+
+    let displayed = Workspace::mock()
+      .name("1".to_string())
+      .non_tiling_windows(vec![w1.clone(), w2.clone()])
+      .call();
+    let monitor = Monitor::mock().workspaces(vec![displayed]).call();
+    let root = RootContainer::new();
+    attach_container(&monitor.clone().into(), &root.clone().into(), None)
+      .unwrap();
+
+    let mut state = StageManager::new();
+    state.record_minimized(w1.id());
+    state.record_minimized(w2.id());
+    state.sync(&root, &enabled_config());
+
+    let snapshot =
+      build_snapshot(&root, state.minimize_order(), &enabled_config());
+
+    assert_eq!(
+      snapshot.monitors[0].cards,
+      vec![
+        CardSnapshot {
+          window_id: w2.id(),
+          native_window_id: w2.native().id(),
+          title: "second".to_string(),
+        },
+        CardSnapshot {
+          window_id: w1.id(),
+          native_window_id: w1.native().id(),
+          title: "first".to_string(),
+        },
+      ]
+    );
   }
 }

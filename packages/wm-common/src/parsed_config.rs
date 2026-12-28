@@ -29,12 +29,12 @@ pub struct StageManagerConfig {
   /// Side of the screen that the strip is docked to.
   pub side: StripSide,
 
-  /// Width of a pile card in logical pixels.
+  /// Width of a card in logical pixels.
   #[serde(deserialize_with = "deserialize_card_width")]
   pub card_width: u32,
 
-  /// Maximum number of piles shown in the strip at once. Defaults to as
-  /// many piles as fit on the monitor.
+  /// Maximum number of visible cards shown in the strip at once. Defaults
+  /// to as many cards as fit on the monitor.
   #[serde(deserialize_with = "deserialize_max_cards")]
   pub max_cards: Option<u32>,
 }
@@ -558,47 +558,4 @@ where
   }
 
   Ok(max_cards)
-}
-
-impl StageManagerConfig {
-  /// User-facing warning for an incompatible hide method.
-  ///
-  /// Window pictures in the stage manager strip require windows to be
-  /// cloaked; hidden windows (via `general.hide_method`) cannot be
-  /// captured. Returns `Some` with the warning message only when the
-  /// stage manager is enabled and the hide method is not
-  /// [`HideMethod::Cloak`].
-  #[must_use]
-  pub fn hide_method_warning(
-    &self,
-    hide_method: &HideMethod,
-  ) -> Option<String> {
-    if self.enabled && *hide_method != HideMethod::Cloak {
-      Some(String::from(
-        "Stage Manager window pictures require `general.hide_method: 'cloak'`.",
-      ))
-    } else {
-      None
-    }
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use super::{HideMethod, StageManagerConfig};
-
-  #[test]
-  fn hide_method_warning_depends_on_enabled_and_hide_method() {
-    let enabled = StageManagerConfig {
-      enabled: true,
-      ..StageManagerConfig::default()
-    };
-
-    let warning = enabled.hide_method_warning(&HideMethod::Hide);
-    assert!(warning.is_some_and(|message| message.contains("cloak")));
-
-    let disabled = StageManagerConfig::default();
-    assert!(disabled.hide_method_warning(&HideMethod::Hide).is_none());
-    assert!(enabled.hide_method_warning(&HideMethod::Cloak).is_none());
-  }
 }
