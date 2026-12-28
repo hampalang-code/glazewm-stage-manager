@@ -23,6 +23,21 @@ pub fn handle_window_focused(
   let focused_container =
     state.focused_container().context("No focused container.")?;
 
+  // WinEvents are delivered asynchronously, and the WM thread can be busy
+  // for a while (e.g. restoring the windows of a stage switch), so a
+  // queued foreground event can describe a window whose activation was
+  // already superseded by a later one. Such a stale event carries no
+  // state: taking it as a manual focus change would desynchronize the
+  // WM's focus container from the actual foreground window.
+  #[cfg(target_os = "windows")]
+  if state
+    .dispatcher
+    .focused_window()
+    .is_ok_and(|foreground| foreground != *native_window)
+  {
+    return Ok(());
+  }
+
   // Update the focus sync state. If the OS focused window is not same as
   // the WM's focused container, then the focus is not synced.
   state.is_focus_synced = match focused_container.as_window_container() {

@@ -226,12 +226,16 @@ A spring's duration is its 2 % settling time.
   window's native restore is the last foreground grab; then `Focus` on the front window;
   then `SetMinimized` on every window of the card's workspace (the workspace of its front
   window still in the tree) whose state is not `Minimized` and whose `process_name` is
-  none of the card's `stage_app_keys`, in focus order. The minimizes come last because a
-  minimize is asynchronous: the window's WM state becomes `Minimized` only when its OS
-  event arrives (`handle_window_minimized`), and a redraw of the workspace before that
-  (the restores queue one) would restore the window again (`platform_sync`'s
-  `reposition_window` restores a natively minimized window whose WM state is not
-  `Minimized`). Windows of the card's stage applications that are already visible stay
+  none of the card's `stage_app_keys`, in focus order. The minimizes come last, and they
+  have to survive the asynchronous minimize: a window's WM state becomes `Minimized` only
+  when its OS event arrives (`handle_window_minimized`), and in the meantime the WM still
+  treats it as a visible window. `update_window_state` therefore records a requested
+  minimize in the window's cached `is_minimized` flag at once, and that flag guards every
+  path that would show the window again before its event arrives: `reposition_window`
+  does not restore it (`needs_native_restore` — the sibling redraw that another window's
+  minimize queues would otherwise restore it), and `windows_to_bring_to_front` skips it
+  (`set_z_order` shows the windows it reorders, `SWP_SHOWWINDOW`). The explicit restore
+  paths (`set_tiling`, `set_non_tiling` to a visible state) clear the flag again. Windows of the card's stage applications that are already visible stay
   visible; windows of other applications on other workspaces are untouched; card windows
   that left the tree are skipped, and a card whose windows are all gone yields no
   command. Before running the commands, `apply_intent` records the subjects of the planned
@@ -240,7 +244,11 @@ A spring's duration is its 2 % settling time.
   the commands in order and then restarts the focus override
   (`WmState::unmanaged_or_minimized_timestamp = now`), so that for 100 ms the OS focus
   changes caused by the minimizes are reassigned to the WM's focus container
-  (`handle_window_focused::should_override_focus`). Only card clicks switch stages:
+  (`handle_window_focused::should_override_focus`). Foreground events are delivered
+  asynchronously and can queue up behind the restores, so on Windows
+  `handle_window_focused` also ignores an event whose window is no longer the foreground
+  window (`Dispatcher::focused_window`): a stale activation of a restored back window
+  must not be taken as a manual focus change. Only card clicks switch stages:
   Alt+Tab, the taskbar and clicking windows never do.
 - **Drag to stage.** Moving the cursor 8 logical px or more while the left button is
   down on a card starts dragging it (`is_dragging`). The dragged card follows the cursor
@@ -349,10 +357,13 @@ StageIntent  ◄─────────────────────�
 - **Drag tracking by polling.** The overlay window never activates (`WS_EX_NOACTIVATE`,
   `MA_NOACTIVATE`), so it receives no mouse input once the cursor leaves it, and mouse
   capture cannot help (capture only redirects input the capturing window is already
-  entitled to). While the presenter reports a drag, the strip thread therefore polls
-  `stage_strip::cursor_position` (`GetCursorPos`) and `is_left_button_down`
-  (`GetAsyncKeyState`) every iteration and feeds the cursor to the presenter; a release
-  ends the drag and emits the drop intent.
+  entitled to). While the presenter reports a press (`is_pressed`: a card is pressed
+  with the left button, whether or not it is a drag yet), the strip thread therefore
+  polls `stage_strip::cursor_position` (`GetCursorPos`) and `is_left_button_down`
+  (`GetAsyncKeyState`) every iteration and feeds the cursor to the presenter, so a drag
+  can start from a polled position too — Windows coalesces a quick movement out of the
+  235 px window into one move that is never delivered; a release ends the press or drag
+  and emits the intent.
 - **Overlay window during a drag.** While the presenter reports a drag, the strip thread
   resizes the overlay window and its canvas to the monitor's whole working area
   (`StripState::sync_drag_window`: `StripWindow::set_window_rect`, then

@@ -129,6 +129,12 @@ fn sync_focus(
 ///  * Focus has changed to a different window.
 ///  * Focused window's state has changed (e.g. tiling -> floating).
 ///  * Focused window has moved to a different workspace.
+///
+/// Minimized windows are never brought to front: `set_z_order` shows the
+/// window, which would restore a window whose minimize is still in flight
+/// (the WM asked the OS to minimize it, but its `Minimized` event has not
+/// updated the window's state yet). Such a window is skipped both when the
+/// cached minimize flag is set and when the OS already reports it iconic.
 fn windows_to_bring_to_front(
   focused_container: &Container,
   state: &WmState,
@@ -170,6 +176,10 @@ fn windows_to_bring_to_front(
 
             is_floating_or_tiling
               && window.state().is_same_state(&focused_descendant.state())
+          })
+          .filter(|window| {
+            !window.native_properties().is_minimized
+              && !window.native().is_minimized().unwrap_or(false)
           })
           .collect(),
         None => vec![],
@@ -346,6 +356,36 @@ fn redraw_containers(
   Ok(())
 }
 
+/// Whether `reposition_window` has to restore a window natively before it
+/// can be positioned: a maximized window that should not be, or a
+/// minimized one that should be visible.
+///
+/// `minimize_pending` is the cached `is_minimized` flag, which
+/// `update_window_state` sets as soon as it asks the OS to minimize a
+/// window. Until that window's `Minimized` event arrives its WM state is
+/// still a visible one, so a redraw in the meantime (e.g. the sibling
+/// redraw another window's minimize queues) must not restore it — that
+/// would silently undo the minimize.
+#[allow(clippy::fn_params_excessive_bools)]
+fn needs_native_restore(
+  state: &WindowState,
+  minimize_pending: bool,
+  native_minimized: bool,
+  native_maximized: bool,
+) -> bool {
+  match state {
+    // Restore when transitioning from maximized fullscreen to
+    // non-maximized fullscreen.
+    WindowState::Fullscreen(fullscreen) => {
+      !fullscreen.maximized && native_maximized
+    }
+    // No need to restore a window that will be minimized; transitioning
+    // from maximized to minimized works without restoring.
+    WindowState::Minimized => false,
+    _ => !minimize_pending && (native_minimized || native_maximized),
+  }
+}
+
 fn reposition_window(
   window: &WindowContainer,
   hide_corner: HideCorner,
@@ -410,21 +450,12 @@ fn reposition_window(
 
       // Restore window if it's minimized/maximized and shouldn't be. This
       // is needed to be able to move and resize it.
-      let should_restore = match &window.state() {
-        // Need to restore window if transitioning from maximized
-        // fullscreen to non-maximized fullscreen.
-        WindowState::Fullscreen(fullscreen) => {
-          !fullscreen.maximized && window.native().is_maximized()?
-        }
-        // No need to restore window if it'll be minimized. Transitioning
-        // from maximized to minimized works without having to
-        // restore.
-        WindowState::Minimized => false,
-        _ => {
-          window.native().is_minimized()?
-            || window.native().is_maximized()?
-        }
-      };
+      let should_restore = needs_native_restore(
+        &window.state(),
+        window.native_properties().is_minimized,
+        window.native().is_minimized()?,
+        window.native().is_maximized()?,
+      );
 
       if should_restore {
         // Restoring to position has the same effect as `ShowWindow` with
@@ -627,4 +658,145 @@ fn apply_transparency_effect(
   };
 
   _ = window.native().set_transparency(transparency);
+}
+
+#[cfg(test)]
+mod tests {
+  use tokio::sync::mpsc;
+  use wm_common::{FullscreenStateConfig, WindowState};
+  use wm_platform::Dispatcher;
+
+  use crate::{
+    commands::{
+      container::{attach_container, set_focused_descendant},
+      general::platform_sync::{
+        needs_native_restore, windows_to_bring_to_front,
+      },
+    },
+    models::{
+      Monitor, RootContainer, TilingWindow, WindowContainer, Workspace,
+    },
+    traits::WindowGetters,
+    wm_state::WmState,
+  };
+
+  /// A displayed workspace with three tiling windows (`a` focused) on one
+  /// monitor, with its workspace queued for a z-order update.
+  fn state_with_windows() -> (WmState, TilingWindow, TilingWindow) {
+    let a = TilingWindow::mock().title("a".to_string()).call();
+    let b = TilingWindow::mock().title("b".to_string()).call();
+    let c = TilingWindow::mock().title("c".to_string()).call();
+
+    let workspace = Workspace::mock()
+      .name("1".to_string())
+      .tiling_containers(vec![
+        a.clone().into(),
+        b.clone().into(),
+        c.clone().into(),
+      ])
+      .call();
+    let monitor =
+      Monitor::mock().workspaces(vec![workspace.clone()]).call();
+    let root = RootContainer::new();
+    attach_container(&monitor.clone().into(), &root.clone().into(), None)
+      .unwrap();
+
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    let mut state = WmState::new(Dispatcher::mock(), event_tx, exit_tx);
+    state.root_container = root;
+    set_focused_descendant(&a.clone().into(), None);
+    state.pending_sync.queue_workspace_to_reorder(workspace);
+
+    (state, a, b)
+  }
+
+  /// Windows whose minimize is still in flight (cached flag set by the
+  /// WM's minimize request) are not brought to front: `set_z_order` would
+  /// show, i.e. restore, them.
+  #[test]
+  fn windows_being_minimized_are_not_brought_to_front() {
+    let (state, a, b) = state_with_windows();
+
+    let titles = |windows: Vec<WindowContainer>| {
+      let mut titles: Vec<String> = windows
+        .iter()
+        .map(|window| window.native_properties().title)
+        .collect();
+      titles.sort();
+      titles
+    };
+
+    assert_eq!(
+      titles(
+        windows_to_bring_to_front(&a.clone().into(), &state).unwrap()
+      ),
+      vec!["a", "b", "c"]
+    );
+
+    b.update_native_properties(|properties| {
+      properties.is_minimized = true;
+    });
+
+    assert_eq!(
+      titles(
+        windows_to_bring_to_front(&a.clone().into(), &state).unwrap()
+      ),
+      vec!["a", "c"],
+      "a window with a pending minimize must not be shown again"
+    );
+  }
+
+  /// A redraw must not restore a window whose minimize the WM requested
+  /// but whose `Minimized` event has not arrived yet; only a window that
+  /// is natively minimized or maximized without such a pending request is
+  /// restored, and a window about to be minimized never is.
+  #[test]
+  fn pending_minimize_is_not_undone_by_a_redraw() {
+    assert!(needs_native_restore(
+      &WindowState::Tiling,
+      false,
+      true,
+      false
+    ));
+    assert!(!needs_native_restore(
+      &WindowState::Tiling,
+      true,
+      true,
+      false
+    ));
+    assert!(!needs_native_restore(
+      &WindowState::Tiling,
+      true,
+      false,
+      true
+    ));
+    // Fullscreen windows are restored only when they should not be
+    // maximized.
+    let fullscreen = FullscreenStateConfig {
+      maximized: false,
+      ..FullscreenStateConfig::default()
+    };
+    assert!(needs_native_restore(
+      &WindowState::Fullscreen(fullscreen.clone()),
+      false,
+      false,
+      true
+    ));
+    assert!(!needs_native_restore(
+      &WindowState::Fullscreen(FullscreenStateConfig {
+        maximized: true,
+        ..fullscreen
+      }),
+      false,
+      false,
+      true
+    ));
+    assert!(!needs_native_restore(
+      &WindowState::Minimized,
+      false,
+      true,
+      true
+    ));
+  }
 }

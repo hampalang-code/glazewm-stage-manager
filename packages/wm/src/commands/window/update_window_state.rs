@@ -82,6 +82,12 @@ fn set_tiling(
 
   let tiling_window = window.to_tiling(config.value.gaps.clone());
 
+  // A tiling window is visible: drop a pending minimize (set when the WM
+  // asked the OS to minimize it) so the redraw may restore it natively.
+  tiling_window.update_native_properties(|properties| {
+    properties.is_minimized = false;
+  });
+
   // Replace the original window with the created tiling window.
   replace_container(
     &tiling_window.clone().into(),
@@ -133,8 +139,23 @@ fn set_non_tiling(
 
     // TODO: Instead of doing the platform call directly here, instead add
     // a `queue_state_change` method to `PendingSync`.
-    if let Err(err) = window.native().minimize() {
-      warn!("Failed to minimize window: {}", err);
+    //
+    // The result is bound first: `native()` lends a `Ref` that lives for
+    // the whole `match`, and the cached flag below needs a mutable
+    // borrow.
+    let minimized = window.native().minimize();
+
+    match minimized {
+      Ok(()) => {
+        // The OS minimize is asynchronous and the window's state only
+        // becomes `Minimized` once its event arrives. Record the pending
+        // minimize now, so that nothing (e.g. a z-order update, which
+        // shows the window) restores the window in the meantime.
+        window.update_native_properties(|properties| {
+          properties.is_minimized = true;
+        });
+      }
+      Err(err) => warn!("Failed to minimize window: {}", err),
     }
 
     return Ok(window);
@@ -156,6 +177,12 @@ fn set_non_tiling(
         state.pending_sync.queue_workspace_to_reorder(workspace);
       }
 
+      // The window is about to be visible again (never minimized here):
+      // drop the pending minimize so the redraw may restore it natively.
+      window.update_native_properties(|properties| {
+        properties.is_minimized = false;
+      });
+
       window.set_state(target_state);
       state.pending_sync.queue_container_to_redraw(window.clone());
 
@@ -163,6 +190,15 @@ fn set_non_tiling(
     }
     WindowContainer::TilingWindow(window) => {
       let parent = window.parent().context("No parent")?;
+
+      // Reached for `Minimized` only when a minimize is already pending;
+      // for every other target the window is about to be visible, so the
+      // pending minimize is dropped and the redraw may restore it.
+      if target_state != WindowState::Minimized {
+        window.update_native_properties(|properties| {
+          properties.is_minimized = false;
+        });
+      }
 
       let non_tiling_window = window.to_non_tiling(
         target_state.clone(),
