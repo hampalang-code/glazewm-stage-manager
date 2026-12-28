@@ -146,8 +146,10 @@ fn switch_commands(
 /// Runs a strip intent on the WM thread.
 ///
 /// Switching and closing run the commands planned by [`commands_for`]
-/// one after another. Grouping changes the stage manager's groups and
-/// syncs the strips with the new snapshot.
+/// one after another; a switch first records the windows it minimizes, so
+/// their minimize keeps their applications in their groups. Grouping
+/// changes the stage manager's groups and syncs the strips with the new
+/// snapshot.
 ///
 /// After a stage switch, the focus override window is restarted: the
 /// minimizes change the OS focus asynchronously, and within the next
@@ -168,20 +170,47 @@ pub fn apply_intent(
       sync_strips(wm, config)
     }
     StageIntent::SwitchToCard { .. }
-    | StageIntent::CloseWindows { .. } => {
-      let commands = commands_for(&wm.state, intent);
-
-      for (command, subject_container_id) in commands {
-        wm.process_commands(&vec![command], subject_container_id, config)?;
-      }
-
-      if matches!(intent, StageIntent::SwitchToCard { .. }) {
-        wm.state.unmanaged_or_minimized_timestamp = Some(Instant::now());
-      }
-
-      Ok(())
-    }
+    | StageIntent::CloseWindows { .. } => run_commands(intent, wm, config),
   }
+}
+
+/// Runs the commands planned for a stage switch or a close, one after
+/// another.
+///
+/// A switch first records the windows its planned `SetMinimized`
+/// commands will minimize, so their minimize events do not detach their
+/// applications from their groups (see
+/// `StageManager::window_minimized`), and afterwards restarts the focus
+/// override.
+fn run_commands(
+  intent: &StageIntent,
+  wm: &mut WindowManager,
+  config: &mut UserConfig,
+) -> Result<()> {
+  let commands = commands_for(&wm.state, intent);
+  let is_switch = matches!(intent, StageIntent::SwitchToCard { .. });
+
+  if is_switch {
+    let minimized: Vec<Uuid> = commands
+      .iter()
+      .filter(|(command, _)| {
+        matches!(command, InvokeCommand::SetMinimized)
+      })
+      .filter_map(|(_, subject_container_id)| *subject_container_id)
+      .collect();
+
+    wm.state.stage_manager.note_switch_minimized(&minimized);
+  }
+
+  for (command, subject_container_id) in commands {
+    wm.process_commands(&vec![command], subject_container_id, config)?;
+  }
+
+  if is_switch {
+    wm.state.unmanaged_or_minimized_timestamp = Some(Instant::now());
+  }
+
+  Ok(())
 }
 
 /// Rebuilds the strip snapshots after the groups changed.

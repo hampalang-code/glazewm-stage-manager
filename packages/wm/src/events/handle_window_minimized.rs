@@ -37,6 +37,10 @@ pub fn handle_window_minimized(
       )?;
 
       state.stage_manager.record_minimized(window.id());
+      state.stage_manager.window_minimized(
+        window.id(),
+        &window.native_properties().process_name,
+      );
 
       // Clear the drag state, as a window can be minimized while
       // being dragged (e.g. via `toggle-minimized`).

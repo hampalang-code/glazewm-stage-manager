@@ -7,7 +7,10 @@ mod runtime;
 pub mod snapshot;
 pub mod spring;
 
-use std::collections::HashSet;
+use std::{
+  collections::{HashMap, HashSet},
+  time::{Duration, Instant},
+};
 
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tracing::{info, warn};
@@ -28,6 +31,10 @@ use crate::{
   },
   traits::{CommonGetters, WindowGetters},
 };
+
+/// Time after which a recorded stage-switch minimize that never happened
+/// is forgotten.
+const SWITCH_MINIMIZE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Width reserved by the stage manager strip on a monitor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,9 +62,16 @@ pub struct StageManager {
   /// Most to least recently minimized windows.
   minimize_order: MinimizeOrder,
 
-  /// Applications that share a card, held in memory until ungrouped or
-  /// until an application has no window in the tree anymore.
+  /// Applications that share a card, held in memory until ungrouped,
+  /// until an application is minimized on its own (see
+  /// [`StageManager::window_minimized`]), or until an application has no
+  /// window in the tree anymore.
   groups: AppGroups,
+
+  /// Windows a stage switch is about to minimize, with the time they were
+  /// recorded at. Their minimize keeps their applications in their
+  /// groups.
+  switch_minimized: HashMap<Uuid, Instant>,
 
   /// Sender kept alive by the stage manager so the receiver never
   /// closes; cloned into every strip thread.
@@ -86,6 +100,7 @@ impl StageManager {
     Self {
       minimize_order: MinimizeOrder::new(),
       groups: AppGroups::new(),
+      switch_minimized: HashMap::new(),
       intent_tx,
       intent_rx: Some(intent_rx),
       #[cfg(target_os = "windows")]
@@ -99,11 +114,43 @@ impl StageManager {
     self.minimize_order.record(window_id);
   }
 
+  /// Records the windows a stage switch is about to minimize
+  /// (`SetMinimized` commands it planned for other applications' visible
+  /// windows).
+  ///
+  /// A recorded window's minimize keeps its application in its group (see
+  /// [`StageManager::window_minimized`]); recordings expire after
+  /// [`SWITCH_MINIMIZE_TIMEOUT`] in [`StageManager::sync`].
+  pub fn note_switch_minimized(&mut self, window_ids: &[Uuid]) {
+    let now = Instant::now();
+
+    for window_id in window_ids {
+      self.switch_minimized.insert(*window_id, now);
+    }
+  }
+
+  /// Handles a window that became minimized outside a stage switch: the
+  /// window's application leaves its group (the whole application, not
+  /// just the window), and a group left with fewer than two applications
+  /// dissolves.
+  ///
+  /// A window recorded by [`StageManager::note_switch_minimized`] keeps
+  /// its groups instead; its recording is consumed. Call right after
+  /// [`StageManager::record_minimized`].
+  pub fn window_minimized(&mut self, window_id: Uuid, app_key: &str) {
+    if self.switch_minimized.remove(&window_id).is_some() {
+      return;
+    }
+
+    self.groups.ungroup(&[app_key.to_string()]);
+  }
+
   /// Groups the applications of `a` and `b` into one card.
   ///
   /// Every existing group that contains any of the keys is merged into the
-  /// new group as well. The group lives in memory until it is ungrouped or
-  /// one of its applications has no window in the tree anymore.
+  /// new group as well. The group lives in memory until it is ungrouped,
+  /// an application is minimized on its own, or one of its applications
+  /// has no window in the tree anymore.
   pub fn group(&mut self, a: &[String], b: &[String]) {
     self.groups.group(a, b);
   }
@@ -130,6 +177,17 @@ impl StageManager {
   #[cfg(test)]
   pub fn minimize_order(&self) -> &MinimizeOrder {
     &self.minimize_order
+  }
+
+  /// Moves the recorded time of every switch-minimized window id `age`
+  /// into the past, so the expiry rule can be checked without waiting.
+  #[cfg(test)]
+  fn age_switch_minimized(&mut self, age: Duration) {
+    let now = Instant::now();
+
+    for recorded_at in self.switch_minimized.values_mut() {
+      *recorded_at = now.checked_sub(age).unwrap_or(now);
+    }
   }
 
   /// Hands out the receiver of the intents emitted by the strips.
@@ -227,6 +285,13 @@ impl StageManager {
       .collect();
 
     self.minimize_order.prune(minimized_window_ids);
+
+    // A switch minimize that never happened must not protect the window's
+    // application from detaching forever.
+    let now = Instant::now();
+    self.switch_minimized.retain(|_, recorded_at| {
+      now.saturating_duration_since(*recorded_at) < SWITCH_MINIMIZE_TIMEOUT
+    });
 
     // An application is only kept in a group while it still has a window
     // in the tree.
@@ -578,6 +643,9 @@ pub fn reserved_width(
 
 #[cfg(test)]
 mod tests {
+  use std::time::Duration;
+
+  use uuid::Uuid;
   use wm_common::{StageManagerConfig, WindowState};
 
   use crate::{
@@ -590,6 +658,11 @@ mod tests {
     },
     traits::{CommonGetters, WindowGetters},
   };
+
+  /// Builds a key list from string literals.
+  fn keys(values: &[&str]) -> Vec<String> {
+    values.iter().map(ToString::to_string).collect()
+  }
 
   /// Creates an enabled stage manager config with default visuals.
   fn enabled_config() -> StageManagerConfig {
@@ -766,6 +839,105 @@ mod tests {
         },
       ]
     );
+  }
+
+  /// A recorded switch minimize does not detach an application from its
+  /// group (see [`StageManager::window_minimized`]); the recording is
+  /// consumed by the first minimize of that window, so a later minimize
+  /// detaches the application.
+  #[test]
+  fn switch_minimize_keeps_the_group_and_is_consumed_once() {
+    let mut state = StageManager::new();
+    state.group(&keys(&["a"]), &keys(&["b"]));
+    let minimized = Uuid::new_v4();
+    state.note_switch_minimized(&[minimized]);
+
+    state.window_minimized(minimized, "b");
+    assert_eq!(
+      state.groups().groups(),
+      &[keys(&["a", "b"])],
+      "a window minimized by a stage switch must not detach its app"
+    );
+
+    // The recording was consumed: the next minimize of the application
+    // (even of the same window) detaches it.
+    state.window_minimized(minimized, "b");
+    assert_eq!(state.groups().groups(), &[] as &[Vec<String>]);
+  }
+
+  /// Minimizing a window of a grouped application on the user's behalf
+  /// detaches the whole application from its group; a group left with
+  /// fewer than two applications dissolves. An ungrouped application
+  /// leaves the groups unchanged.
+  #[test]
+  fn window_minimized_detaches_the_app_from_its_group() {
+    let mut state = StageManager::new();
+    state.group(&keys(&["a"]), &keys(&["b"]));
+    state.group(&keys(&["c"]), &keys(&["d"]));
+
+    state.window_minimized(Uuid::new_v4(), "a");
+    assert_eq!(
+      state.groups().groups(),
+      &[keys(&["c", "d"])],
+      "the whole application leaves its group"
+    );
+
+    state.window_minimized(Uuid::new_v4(), "c");
+    assert_eq!(
+      state.groups().groups(),
+      &[] as &[Vec<String>],
+      "a group left with one application dissolves"
+    );
+
+    state.window_minimized(Uuid::new_v4(), "z");
+    assert_eq!(state.groups().groups(), &[] as &[Vec<String>]);
+  }
+
+  /// A switch minimize recording expires after 10 s: the recorded
+  /// window's minimize detaches its application again once the next
+  /// `sync` has dropped the recording.
+  #[test]
+  fn switch_minimize_recordings_expire_after_ten_seconds() {
+    let w1 = NonTilingWindow::mock()
+      .title("w1".to_string())
+      .process_name("app-w1".to_string())
+      .state(WindowState::Minimized)
+      .call();
+    let w2 = NonTilingWindow::mock()
+      .title("w2".to_string())
+      .process_name("app-w2".to_string())
+      .state(WindowState::Minimized)
+      .call();
+
+    let displayed = Workspace::mock()
+      .name("1".to_string())
+      .non_tiling_windows(vec![w1.clone(), w2.clone()])
+      .call();
+    let monitor = Monitor::mock().workspaces(vec![displayed]).call();
+    let root = RootContainer::new();
+    attach_container(&monitor.clone().into(), &root.clone().into(), None)
+      .unwrap();
+
+    let config = enabled_config();
+    let mut state = StageManager::new();
+    state.group(&keys(&["app-w1"]), &keys(&["app-w2"]));
+
+    // Nine seconds after the recording, the minimize still keeps the
+    // group.
+    let w1_id = w1.id();
+    state.note_switch_minimized(&[w1_id]);
+    state.age_switch_minimized(Duration::from_secs(9));
+    state.sync(&root, &config);
+    state.window_minimized(w1_id, "app-w1");
+    assert_eq!(state.groups().groups(), &[keys(&["app-w1", "app-w2"])]);
+
+    // Ten seconds after a recording, `sync` drops it.
+    let w2_id = w2.id();
+    state.note_switch_minimized(&[w2_id]);
+    state.age_switch_minimized(Duration::from_secs(10));
+    state.sync(&root, &config);
+    state.window_minimized(w2_id, "app-w2");
+    assert_eq!(state.groups().groups(), &[] as &[Vec<String>]);
   }
 
   /// `sync` drops an application from its group once it has no window in
