@@ -336,11 +336,12 @@ mod visuals {
   #[allow(clippy::cast_precision_loss)]
   pub const CARD_ASPECT: f32 = CARD_HEIGHT as f32 / CARD_WIDTH as f32;
 
-  /// 3D tilt of a card around its vertical axis, in degrees.
-  pub const TILT_DEG: f32 = 22.0;
+  /// 3D tilt of a card around its vertical axis, in degrees. The card
+  /// rotates about its outer edge (the screen-edge side).
+  pub const TILT_DEG: f32 = 24.0;
 
   /// Distance of the camera in the perspective projection.
-  pub const PERSPECTIVE_DISTANCE: f32 = 340.0;
+  pub const PERSPECTIVE_DISTANCE: f32 = 640.0;
 
   /// Corner radius of a card.
   pub const CORNER_RADIUS: f32 = 8.0;

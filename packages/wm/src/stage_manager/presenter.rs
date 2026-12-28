@@ -1247,7 +1247,7 @@ mod tests {
 
   /// Hovering a card straightens it upright (0 deg) and scales it to 1.06
   /// while its neighbour keeps its rest tilt; leaving the cursor
-  /// restores 22 deg and scale 1.0.
+  /// restores 24 deg and scale 1.0.
   #[test]
   fn hovering_straightens_card_and_leaving_restores_tilt() {
     let (cards, ids) = cards_with_titles(6);
@@ -1266,7 +1266,7 @@ mod tests {
 
     // The neighbour keeps its rest tilt and scale.
     let (neighbour_tilt, neighbour_scale) = tilt_scale(&hovered, ids[1]);
-    assert_eq!(neighbour_tilt, 22.0);
+    assert_eq!(neighbour_tilt, 24.0);
     assert_eq!(neighbour_scale, 1.0);
 
     presenter.on_cursor_leave();
@@ -1274,7 +1274,7 @@ mod tests {
 
     let restored = presenter.frame(0.0);
     let (tilt, scale) = tilt_scale(&restored, ids[0]);
-    assert_eq!(tilt, 22.0);
+    assert_eq!(tilt, 24.0);
     assert_eq!(scale, 1.0);
   }
 
@@ -1599,7 +1599,7 @@ mod tests {
     let front_layer = layer(&frame, front);
     assert_eq!(front_layer.rect, Rect::from_xy(24, 53, 176, 112));
     assert!(front_layer.is_front);
-    assert_eq!(front_layer.tilt_deg, 22.0);
+    assert_eq!(front_layer.tilt_deg, 24.0);
     assert_eq!(front_layer.scale, 1.0);
     assert_eq!(front_layer.opacity, 1.0);
     assert!(!front_layer.blur);
@@ -1607,7 +1607,7 @@ mod tests {
     let middle_layer = layer(&frame, middle);
     assert_eq!(middle_layer.rect, Rect::from_xy(45, 50, 158, 101));
     assert!(!middle_layer.is_front);
-    assert_eq!(middle_layer.tilt_deg, 22.0);
+    assert_eq!(middle_layer.tilt_deg, 24.0);
     assert_eq!(middle_layer.scale, 1.0);
     assert_eq!(middle_layer.opacity, 1.0);
     assert!(!middle_layer.blur);
@@ -1615,7 +1615,7 @@ mod tests {
     let back_layer = layer(&frame, back);
     assert_eq!(back_layer.rect, Rect::from_xy(67, 46, 141, 90));
     assert!(!back_layer.is_front);
-    assert_eq!(back_layer.tilt_deg, 22.0);
+    assert_eq!(back_layer.tilt_deg, 24.0);
     assert_eq!(back_layer.scale, 1.0);
     assert_eq!(back_layer.opacity, 1.0);
     assert!(!back_layer.blur);
@@ -1837,7 +1837,7 @@ mod tests {
   /// width - x - w), negates the tilt sign, and right-aligns labels.
   ///
   /// Worked example (defaults, scale factor 1.0, 235 px strip): front
-  /// card 0 (24, 53, 176 x 112) mirrors to (35, 53) with tilt -22 deg,
+  /// card 0 (24, 53, 176 x 112) mirrors to (35, 53) with tilt -24 deg,
   /// the indented label zone (58, 165, 142 x 24) mirrors to (35, 165),
   /// and the app icon (16, 138, 38 x 38) mirrors to (181, 138).
   #[test]
@@ -1857,7 +1857,7 @@ mod tests {
     assert_eq!(card_rect(&frame, ids[0]), Rect::from_xy(35, 53, 176, 112));
 
     let (tilt, _) = tilt_scale(&frame, ids[0]);
-    assert_eq!(tilt, -22.0);
+    assert_eq!(tilt, -24.0);
 
     let (label_rect, _, align_right) = label(&frame, "Work");
     assert_eq!(label_rect, Rect::from_xy(35, 165, 142, 24));
