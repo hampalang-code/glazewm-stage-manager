@@ -11,7 +11,12 @@
 
 #[cfg(target_os = "macos")]
 use std::io::IsTerminal;
-use std::{env, path::PathBuf, process, time::Duration};
+use std::{
+  env,
+  path::PathBuf,
+  process,
+  time::{Duration, Instant},
+};
 
 use anyhow::{Context, Error};
 use tokio::{process::Command, signal, sync::mpsc};
@@ -31,7 +36,10 @@ use wm_platform::{
 
 use crate::{
   ipc_server::IpcServer,
-  stage_manager::intent::{apply_intent, StageIntent},
+  stage_manager::{
+    flight,
+    intent::{apply_intent, StageIntent},
+  },
   sys_tray::SystemTray,
   user_config::UserConfig,
   wm::WindowManager,
@@ -205,6 +213,10 @@ async fn start_wm(
     .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
   loop {
+    // Deferred native restores (stage manager flights out of a card)
+    // land on this thread when their flight is over.
+    let landing_at = wm.state.stage_manager.next_landing();
+
     let res = tokio::select! {
       _ = signal::ctrl_c() => {
         tracing::info!("Received SIGINT signal.");
@@ -307,6 +319,9 @@ async fn start_wm(
 
         apply_intent(&intent, &mut wm, &mut config)
       },
+      () = wait_for_landing(landing_at) => {
+        flight::land_due(&mut wm.state, &config)
+      },
     };
 
     if let Err(err) = res {
@@ -319,6 +334,20 @@ async fn start_wm(
   wm.cleanup(&mut config, &mut ipc_server);
 
   Ok(())
+}
+
+/// Waits until the earliest deferred native restore lands, or forever
+/// while none is in flight.
+///
+/// The deadline is recomputed before every `tokio::select!` iteration, so
+/// a restore deferred while another arm runs is waited for from the next
+/// iteration on; `sleep_until` takes the absolute deadline, so recreating
+/// the future never delays a landing.
+async fn wait_for_landing(landing_at: Option<Instant>) {
+  match landing_at {
+    Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+    None => std::future::pending().await,
+  }
 }
 
 /// Receives the next stage manager intent, or waits forever when there

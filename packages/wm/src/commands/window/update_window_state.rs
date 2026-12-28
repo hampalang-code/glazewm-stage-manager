@@ -7,6 +7,7 @@ use crate::{
     move_container_within_tree, replace_container, resize_tiling_container,
   },
   models::{Container, InsertionTarget, WindowContainer},
+  stage_manager::intent,
   traits::{CommonGetters, TilingSizeGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -29,10 +30,22 @@ pub fn update_window_state(
 
   info!("Updating window state: {:?}.", target_state);
 
-  match target_state {
+  let was_minimized = window.state() == WindowState::Minimized;
+
+  let updated = match target_state {
     WindowState::Tiling => set_tiling(&window, state, config),
     _ => set_non_tiling(window, target_state, state),
+  }?;
+
+  // A window restored from `Minimized` enters the stage (when it is a
+  // tiling or fullscreen window of a displayed workspace) and flies out
+  // of its card; a WM-initiated restore stays natively minimized until
+  // the flight lands.
+  if was_minimized {
+    intent::window_restored(&updated, state, config);
   }
+
+  Ok(updated)
 }
 
 /// Updates the state of a window to be `WindowState::Tiling`.

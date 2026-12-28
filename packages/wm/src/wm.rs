@@ -44,6 +44,7 @@ use crate::{
   },
   ipc_server::IpcServer,
   models::{Container, WorkspaceTarget},
+  stage_manager,
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -810,6 +811,14 @@ impl WindowManager {
       if let Err(err) = ipc_server.process_event(wm_event) {
         tracing::warn!("{:?}", err);
       }
+    }
+
+    // Land deferred restores so no window is left minimized when the WM
+    // exits.
+    if let Err(err) =
+      stage_manager::flight::land_all(&mut self.state, config)
+    {
+      tracing::warn!("Failed to land deferred restores: {:?}", err);
     }
 
     // Stop the stage manager strips and release their reservations, so

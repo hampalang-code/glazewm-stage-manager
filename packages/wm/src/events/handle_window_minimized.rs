@@ -4,9 +4,10 @@ use wm_platform::NativeWindow;
 
 use crate::{
   commands::{
-    container::set_focused_descendant, window::update_window_state,
+    container::set_focused_descendant, general::window_frame_rect,
+    window::update_window_state,
   },
-  models::WindowContainer,
+  models::{WindowContainer, Workspace},
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -30,12 +31,32 @@ pub fn handle_window_minimized(
     if is_minimized && window.state() != WindowState::Minimized {
       info!("Window minimized: {window}");
 
+      // The minimize event arrives after the OS minimized the window
+      // natively, so its frame is only still known to the tree: capture
+      // it (and the monitor) before the state changes, for the flight of
+      // the window's picture into its card.
+      let flight = window
+        .workspace()
+        .filter(Workspace::is_displayed)
+        .and_then(|_| {
+          let from_rect = window_frame_rect(&window).ok()?;
+          let device_name = window
+            .monitor()
+            .map(|monitor| monitor.native_properties().device_name)?;
+
+          Some((device_name, from_rect))
+        });
+
       let window = update_window_state(
         window.clone(),
         WindowState::Minimized,
         state,
         config,
       )?;
+
+      // A window minimized again before its deferred restore landed must
+      // stay minimized.
+      state.stage_manager.forget_flight(window.id());
 
       state.stage_manager.record_minimized(window.id());
 
@@ -45,6 +66,16 @@ pub fn handle_window_minimized(
         &app_key,
         is_shown_with_other_group_app(state, &window, &app_key),
       );
+
+      // The window's picture flies from the window's frame into its card
+      // (across the next snapshot, which creates the card).
+      if let Some((device_name, from_rect)) = flight {
+        state.stage_manager.fly_to_card(
+          &device_name,
+          window.id(),
+          from_rect,
+        );
+      }
 
       // Clear the drag state, as a window can be minimized while
       // being dragged (e.g. via `toggle-minimized`).
