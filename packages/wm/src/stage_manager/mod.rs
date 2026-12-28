@@ -384,7 +384,7 @@ mod visuals {
 
   /// 3D tilt of a card around its vertical axis, in degrees. The card
   /// rotates about its outer edge (the screen-edge side).
-  pub const TILT_DEG: f32 = 24.0;
+  pub const TILT_DEG: f32 = 32.0;
 
   /// Distance of the camera in the perspective projection.
   pub const PERSPECTIVE_DISTANCE: f32 = 640.0;

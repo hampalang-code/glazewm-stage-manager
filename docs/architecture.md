@@ -169,7 +169,7 @@ any rect is computed, and reports whether a reservation changed; in that case
 
 | Item | Value |
 | --- | --- |
-| Card | 176 × 112, tilted 24° about the vertical axis through its outer edge (the screen-edge side; the inner edge recedes to 112 / (1 + 176 · sin 24° / 640) ≈ 101 px at rest, centred on the card), perspective distance 640, corner radius 8 |
+| Card | 176 × 112, tilted 32° about the vertical axis through its outer edge (the screen-edge side; the inner edge recedes to 112 / (1 + 176 · sin 32° / 640) ≈ 98 px at rest, centred on the card), perspective distance 640, corner radius 8 |
 | Stack layers | at most 3; each layer behind the front shrinks 10%, shifts up 8% of the card height (8.96 px) and towards the stage 1.4 × that step |
 | Strip layout | slot box 130 px tall (112 + 2 × 8.96 = 129.92 → 130, room for the three-layer stack), 36 px gap whose first 24 px hold the label |
 | Margins | 24 px from the screen edge, 24 px to tiled windows |
