@@ -52,6 +52,41 @@ use crate::{
 /// process.
 pub(crate) const FOREGROUND_INPUT_IDENTIFIER: u32 = 6379;
 
+/// Makes `hwnd` the foreground window.
+///
+/// Bypasses the restriction on setting the foreground window by sending an
+/// input to our own process first; the mouse listener ignores inputs
+/// tagged with [`FOREGROUND_INPUT_IDENTIFIER`].
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses to make `hwnd` the foreground
+/// window.
+pub(crate) fn set_foreground_window(hwnd: HWND) -> crate::Result<()> {
+  let input = [INPUT {
+    r#type: INPUT_MOUSE,
+    Anonymous: INPUT_0 {
+      mi: MOUSEINPUT {
+        dwExtraInfo: FOREGROUND_INPUT_IDENTIFIER as usize,
+        ..Default::default()
+      },
+    },
+  }];
+
+  // SAFETY: `input` is an array of one valid `INPUT` describing a mouse
+  // input with no movement and no button change.
+  #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+  unsafe {
+    SendInput(&input, std::mem::size_of::<INPUT>() as i32)
+  };
+
+  // SAFETY: `SetForegroundWindow` accepts any window handle and reports
+  // failure through its return value.
+  unsafe { SetForegroundWindow(hwnd) }.ok()?;
+
+  Ok(())
+}
+
 /// Platform-specific implementation of [`NativeWindow`].
 #[derive(Clone, Debug)]
 pub(crate) struct NativeWindow {
@@ -283,27 +318,7 @@ impl NativeWindow {
 
   /// Implements [`NativeWindow::focus`].
   pub(crate) fn focus(&self) -> crate::Result<()> {
-    let input = [INPUT {
-      r#type: INPUT_MOUSE,
-      Anonymous: INPUT_0 {
-        mi: MOUSEINPUT {
-          dwExtraInfo: FOREGROUND_INPUT_IDENTIFIER as usize,
-          ..Default::default()
-        },
-      },
-    }];
-
-    // Bypass restriction for setting the foreground window by sending an
-    // input to our own process first.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    unsafe {
-      SendInput(&input, std::mem::size_of::<INPUT>() as i32)
-    };
-
-    // Set as the foreground window.
-    unsafe { SetForegroundWindow(self.hwnd()) }.ok()?;
-
-    Ok(())
+    set_foreground_window(self.hwnd())
   }
 
   /// Implements [`NativeWindow::close`].

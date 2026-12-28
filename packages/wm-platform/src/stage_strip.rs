@@ -33,6 +33,14 @@ pub enum StripInput {
     /// Y coordinate, in physical pixels from the window's top edge.
     y: i32,
   },
+  /// The right mouse button was released (the moment a context menu
+  /// opens).
+  RightButtonUp {
+    /// X coordinate, in physical pixels from the window's left edge.
+    x: i32,
+    /// Y coordinate, in physical pixels from the window's top edge.
+    y: i32,
+  },
 }
 
 /// Initializes COM (multithreaded apartment) on the current thread.
@@ -176,10 +184,15 @@ impl StripWindow {
   /// left-aligned at the point and opens on either mouse button.
   ///
   /// **Blocks the calling thread** in the menu's own modal loop until the
-  /// user picks an item or dismisses the menu: no frames are rendered and
-  /// no other input is processed meanwhile. The strip window never
-  /// activates, so the menu reports the choice through the return value
-  /// rather than a window message.
+  /// user picks an item or dismisses the menu (Escape or a click outside):
+  /// no frames are rendered and no other input is processed meanwhile.
+  ///
+  /// The menu is owned by a hidden, activatable window of the strip thread
+  /// (the strip window itself never activates), which is made the
+  /// foreground window while the menu is open so the menu receives its
+  /// keyboard input, and hands the foreground back to the window that had
+  /// it before. The choice is reported through the return value rather
+  /// than a window message.
   ///
   /// # Errors
   ///

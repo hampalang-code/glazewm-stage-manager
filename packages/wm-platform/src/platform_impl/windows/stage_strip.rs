@@ -34,28 +34,30 @@ use windows::{
       WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-        GetClassLongPtrW, GetCursorPos, GetWindowLongPtrW,
-        GetWindowThreadProcessId, IsWindow, LoadCursorW,
-        MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
-        RegisterClassW, SendMessageTimeoutW, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage,
-        GCLP_HICON, GWLP_USERDATA, HICON, HMENU, HWND_TOPMOST, ICON_BIG,
-        ICON_SMALL2, IDC_ARROW, MA_NOACTIVATE, MENU_ITEM_FLAGS, MF_GRAYED,
-        MF_STRING, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
+        GetClassLongPtrW, GetCursorPos, GetForegroundWindow,
+        GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow,
+        LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW,
+        PostMessageW, RegisterClassW, SendMessageTimeoutW,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx,
+        TranslateMessage, GCLP_HICON, GWLP_USERDATA, HCURSOR, HICON,
+        HMENU, HWND_TOPMOST, ICON_BIG, ICON_SMALL2, IDC_ARROW,
+        MA_NOACTIVATE, MENU_ITEM_FLAGS, MF_GRAYED, MF_STRING, MSG,
+        MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
         SEND_MESSAGE_TIMEOUT_FLAGS, SET_WINDOW_POS_FLAGS,
         SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
         TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
         WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_GETICON,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-        WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUIT, WNDCLASSW,
-        WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_POPUP,
+        WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WNDCLASSW,
+        WNDPROC, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
       },
     },
   },
 };
 
+use super::set_foreground_window;
 use crate::StripInput;
 
 /// High bit of `GetAsyncKeyState`'s return value, set while the key is
@@ -79,6 +81,9 @@ struct StripWindowShared {
 /// `WDA_EXCLUDEFROMCAPTURE`.
 pub(crate) struct StripWindow {
   hwnd: isize,
+  /// Hidden, activatable window that owns the context menu; see
+  /// [`MenuOwner`].
+  menu_owner: MenuOwner,
   shared: Arc<StripWindowShared>,
 }
 
@@ -96,15 +101,9 @@ impl StripWindow {
     width: i32,
     height: i32,
   ) -> crate::Result<Self> {
-    ensure_window_class()?;
-
-    // SAFETY: Getting the module handle of the current executable always
-    // succeeds for a running process.
-    let hinstance = unsafe { GetModuleHandleW(None) }.map_err(|_| {
-      crate::Error::Platform(
-        "Failed to get module handle for strip window.".to_string(),
-      )
-    })?;
+    ensure_strip_class()?;
+    let menu_owner = MenuOwner::new()?;
+    let hinstance = current_hinstance()?;
 
     // SAFETY: A registered window class with a valid instance handle; all
     // parameters are valid for a `WS_POPUP` window.
@@ -125,7 +124,7 @@ impl StripWindow {
         height,
         None,
         None,
-        HINSTANCE(hinstance.0),
+        hinstance,
         None,
       )
     };
@@ -161,6 +160,7 @@ impl StripWindow {
 
     let window = Self {
       hwnd: hwnd.0,
+      menu_owner,
       shared,
     };
 
@@ -311,10 +311,16 @@ impl StripWindow {
   /// returns the index of the item the user chose, if any.
   ///
   /// Blocks the calling thread in the menu's own modal loop until the
-  /// user picks an item or dismisses the menu. The menu reports the
-  /// choice through the return value (`TPM_RETURNCMD`) instead of a
-  /// `WM_COMMAND` message (`TPM_NONOTIFY`), so the owner window never
-  /// has to be active to receive it.
+  /// user picks an item or dismisses the menu (Escape or a click outside
+  /// closes it). The menu reports the choice through the return value
+  /// (`TPM_RETURNCMD`) instead of a `WM_COMMAND` message (`TPM_NONOTIFY`).
+  ///
+  /// The menu is owned by the strip's hidden, activatable menu window
+  /// (see [`MenuOwner`]), which is made the foreground window for the
+  /// duration: a popup menu only receives keyboard input, and only closes
+  /// cleanly, while its owner is the foreground window, and the strip
+  /// window itself must never take the foreground. The window that was
+  /// foreground before gets the foreground back afterwards.
   pub(crate) fn show_context_menu(
     &self,
     items: &[&str],
@@ -323,6 +329,7 @@ impl StripWindow {
     y: i32,
   ) -> crate::Result<Option<usize>> {
     let menu = PopupMenu::create(items, enabled)?;
+    let owner = self.menu_owner.hwnd();
 
     let mut point = POINT { x, y };
 
@@ -335,6 +342,19 @@ impl StripWindow {
         "Failed to convert the menu position to screen coordinates."
           .to_string(),
       ));
+    }
+
+    // SAFETY: `GetForegroundWindow` has no preconditions.
+    let previous_foreground = unsafe { GetForegroundWindow() };
+
+    // A menu whose owner is not the foreground window receives no keyboard
+    // input and leaves the thread in a broken menu mode; the menu still
+    // opens for mouse input if this fails, but cannot be dismissed with
+    // Escape.
+    if let Err(err) = set_foreground_window(owner) {
+      tracing::debug!(
+        "Failed to make the menu owner the foreground window: {err}"
+      );
     }
 
     // SAFETY: `menu` is a valid menu handle; the flags only select the
@@ -350,17 +370,27 @@ impl StripWindow {
           | TPM_LEFTALIGN.0,
         point.x,
         point.y,
-        HWND(self.hwnd),
+        owner,
         None,
       )
     };
 
-    // A menu whose owner is not the foreground window leaves the thread
-    // in a menu-mode state that swallows the next click; a posted no-op
-    // message clears it.
-    // SAFETY: `hwnd` refers to a window owned by this instance.
+    // SAFETY: `owner` refers to a window owned by this instance. The
+    // posted no-op message ends the menu mode Windows leaves the owner
+    // in; the previous foreground window (if any, and not the owner
+    // itself) gets the foreground back, which is allowed because this
+    // process is the foreground process while it owns the menu.
     unsafe {
-      let _ = PostMessageW(HWND(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+      let _ = PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0));
+    }
+
+    if previous_foreground.0 != 0 && previous_foreground != owner {
+      if let Err(err) = set_foreground_window(previous_foreground) {
+        tracing::debug!(
+          "Failed to restore the foreground window after the context \
+           menu: {err}"
+        );
+      }
     }
 
     let id = usize::try_from(chosen.0)?;
@@ -505,63 +535,192 @@ impl Drop for PopupMenu {
   }
 }
 
+/// Hidden, activatable window that owns a strip's context menu.
+///
+/// A popup menu only receives keyboard input (Escape, arrow keys), and
+/// only ends its modal loop cleanly, while its owner is the foreground
+/// window; the strip window itself is non-activating and must never take
+/// the foreground. The menu is therefore tracked by this invisible
+/// `WS_POPUP` window of the strip thread, which is made the foreground
+/// window only for the duration of the menu (see
+/// [`StripWindow::show_context_menu`]).
+///
+/// Created, used, and dropped on the strip thread only; the window is
+/// destroyed when the [`StripWindow`] is dropped.
+struct MenuOwner {
+  /// Raw handle of the hidden owner window.
+  hwnd: HWND,
+}
+
+impl MenuOwner {
+  /// Creates the hidden owner window on the calling (strip) thread.
+  fn new() -> crate::Result<Self> {
+    ensure_menu_owner_class()?;
+    let hinstance = current_hinstance()?;
+
+    // SAFETY: The class was registered above; a `WS_POPUP` window with a
+    // tool-window style and a null parent is a valid top-level window. It
+    // is never shown, and it is deliberately activatable (no
+    // `WS_EX_NOACTIVATE`) so it can be the foreground window while a menu
+    // is tracked.
+    let hwnd = unsafe {
+      CreateWindowExW(
+        WINDOW_EX_STYLE(WS_EX_TOOLWINDOW.0),
+        w!("GlazeWMStageStripMenu"),
+        w!("GlazeWMStageStripMenu"),
+        WINDOW_STYLE(WS_POPUP.0),
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        hinstance,
+        None,
+      )
+    };
+
+    if hwnd.0 == 0 {
+      return Err(crate::Error::Platform(
+        "Creation of the menu owner window failed.".to_string(),
+      ));
+    }
+
+    Ok(Self { hwnd })
+  }
+
+  /// Raw handle of the hidden owner window.
+  fn hwnd(&self) -> HWND {
+    self.hwnd
+  }
+}
+
+impl Drop for MenuOwner {
+  fn drop(&mut self) {
+    // SAFETY: `hwnd` refers to a window created by this instance on this
+    // thread; `IsWindow` guards the call in case the system already
+    // destroyed it.
+    unsafe {
+      if IsWindow(self.hwnd).as_bool() {
+        let _ = DestroyWindow(self.hwnd);
+      }
+    }
+  }
+}
+
 /// Registers the strip window class exactly once per process.
-fn ensure_window_class() -> crate::Result<()> {
+fn ensure_strip_class() -> crate::Result<()> {
   static REGISTER_CLASS: Once = Once::new();
 
+  // Without a class cursor, Windows leaves the busy (Wait) cursor in place
+  // while the strip is hovered.
+  register_class(
+    &REGISTER_CLASS,
+    "GlazeWMStageStrip",
+    Some(strip_window_proc),
+    true,
+  )
+}
+
+/// Registers the menu owner window class exactly once per process.
+///
+/// The windows of this class are never shown, so the class defines no
+/// cursor.
+fn ensure_menu_owner_class() -> crate::Result<()> {
+  static REGISTER_CLASS: Once = Once::new();
+
+  register_class(
+    &REGISTER_CLASS,
+    "GlazeWMStageStripMenu",
+    Some(menu_owner_proc),
+    false,
+  )
+}
+
+/// Window procedure for the hidden menu owner window.
+///
+/// The window is never shown and receives no input; it only exists to own
+/// and foreground-track the strip's context menu.
+unsafe extern "system" fn menu_owner_proc(
+  hwnd: HWND,
+  msg: u32,
+  wparam: WPARAM,
+  lparam: LPARAM,
+) -> LRESULT {
+  DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Registers a window class exactly once per process.
+///
+/// When `with_cursor` is `true` the class uses the system arrow cursor, so
+/// hovering its windows does not leave the busy (Wait) cursor in place;
+/// classes whose windows are never shown pass `false`.
+fn register_class(
+  once: &Once,
+  class_name: &str,
+  wnd_proc: WNDPROC,
+  with_cursor: bool,
+) -> crate::Result<()> {
   let mut result = Ok(());
 
-  REGISTER_CLASS.call_once(|| {
-    // SAFETY: Getting the module handle of the current executable always
-    // succeeds for a running process.
-    let registered = (|| -> crate::Result<()> {
-      let hinstance = unsafe { GetModuleHandleW(None) }.map_err(|_| {
-        crate::Error::Platform(
-          "Failed to get module handle for strip window class."
-            .to_string(),
-        )
-      })?;
+  once.call_once(|| {
+    result = (|| -> crate::Result<()> {
+      let hinstance = current_hinstance()?;
 
-      let wnd_class = {
-        // Without a class cursor, Windows leaves the busy (Wait) cursor
-        // in place while the strip is hovered; use the arrow cursor.
+      let cursor = if with_cursor {
         // SAFETY: `LoadCursorW` with a standard cursor id and a null
         // instance returns the shared system arrow cursor.
-        let cursor =
-          unsafe { LoadCursorW(HINSTANCE::default(), IDC_ARROW) }
-            .map_err(|_| {
-              crate::Error::Platform(
-                "Failed to load the cursor for the strip window."
-                  .to_string(),
-              )
-            })?;
-
-        WNDCLASSW {
-          lpfnWndProc: Some(strip_window_proc),
-          hInstance: hinstance.into(),
-          hCursor: cursor,
-          lpszClassName: w!("GlazeWMStageStrip"),
-          ..Default::default()
-        }
+        unsafe { LoadCursorW(HINSTANCE::default(), IDC_ARROW) }.map_err(
+          |_| {
+            crate::Error::Platform(
+              "Failed to load the cursor for the strip window."
+                .to_string(),
+            )
+          },
+        )?
+      } else {
+        HCURSOR::default()
       };
 
-      // SAFETY: `wnd_class` outlives the call and holds a static class
-      // name.
+      let wide_name: Vec<u16> =
+        class_name.encode_utf16().chain(Some(0)).collect();
+
+      let wnd_class = WNDCLASSW {
+        lpfnWndProc: wnd_proc,
+        hInstance: hinstance,
+        hCursor: cursor,
+        lpszClassName: PCWSTR(wide_name.as_ptr()),
+        ..Default::default()
+      };
+
+      // SAFETY: `wnd_class` outlives the call and holds a class name that
+      // outlives it as well.
       let atom = unsafe { RegisterClassW(&raw const wnd_class) };
 
       if atom == 0 {
-        return Err(crate::Error::Platform(
-          "Registration of strip window class failed.".to_string(),
-        ));
+        return Err(crate::Error::Platform(format!(
+          "Registration of the '{class_name}' window class failed."
+        )));
       }
 
       Ok(())
     })();
-
-    result = registered;
   });
 
   result
+}
+
+/// Gets the module handle of the current process as an instance handle.
+fn current_hinstance() -> crate::Result<HINSTANCE> {
+  // SAFETY: Getting the module handle of the current executable always
+  // succeeds for a running process.
+  let module = unsafe { GetModuleHandleW(None) }.map_err(|_| {
+    crate::Error::Platform(
+      "Failed to get the module handle of the strip process.".to_string(),
+    )
+  })?;
+
+  Ok(HINSTANCE(module.0))
 }
 
 /// Window procedure for strip windows.
@@ -664,6 +823,19 @@ unsafe extern "system" fn strip_window_proc(
       push_input(
         &shared,
         StripInput::LeftButtonUp {
+          x: lparam_x(lparam),
+          y: lparam_y(lparam),
+        },
+      );
+      LRESULT(0)
+    }
+
+    // Context menus open on the release of the right button, like
+    // `WM_CONTEXTMENU`.
+    WM_RBUTTONUP => {
+      push_input(
+        &shared,
+        StripInput::RightButtonUp {
           x: lparam_x(lparam),
           y: lparam_y(lparam),
         },
@@ -946,9 +1118,10 @@ mod tests {
   use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     UI::WindowsAndMessaging::{
-      GetClassLongPtrW, GetMenuItemCount, GetMenuItemInfoW, SendMessageW,
-      GCLP_HCURSOR, MENUITEMINFOW, MF_GRAYED, MIIM_STATE, WM_LBUTTONDOWN,
-      WM_NULL,
+      GetClassLongPtrW, GetMenuItemCount, GetMenuItemInfoW, IsWindow,
+      IsWindowVisible, SendMessageW, GCLP_HCURSOR, GWL_EXSTYLE, GWL_STYLE,
+      MENUITEMINFOW, MF_GRAYED, MIIM_STATE, WM_LBUTTONDOWN, WM_NULL,
+      WM_RBUTTONUP, WS_EX_NOACTIVATE, WS_POPUP,
     },
   };
 
@@ -1033,6 +1206,29 @@ mod tests {
     );
   }
 
+  /// A right button release is buffered with its window-local
+  /// coordinates, like a left click.
+  #[test]
+  fn right_button_up_is_buffered_with_coordinates() {
+    let window = StripWindow::new(30, 30, 200, 120).expect("strip window");
+    let hwnd = HWND(window.hwnd());
+
+    // SAFETY: `hwnd` is a live window on this thread.
+    unsafe {
+      SendMessageW(
+        hwnd,
+        WM_RBUTTONUP,
+        WPARAM(0),
+        LPARAM((7isize << 16) | 5),
+      );
+    }
+
+    assert_eq!(
+      window.take_input(),
+      vec![StripInput::RightButtonUp { x: 5, y: 7 }]
+    );
+  }
+
   /// The popup menu has one item per entry, numbered from 1, and a
   /// disabled entry is grayed.
   #[test]
@@ -1066,5 +1262,64 @@ mod tests {
 
     assert!(is_grayed(0), "Ungroup is disabled");
     assert!(!is_grayed(1), "Close all windows is enabled");
+  }
+
+  /// The context menu is owned by a second, hidden window of the strip
+  /// thread: it is activatable (unlike the strip window, which never takes
+  /// the foreground), is never shown, and is destroyed together with the
+  /// strip window.
+  #[test]
+  fn menu_owner_is_hidden_activatable_and_destroyed_with_the_strip() {
+    let window = StripWindow::new(30, 30, 200, 120).expect("strip window");
+    let owner = window.menu_owner.hwnd();
+    let strip = HWND(window.hwnd());
+
+    assert_ne!(owner.0, 0, "the menu owner must exist");
+    assert_ne!(
+      owner.0, window.hwnd,
+      "the menu owner is a window of its own"
+    );
+
+    // SAFETY: `owner` and `strip` are live windows created on this thread;
+    // the queries read window attributes.
+    let (owner_style, owner_ex_style, strip_ex_style, owner_visible) = unsafe {
+      (
+        GetWindowLongPtrW(owner, GWL_STYLE),
+        GetWindowLongPtrW(owner, GWL_EXSTYLE),
+        GetWindowLongPtrW(strip, GWL_EXSTYLE),
+        IsWindowVisible(owner).as_bool(),
+      )
+    };
+
+    assert!(
+      owner_style & (WS_POPUP.0 as isize) != 0,
+      "the menu owner must be a top-level popup window"
+    );
+    assert_eq!(
+      owner_ex_style & (WS_EX_NOACTIVATE.0 as isize),
+      0,
+      "the menu owner must be activatable to receive the menu's keyboard input"
+    );
+    assert_ne!(
+      strip_ex_style & (WS_EX_NOACTIVATE.0 as isize),
+      0,
+      "the strip window itself must stay non-activating"
+    );
+    assert!(!owner_visible, "the menu owner must never be shown");
+
+    drop(window);
+
+    // SAFETY: `owner` and `strip` were created by the dropped instance;
+    // `IsWindow` only checks handle validity.
+    unsafe {
+      assert!(
+        !IsWindow(owner).as_bool(),
+        "the menu owner must be destroyed with the strip window"
+      );
+      assert!(
+        !IsWindow(strip).as_bool(),
+        "the strip window must be destroyed"
+      );
+    }
   }
 }
