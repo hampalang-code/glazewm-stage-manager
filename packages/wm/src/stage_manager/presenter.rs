@@ -693,13 +693,14 @@ impl Presenter {
     }
 
     Some(StageIntent::SwitchToCard {
-      app_keys: card.data.app_keys.clone(),
+      app_keys: card.data.stage_app_keys.clone(),
       window_ids,
     })
   }
 
   /// The card under the given strip-local point, for a context menu:
-  /// its application keys and the IDs of its windows, front window first.
+  /// the application keys of its stage and the IDs of its windows, front
+  /// window first.
   ///
   /// Uses the same hit test as hovering, and `None` outside every card.
   pub fn context_menu_target(
@@ -720,7 +721,7 @@ impl Presenter {
       .map(|window| window.window_id)
       .collect();
 
-    Some((card.data.app_keys.clone(), window_ids))
+    Some((card.data.stage_app_keys.clone(), window_ids))
   }
 
   /// Starts dragging the pressed card if the cursor moved at least
@@ -1332,6 +1333,7 @@ mod tests {
 
     CardSnapshot {
       app_keys: vec![app_key.to_string()],
+      stage_app_keys: vec![app_key.to_string()],
       windows,
     }
   }
@@ -1342,8 +1344,11 @@ mod tests {
     app_keys: &[&str],
     windows: Vec<CardWindowSnapshot>,
   ) -> CardSnapshot {
+    let keys: Vec<String> =
+      app_keys.iter().map(ToString::to_string).collect();
     CardSnapshot {
-      app_keys: app_keys.iter().map(ToString::to_string).collect(),
+      app_keys: keys.clone(),
+      stage_app_keys: keys,
       windows,
     }
   }
@@ -1685,6 +1690,37 @@ mod tests {
       Some(StageIntent::SwitchToCard {
         app_keys: vec!["chrome".to_string()],
         window_ids: windows,
+      })
+    );
+  }
+
+  /// A group card whose other application has only visible windows still
+  /// switches to the whole group: the intent carries every application of
+  /// the group, not just the ones that have minimized windows.
+  #[test]
+  fn click_on_group_card_carries_the_whole_group_when_an_app_is_visible() {
+    let front = Uuid::new_v4();
+    let mut window = window(front, "front");
+    window.app_key = "beta".to_string();
+    let grouped = CardSnapshot {
+      app_keys: vec!["beta".to_string()],
+      stage_app_keys: vec!["alpha".to_string(), "beta".to_string()],
+      windows: vec![window],
+    };
+
+    let mut presenter = Presenter::new(config(), geometry());
+    presenter.apply_snapshot(strip(vec![grouped]));
+    settle(&mut presenter);
+
+    // The single card is centered: slot rect (24, 450, 176 x 154).
+    presenter.on_cursor_move(112, 527);
+    presenter.on_button_down();
+
+    assert_eq!(
+      presenter.on_button_up(),
+      Some(StageIntent::SwitchToCard {
+        app_keys: vec!["alpha".to_string(), "beta".to_string()],
+        window_ids: vec![front],
       })
     );
   }
@@ -2452,6 +2488,29 @@ mod tests {
     );
     assert_eq!(presenter.context_menu_target(10, 500), None);
     assert_eq!(presenter.context_menu_target(112, 190), None);
+  }
+
+  /// The context menu of a group card targets the whole group's
+  /// applications, even when only some of them have minimized windows.
+  #[test]
+  fn context_menu_target_of_group_card_returns_the_whole_group() {
+    let front = Uuid::new_v4();
+    let mut window = window(front, "front");
+    window.app_key = "beta".to_string();
+    let grouped = CardSnapshot {
+      app_keys: vec!["beta".to_string()],
+      stage_app_keys: vec!["alpha".to_string(), "beta".to_string()],
+      windows: vec![window],
+    };
+
+    let mut presenter = Presenter::new(config(), geometry());
+    presenter.apply_snapshot(strip(vec![grouped]));
+    settle(&mut presenter);
+
+    assert_eq!(
+      presenter.context_menu_target(112, 527),
+      Some((vec!["alpha".to_string(), "beta".to_string()], vec![front]))
+    );
   }
 
   /// A right-docked strip drags correctly too: the card follows the

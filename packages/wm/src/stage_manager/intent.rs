@@ -53,14 +53,18 @@ pub enum StageIntent {
 /// Plans the commands an intent runs on the WM thread, in order: each
 /// command paired with the subject container ID it applies to (if any).
 ///
-/// `SwitchToCard` first minimizes every visible window of the card's
-/// workspace that belongs to another application (`SetMinimized`), then
-/// unminimizes the card's windows back to front (`ToggleMinimized`), so
-/// that the front window's native restore is the last foreground grab,
-/// and finally focuses the front window. The card's workspace is the
-/// workspace of its first window that is still in the tree; windows that
-/// are gone are skipped, and an intent whose windows are all gone yields
-/// no commands. `CloseWindows` closes every window that is still in the
+/// `SwitchToCard` unminimizes the card's windows back to front
+/// (`ToggleMinimized`), so that the front window's native restore is the
+/// last foreground grab, focuses the front window, and finally minimizes
+/// every visible window of the card's workspace that belongs to another
+/// application (`SetMinimized`). The minimizes come last because a
+/// minimize is asynchronous: the window's WM state only becomes
+/// `Minimized` when its OS event arrives, and any redraw of the
+/// workspace before that (the restores queue one) would see the window
+/// as visible and restore it again. The card's workspace is the workspace
+/// of its first window that is still in the tree; windows that are gone
+/// are skipped, and an intent whose windows are all gone yields no
+/// commands. `CloseWindows` closes every window that is still in the
 /// tree, in order. Grouping intents change no window and yield no
 /// commands.
 pub fn commands_for(
@@ -87,11 +91,11 @@ pub fn commands_for(
 /// windows (front window first).
 ///
 /// The card's workspace is the workspace of its first window that is
-/// still in the tree; without such a window nothing happens. Every other
-/// visible window of that workspace whose application is not one of the
-/// card's is minimized first, then the card's windows are unminimized
-/// back to front, and finally the first window still in the tree (the
-/// front window, normally) is focused.
+/// still in the tree; without such a window nothing happens. The card's
+/// windows are unminimized back to front, the first window still in the
+/// tree (the front window, normally) is focused, and last every other
+/// visible window of the workspace whose application is not one of the
+/// card's is minimized.
 fn switch_commands(
   state: &WmState,
   app_keys: &[String],
@@ -111,22 +115,11 @@ fn switch_commands(
     return Vec::new();
   };
 
-  let mut commands: Vec<(InvokeCommand, Option<Uuid>)> = workspace
-    .descendant_focus_order()
-    .filter_map(|container| container.as_window_container().ok())
-    .filter(|window| window.state() != WindowState::Minimized)
-    .filter(|window| {
-      !app_keys.contains(&window.native_properties().process_name)
-    })
-    .map(|window| (InvokeCommand::SetMinimized, Some(window.id())))
+  let mut commands: Vec<(InvokeCommand, Option<Uuid>)> = card_windows
+    .iter()
+    .rev()
+    .map(|window| (InvokeCommand::ToggleMinimized, Some(window.id())))
     .collect();
-
-  commands.extend(
-    card_windows
-      .iter()
-      .rev()
-      .map(|window| (InvokeCommand::ToggleMinimized, Some(window.id()))),
-  );
 
   commands.push((
     InvokeCommand::Focus(InvokeFocusCommand {
@@ -135,6 +128,17 @@ fn switch_commands(
     }),
     None,
   ));
+
+  commands.extend(
+    workspace
+      .descendant_focus_order()
+      .filter_map(|container| container.as_window_container().ok())
+      .filter(|window| window.state() != WindowState::Minimized)
+      .filter(|window| {
+        !app_keys.contains(&window.native_properties().process_name)
+      })
+      .map(|window| (InvokeCommand::SetMinimized, Some(window.id()))),
+  );
 
   commands
 }
@@ -292,13 +296,12 @@ mod tests {
     values.iter().map(ToString::to_string).collect()
   }
 
-  /// Switching to the card minimizes exactly the visible windows of the
-  /// other applications in the card's workspace (in focus order),
-  /// restores the card's windows back to front, and focuses the front
-  /// window. Windows of other applications elsewhere are untouched.
+  /// Switching to the card restores the card's windows back to front,
+  /// focuses the front window, and then minimizes exactly the visible
+  /// windows of the other applications in the card's workspace (in focus
+  /// order). Windows of other applications elsewhere are untouched.
   #[test]
-  fn switch_to_card_minimizes_other_apps_then_restores_and_focuses_front()
-  {
+  fn switch_to_card_restores_and_focuses_then_minimizes_other_apps() {
     let tree = tree();
 
     let commands = commands_for(
@@ -312,8 +315,6 @@ mod tests {
     assert_eq!(
       commands,
       vec![
-        (InvokeCommand::SetMinimized, Some(tree.b1)),
-        (InvokeCommand::SetMinimized, Some(tree.c1)),
         (InvokeCommand::ToggleMinimized, Some(tree.a1)),
         (InvokeCommand::ToggleMinimized, Some(tree.a2)),
         (
@@ -323,6 +324,8 @@ mod tests {
           }),
           None,
         ),
+        (InvokeCommand::SetMinimized, Some(tree.b1)),
+        (InvokeCommand::SetMinimized, Some(tree.c1)),
       ]
     );
   }
@@ -365,7 +368,6 @@ mod tests {
     assert_eq!(
       commands,
       vec![
-        (InvokeCommand::SetMinimized, Some(tree.c1)),
         (InvokeCommand::ToggleMinimized, Some(tree.a1)),
         (InvokeCommand::ToggleMinimized, Some(tree.a2)),
         (
@@ -375,6 +377,7 @@ mod tests {
           }),
           None,
         ),
+        (InvokeCommand::SetMinimized, Some(tree.c1)),
       ]
     );
 
@@ -408,8 +411,6 @@ mod tests {
     assert_eq!(
       commands,
       vec![
-        (InvokeCommand::SetMinimized, Some(tree.b1)),
-        (InvokeCommand::SetMinimized, Some(tree.c1)),
         (InvokeCommand::ToggleMinimized, Some(tree.a2)),
         (
           InvokeCommand::Focus(InvokeFocusCommand {
@@ -418,6 +419,8 @@ mod tests {
           }),
           None,
         ),
+        (InvokeCommand::SetMinimized, Some(tree.b1)),
+        (InvokeCommand::SetMinimized, Some(tree.c1)),
       ]
     );
 
@@ -434,8 +437,6 @@ mod tests {
     assert_eq!(
       commands,
       vec![
-        (InvokeCommand::SetMinimized, Some(tree.b1)),
-        (InvokeCommand::SetMinimized, Some(tree.c1)),
         (InvokeCommand::ToggleMinimized, Some(tree.a1)),
         (
           InvokeCommand::Focus(InvokeFocusCommand {
@@ -444,6 +445,8 @@ mod tests {
           }),
           None,
         ),
+        (InvokeCommand::SetMinimized, Some(tree.b1)),
+        (InvokeCommand::SetMinimized, Some(tree.c1)),
       ]
     );
 

@@ -80,12 +80,15 @@ Minimized windows are grouped by application (`process_name` of the window's cac
 native properties). All minimized windows of the same application in the workspace form
 one card, unless the application belongs to a **group** (see below): then every minimized
 window of all the group's applications forms one card together, regardless of their
-application. Each card is a `CardSnapshot { app_keys, windows }`: `app_keys` is the sorted
-list of the card's applications (one entry, the `process_name`, for a single application;
-the whole group for a group card) and identifies the card across snapshots; `windows`
-keeps every minimized window of the card, most recently minimized first, and the first
-window is the front layer. Every `CardWindowSnapshot` carries the `app_key` of its own
-window.
+application. Each card is a `CardSnapshot { app_keys, stage_app_keys, windows }`:
+`app_keys` is the sorted list of the card's applications (one entry, the `process_name`,
+for a single application; the applications of the group that currently have minimized
+windows for a group card) and identifies the card across snapshots; `stage_app_keys` is
+the sorted list of the card's stage — the whole group of a group card, including
+applications whose windows are all visible, or the single application of a card that is
+not in a group; `windows` keeps every minimized window of the card, most recently
+minimized first, and the first window is the front layer. Every `CardWindowSnapshot`
+carries the `app_key` of its own window.
 
 **Groups.** Groups are kept in memory by `StageManager` (`groups::AppGroups`: a list of
 sorted, pairwise disjoint application-key sets with at least two entries). A group is
@@ -204,19 +207,24 @@ A spring's duration is its 2 % settling time.
   px or more. On the close button it closes every window of the card (`CloseWindows`);
   elsewhere on the card it **switches stage** (`SwitchToCard`), see below. Windows beyond
   the three drawn layers are included.
-- **Stage switch.** `intent::commands_for` plans a `SwitchToCard` as: `SetMinimized` on
-  every window of the card's workspace (the workspace of its front window still in the
-  tree) whose state is not `Minimized` and whose `process_name` is none of the card's
-  `app_keys`, in focus order; then `ToggleMinimized` on the card's windows back to front
-  (least recently minimized first), so the front window's native restore is the last
-  foreground grab; then `Focus` on the front window. Windows of the card's applications
-  that are already visible stay visible; windows of other applications on other
-  workspaces are untouched; card windows that left the tree are skipped, and a card whose
-  windows are all gone yields no command. `apply_intent` runs the commands in order and
-  then restarts the focus override (`WmState::unmanaged_or_minimized_timestamp = now`),
-  so that for 100 ms the OS focus changes caused by the minimizes are reassigned to the
-  WM's focus container (`handle_window_focused::should_override_focus`). Only card
-  clicks switch stages: Alt+Tab, the taskbar and clicking windows never do.
+- **Stage switch.** `intent::commands_for` plans a `SwitchToCard` as: `ToggleMinimized` on
+  the card's windows back to front (least recently minimized first), so the front
+  window's native restore is the last foreground grab; then `Focus` on the front window;
+  then `SetMinimized` on every window of the card's workspace (the workspace of its front
+  window still in the tree) whose state is not `Minimized` and whose `process_name` is
+  none of the card's `stage_app_keys`, in focus order. The minimizes come last because a
+  minimize is asynchronous: the window's WM state becomes `Minimized` only when its OS
+  event arrives (`handle_window_minimized`), and a redraw of the workspace before that
+  (the restores queue one) would restore the window again (`platform_sync`'s
+  `reposition_window` restores a natively minimized window whose WM state is not
+  `Minimized`). Windows of the card's stage applications that are already visible stay
+  visible; windows of other applications on other workspaces are untouched; card windows
+  that left the tree are skipped, and a card whose windows are all gone yields no
+  command. `apply_intent` runs the commands in order and then restarts the focus override
+  (`WmState::unmanaged_or_minimized_timestamp = now`), so that for 100 ms the OS focus
+  changes caused by the minimizes are reassigned to the WM's focus container
+  (`handle_window_focused::should_override_focus`). Only card clicks switch stages:
+  Alt+Tab, the taskbar and clicking windows never do.
 - **Drag to group.** Moving the cursor 8 logical px or more while the left button is
   down on a card starts dragging it (`is_dragging`). The dragged card follows the cursor
   in its hover pose (upright, scale 1.08, no close button) keeping the grab offset, drawn
@@ -230,12 +238,12 @@ A spring's duration is its 2 % settling time.
   no reordering.
 - **Context menu.** A right button release on a card (`StripInput::RightButtonUp`,
   `presenter::context_menu_target`: same hit test as hovering) opens a native popup menu
-  on the strip thread with `Ungroup` (enabled only while the card's `app_keys` has at
-  least two entries) and `Close all windows`. Choosing an item reports `UngroupCard {
-  app_keys }` (every application of the card leaves its group; a group left with fewer
-  than two applications dissolves) or `CloseWindows { window_ids }`; Escape or a click
-  outside dismisses the menu without an intent. The menu runs on a hidden, activatable
-  owner window (§5).
+  on the strip thread with `Ungroup` (enabled only while the card's `stage_app_keys` has
+  at least two entries, i.e. the card belongs to a group) and `Close all windows`.
+  Choosing an item reports `UngroupCard { app_keys }` with the card's `stage_app_keys`
+  (every application of the group leaves it, so the group dissolves) or `CloseWindows {
+  window_ids }`; Escape or a click outside dismisses the menu without an intent. The menu
+  runs on a hidden, activatable owner window (§5).
 - The wheel scrolls by one card per 120 units of delta, accumulating touchpad deltas and
   wrapping around; it is a no-op while every card fits. It never produces an intent.
 
@@ -326,9 +334,9 @@ StageIntent  ◄─────────────────────�
 
 Intents travel over an unbounded tokio channel into the main `tokio::select!` loop, the
 same way system-tray actions do, and are applied with `intent::apply_intent`
-(`SwitchToCard`: `SetMinimized` on the other applications' visible windows, then
-`ToggleMinimized` on every window of the card back to front, then `Focus` on the front
-window's container ID; `CloseWindows`: `Close` on every window of the card in order;
+(`SwitchToCard`: `ToggleMinimized` on every window of the card back to front, `Focus` on
+the front window's container ID, then `SetMinimized` on the other applications' visible
+windows; `CloseWindows`: `Close` on every window of the card in order;
 `GroupCards` / `UngroupCard`: groups changed and strips resynced).
 
 **Failure containment.** A strip thread runs its loop under `catch_unwind`, with all

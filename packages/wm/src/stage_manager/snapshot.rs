@@ -105,6 +105,15 @@ pub struct CardSnapshot {
   /// currently has minimized windows.
   pub app_keys: Vec<String>,
 
+  /// Applications of the card's stage, sorted: the whole group of a
+  /// group card — including applications whose windows are all visible —
+  /// or the single application of a card that is not in a group.
+  ///
+  /// A stage switch keeps the visible windows of these applications and
+  /// minimizes the others; the card menu offers `Ungroup` while there are
+  /// at least two.
+  pub stage_app_keys: Vec<String>,
+
   /// Minimized windows of the card in the displayed workspace, most
   /// recently minimized first, regardless of their application. The first
   /// window is the card's front layer and its title is the card's label.
@@ -234,7 +243,7 @@ fn cards_of(
   for window in minimized {
     let properties = window.native_properties();
     let app_key = properties.process_name;
-    let app_keys = groups
+    let stage_app_keys = groups
       .group_of(&app_key)
       .map_or_else(|| vec![app_key.clone()], <[String]>::to_vec);
     let window_snapshot = CardWindowSnapshot {
@@ -244,10 +253,14 @@ fn cards_of(
       app_key,
     };
 
-    match cards.iter_mut().find(|card| card.app_keys == app_keys) {
+    match cards
+      .iter_mut()
+      .find(|card| card.app_keys == stage_app_keys)
+    {
       Some(card) => card.windows.push(window_snapshot),
       None => cards.push(CardSnapshot {
-        app_keys,
+        app_keys: stage_app_keys.clone(),
+        stage_app_keys,
         windows: vec![window_snapshot],
       }),
     }
@@ -633,6 +646,10 @@ mod tests {
 
     assert_eq!(strip.cards.len(), 1);
     assert_eq!(strip.cards[0].app_keys, vec!["alpha".to_string()]);
+    assert_eq!(
+      strip.cards[0].stage_app_keys,
+      vec!["alpha".to_string(), "beta".to_string()]
+    );
     assert_eq!(window_titles(&strip.cards[0]), vec!["a1"]);
 
     // The group itself is untouched.

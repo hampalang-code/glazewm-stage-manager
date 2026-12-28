@@ -746,6 +746,7 @@ mod tests {
       vec![
         CardSnapshot {
           app_keys: vec!["app-second".to_string()],
+          stage_app_keys: vec!["app-second".to_string()],
           windows: vec![CardWindowSnapshot {
             window_id: w2.id(),
             native_window_id: w2.native().id(),
@@ -755,6 +756,7 @@ mod tests {
         },
         CardSnapshot {
           app_keys: vec!["app-first".to_string()],
+          stage_app_keys: vec!["app-first".to_string()],
           windows: vec![CardWindowSnapshot {
             window_id: w1.id(),
             native_window_id: w1.native().id(),

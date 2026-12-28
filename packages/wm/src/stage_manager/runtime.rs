@@ -931,9 +931,10 @@ impl StripState {
   /// Shows the context menu of the card under the given window-local
   /// point and reports the chosen action.
   ///
-  /// `Ungroup` is enabled only for a card with at least two applications;
-  /// `Close all windows` closes every window of the card. Blocks the strip
-  /// thread in the menu's own loop until the menu is dismissed.
+  /// `Ungroup` is enabled only while the card's stage has at least two
+  /// applications; `Close all windows` closes every window of the card.
+  /// Blocks the strip thread in the menu's own loop until the menu is
+  /// dismissed.
   fn show_context_menu(
     &mut self,
     x: i32,
