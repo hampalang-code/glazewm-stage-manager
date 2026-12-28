@@ -1050,19 +1050,21 @@ impl StripState {
     }
   }
 
-  /// Follows the cursor while a card is dragged.
+  /// Follows the cursor while a card is pressed or dragged.
   ///
-  /// The cursor position and the left button state are polled, so the
-  /// drag works wherever the cursor goes: the overlay window covers the
-  /// working area during a drag, so a release inside the working area
-  /// usually arrives as `LeftButtonUp` input first and ends the drag
-  /// there, while a release outside the window (the taskbar or another
-  /// monitor) only ends the drag here. Either way the presenter's
-  /// `on_button_up` yields the intent at most once. A polled release that
-  /// happens inside the window was already delivered as input, so the
-  /// drag is gone and the poll does nothing.
+  /// The cursor position and the left button state are polled as soon as a
+  /// card is pressed, not only once it is dragged: a quick movement out of
+  /// the overlay window can be coalesced by Windows into a single move
+  /// that lies outside the window and is never delivered, so the drag has
+  /// to be able to start from a polled position. Once dragging, the
+  /// overlay window covers the working area, so a release inside the
+  /// working area usually arrives as `LeftButtonUp` input first and ends
+  /// the drag there, while a release outside the window (the taskbar or
+  /// another monitor) only ends the drag here. Either way the presenter's
+  /// `on_button_up` yields the intent at most once. A release inside the
+  /// window that the input already handled leaves nothing for the poll.
   fn poll_drag(&mut self, intent_tx: &UnboundedSender<StageIntent>) {
-    if !self.presenter.is_dragging() {
+    if !self.presenter.is_pressed() {
       return;
     }
 
@@ -1535,7 +1537,7 @@ impl StripState {
   /// cursor poll keeps running), otherwise up to the idle timeout.
   /// Returns whether the message loop is still running.
   fn wait(&self) -> bool {
-    let pumped = if self.render.animating || self.presenter.is_dragging() {
+    let pumped = if self.render.animating || self.presenter.is_pressed() {
       if let Err(err) = wait_for_vsync() {
         debug!("Vsync wait failed: {err}");
       }

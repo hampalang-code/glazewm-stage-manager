@@ -657,6 +657,17 @@ impl Presenter {
     self.dragging.is_some()
   }
 
+  /// Whether a card is pressed with the left button, whether or not the
+  /// press has turned into a drag yet.
+  ///
+  /// A press has to be polled as well: when the cursor leaves the overlay
+  /// window quickly, Windows coalesces the intermediate moves into one
+  /// that lies outside the window and is never delivered, so the drag
+  /// could not start from window input alone.
+  pub fn is_pressed(&self) -> bool {
+    self.pressed.is_some() || self.dragging.is_some()
+  }
+
   /// Ends a press or drag in progress without producing an intent, so a
   /// later release yields none.
   ///
