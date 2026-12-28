@@ -204,8 +204,9 @@ pub enum DrawOp {
     /// ID of the window shown in this layer.
     window_id: Uuid,
 
-    /// Un-transformed layer rectangle; tilt, perspective, and scale are
-    /// applied about its center by the renderer.
+    /// Un-transformed layer rectangle; scale is applied about its center
+    /// and tilt/perspective about its outer edge (the screen-edge side)
+    /// by the renderer.
     rect: Rect,
 
     /// Signed tilt around the vertical axis in degrees; positive means

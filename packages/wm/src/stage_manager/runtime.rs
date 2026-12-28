@@ -638,6 +638,16 @@ struct Still {
   last_used: Instant,
 }
 
+/// Cached surface of placeholder card layers: a dark rounded rect of the
+/// still size, with transparent corners.
+struct CardSurface {
+  /// Size of the surface in physical pixels; matches the still size.
+  size: (u32, u32),
+
+  /// The surface picture, drawn like a still.
+  picture: PictureBitmap,
+}
+
 /// Frame loop state of a strip.
 struct RenderState {
   /// Whether something changed since the last rendered frame.
@@ -664,6 +674,10 @@ struct StripState {
 
   /// Still pictures per window.
   stills: HashMap<Uuid, Still>,
+
+  /// Cached surface of placeholder card layers, for the current still
+  /// size; `None` until a card needs it.
+  placeholder_card: Option<CardSurface>,
 
   /// Icon pictures per window, for app icon overlays and placeholder
   /// fronts; `None` when the icon could not be resolved (not retried).
@@ -726,6 +740,7 @@ impl StripState {
     let mut state = Self {
       captures: HashMap::new(),
       stills: HashMap::new(),
+      placeholder_card: None,
       icons: HashMap::new(),
       backoff: HashMap::new(),
       surface,
@@ -914,6 +929,8 @@ impl StripState {
   /// a current card also gets its picture availability updated.
   fn poll_frames(&mut self) -> Result<(), Error> {
     let now = Instant::now();
+    let corner_radius = visuals::CORNER_RADIUS
+      * design_unit(&self.config, self.strip.scale_factor);
 
     let Self {
       captures,
@@ -941,6 +958,7 @@ impl StripState {
         *window_id,
         &frame,
         *still_size,
+        corner_radius,
         now,
       ) {
         Ok(()) => {
@@ -984,7 +1002,41 @@ impl StripState {
     self.retarget_captures();
     self.start_captures();
     self.ensure_icons()?;
+    self.ensure_placeholder_card()?;
     self.evict_stills();
+
+    Ok(())
+  }
+
+  /// Creates the cached placeholder card surface for the current still
+  /// size, unless a surface of that size is already cached.
+  ///
+  /// Placeholder layers (windows without a still) draw this surface like
+  /// a still, so their rounded corners are baked into the picture and the
+  /// card tilts about its outer edge without an axis-aligned clip. The
+  /// surface is created outside any open frame.
+  fn ensure_placeholder_card(&mut self) -> Result<(), Error> {
+    let is_current = self
+      .placeholder_card
+      .as_ref()
+      .is_some_and(|surface| surface.size == self.still_size);
+
+    if is_current || self.strip.cards.is_empty() {
+      return Ok(());
+    }
+
+    let unit = design_unit(&self.config, self.strip.scale_factor);
+    let picture = self.surface.canvas.create_card_surface(
+      self.still_size.0,
+      self.still_size.1,
+      visuals::CORNER_RADIUS * unit,
+      dark_surface_color(),
+    )?;
+
+    self.placeholder_card = Some(CardSurface {
+      size: self.still_size,
+      picture,
+    });
 
     Ok(())
   }
@@ -1218,7 +1270,12 @@ impl StripState {
 
     let painter = FramePainter {
       stills: &self.stills,
+      placeholder: self
+        .placeholder_card
+        .as_ref()
+        .map(|surface| &surface.picture),
       icons: &self.icons,
+      is_right_docked: self.config.side == StripSide::Right,
       unit: design_unit(&self.config, self.strip.scale_factor),
     };
 
@@ -1304,22 +1361,27 @@ fn schedule_retry(backoff: &mut HashMap<Uuid, Retry>, window_id: Uuid) {
 
 /// Copies a captured frame into the window's card-sized still, creating
 /// the still on first use.
+///
+/// The still gets transparent rounded corners of `corner_radius`, so it
+/// can be drawn with a perspective transform without an axis-aligned
+/// clip.
 fn store_still(
   canvas: &StageCanvas,
   stills: &mut HashMap<Uuid, Still>,
   window_id: Uuid,
   frame: &CapturedFrame,
   size: (u32, u32),
+  corner_radius: f32,
   now: Instant,
 ) -> Result<(), Error> {
   if let Some(still) = stills.get_mut(&window_id) {
-    canvas.copy_frame_into_still(frame, &still.picture)?;
+    canvas.copy_frame_into_still(frame, &still.picture, corner_radius)?;
     still.last_used = now;
     return Ok(());
   }
 
   let picture = canvas.create_still(size.0, size.1)?;
-  canvas.copy_frame_into_still(frame, &picture)?;
+  canvas.copy_frame_into_still(frame, &picture, corner_radius)?;
   stills.insert(
     window_id,
     Still {
@@ -1381,6 +1443,7 @@ fn rebuild_after_device_loss(
   Ok(StripState {
     captures: HashMap::new(),
     stills: HashMap::new(),
+    placeholder_card: None,
     icons: HashMap::new(),
     backoff: HashMap::new(),
     surface,
@@ -1451,8 +1514,15 @@ struct FramePainter<'a> {
   /// Still pictures by window ID.
   stills: &'a HashMap<Uuid, Still>,
 
+  /// Cached dark surface of placeholder card layers, if one exists.
+  placeholder: Option<&'a PictureBitmap>,
+
   /// Icon pictures by window ID, for placeholders.
   icons: &'a HashMap<Uuid, Option<PictureBitmap>>,
+
+  /// Whether the strip is docked to the right side of the screen, which
+  /// puts each card's outer edge (its tilt pivot) on the right.
+  is_right_docked: bool,
 
   /// Design unit of the strip: the monitor's scale factor multiplied by
   /// the `card_width` ratio (see [`design_unit`]).
@@ -1551,10 +1621,15 @@ impl FramePainter<'_> {
     Ok(())
   }
 
-  /// Draws one card layer: its still, or a dark placeholder layer. The
-  /// front placeholder layer additionally shows the front window's icon
-  /// centered. Pictures are tilted about the layer's center and clipped
-  /// to a rounded rect.
+  /// Draws one card layer: its still, or the cached dark placeholder
+  /// surface. The front placeholder layer additionally shows the front
+  /// window's icon centered.
+  ///
+  /// The picture is scaled about the layer's center and tilted about its
+  /// outer edge (the left edge of a left-docked strip, the right edge of
+  /// a right-docked strip) with perspective, so the inner edge recedes.
+  /// Rounded corners are baked into the pictures, so no clip is used (an
+  /// axis-aligned clip would truncate the perspective quad).
   fn draw_card(
     &self,
     canvas: &mut Canvas<'_>,
@@ -1572,15 +1647,18 @@ impl FramePainter<'_> {
     } = style;
 
     let dest = scaled_rect(rect, scale);
+    let pivot_x = if self.is_right_docked {
+      dest.right
+    } else {
+      dest.left
+    };
     let transform = CanvasTransform::y_rotation(
       tilt_deg,
-      f32::midpoint(dest.left, dest.right),
+      pivot_x,
+      f32::midpoint(dest.top, dest.bottom),
       visuals::PERSPECTIVE_DISTANCE * self.unit,
     );
-    let clip = CanvasRoundedRect::new(
-      dest,
-      visuals::CORNER_RADIUS * self.unit * scale,
-    );
+    let blur_sigma = blur.then_some(visuals::BLUR_SIGMA * self.unit);
 
     let still = if has_picture {
       self.stills.get(window_id)
@@ -1594,12 +1672,21 @@ impl FramePainter<'_> {
         &dest,
         Some(&transform),
         opacity,
-        Some(&clip),
-        blur.then_some(visuals::BLUR_SIGMA * self.unit),
+        None,
+        blur_sigma,
       );
     }
 
-    canvas.fill_rounded_rect(&clip, dark_surface(opacity))?;
+    if let Some(placeholder) = self.placeholder {
+      canvas.draw_picture(
+        placeholder,
+        &dest,
+        Some(&transform),
+        opacity,
+        None,
+        blur_sigma,
+      )?;
+    }
 
     if is_front {
       if let Some(icon) =
@@ -1620,7 +1707,7 @@ impl FramePainter<'_> {
           &icon_dest,
           Some(&transform),
           opacity,
-          Some(&clip),
+          None,
           None,
         )?;
       }
@@ -1721,10 +1808,17 @@ fn white(opacity: f32) -> CanvasColor {
   CanvasColor::new(1.0, 1.0, 1.0, opacity)
 }
 
-/// Dark surface color (placeholder cards, close buttons) with the given
-/// opacity.
+/// Base color of dark surfaces (placeholder card layers, close buttons) at
+/// full opacity.
+fn dark_surface_color() -> CanvasColor {
+  CanvasColor::new(0.08, 0.08, 0.10, 0.85)
+}
+
+/// Dark surface color (close buttons) with the given opacity.
 fn dark_surface(opacity: f32) -> CanvasColor {
-  CanvasColor::new(0.08, 0.08, 0.10, 0.85 * opacity)
+  let base = dark_surface_color();
+
+  CanvasColor::new(base.r, base.g, base.b, base.a * opacity)
 }
 
 #[cfg(test)]
@@ -1826,11 +1920,19 @@ mod tests {
     /// Container of the second test window.
     window_b: TilingWindow,
 
+    /// Container of the placeholder window (minimized from the start,
+    /// never live, own application).
+    window_c: TilingWindow,
+
     /// Screen rect of the strip.
     strip_rect: Rect,
 
-    /// Strip-local front card rect of the first (and only) card.
+    /// Strip-local front card rect of the first (PowerShell) card.
     card_rect: Rect,
+
+    /// Strip-local front card rect of the placeholder card, in the
+    /// two-card page.
+    placeholder_card_rect: Rect,
 
     /// The stage manager under test.
     stage_manager: StageManager,
@@ -2267,6 +2369,49 @@ Start-Sleep -Milliseconds 150
     f64::from(matching) / f64::from(total)
   }
 
+  /// Mean brightness (average of the RGB channels) of a screenshot region.
+  // LINT: Screenshot regions are tiny, so the sums fit `f64` exactly.
+  #[allow(clippy::cast_precision_loss)]
+  fn mean_brightness(shot: &RgbImage, rect: &Rect) -> f64 {
+    let mut total = 0_u64;
+    let mut count = 0_u64;
+
+    for y in rect.y()..rect.bottom {
+      for x in rect.x()..rect.right {
+        let [r, g, b] = shot
+          .get_pixel(u32::try_from(x).unwrap(), u32::try_from(y).unwrap())
+          .0;
+
+        total += u64::from(r) + u64::from(g) + u64::from(b);
+        count += 3;
+      }
+    }
+
+    total as f64 / count as f64
+  }
+
+  /// Vertical extent (`top`, `bottom`) of the dark card surface in column
+  /// `x` within `y0..y1`, or `None` when the column has no dark pixel.
+  fn dark_column(
+    shot: &RgbImage,
+    x: i32,
+    y0: i32,
+    y1: i32,
+  ) -> Option<(i32, i32)> {
+    let is_dark = |y: i32| {
+      let [r, g, b] = shot
+        .get_pixel(u32::try_from(x).unwrap(), u32::try_from(y).unwrap())
+        .0;
+
+      r < 90 && g < 90 && b < 100
+    };
+
+    let top = (y0..y1).find(|y| is_dark(*y))?;
+    let bottom = (top..y1).rev().find(|y| is_dark(*y))?;
+
+    Some((top, bottom))
+  }
+
   /// Simulates a hover and click at a screen point; returns whether the
   /// foreground window did not become the strip's process.
   fn click(dir: &Path, point: &Point) -> bool {
@@ -2307,11 +2452,23 @@ Start-Sleep -Milliseconds 150
   /// the two test windows as live windows. Both test windows are
   /// PowerShell processes, so they share the process name `powershell`
   /// and later group into one app card.
+  ///
+  /// A third window starts minimized and is never live: it has its own
+  /// process name, so it is a card of its own, and since no capture
+  /// session ever runs for it, its card always draws a placeholder. It
+  /// reuses window B's native handle, so its centered app icon resolves to
+  /// a real icon (handles are only read for icons of card windows).
   fn tree(
     windows: &TestWindows,
     window_a: &NativeWindow,
     window_b: &NativeWindow,
-  ) -> (RootContainer, Workspace, TilingWindow, TilingWindow) {
+  ) -> (
+    RootContainer,
+    Workspace,
+    TilingWindow,
+    TilingWindow,
+    TilingWindow,
+  ) {
     let container_a = TilingWindow::mock()
       .title("smoke-a".to_string())
       .process_name("powershell".to_string())
@@ -2322,12 +2479,19 @@ Start-Sleep -Milliseconds 150
       .process_name("powershell".to_string())
       .native(window_b.clone())
       .call();
+    let container_c = TilingWindow::mock()
+      .title("smoke-c".to_string())
+      .process_name("placeholder-app".to_string())
+      .native(window_b.clone())
+      .call();
+    container_c.set_state(WindowState::Minimized);
 
     let displayed = Workspace::mock()
       .name("1".to_string())
       .tiling_containers(vec![
         container_a.clone().into(),
         container_b.clone().into(),
+        container_c.clone().into(),
       ])
       .call();
 
@@ -2343,7 +2507,7 @@ Start-Sleep -Milliseconds 150
     attach_container(&monitor.clone().into(), &root.clone().into(), None)
       .unwrap();
 
-    (root, displayed, container_a, container_b)
+    (root, displayed, container_a, container_b, container_c)
   }
 
   /// Physical height of a card and of a slot box, in pixels, at the given
@@ -2358,9 +2522,10 @@ Start-Sleep -Milliseconds 150
   }
 
   /// Starts the helper, builds the mock tree with both test windows as
-  /// live windows of the displayed workspace, and starts the strips;
-  /// verifies the reservation and that the strip window appeared without
-  /// taking the foreground.
+  /// live windows of the displayed workspace plus the placeholder window
+  /// (minimized from the start), and starts the strips; verifies the
+  /// reservation and that the strip window appeared without taking the
+  /// foreground.
   fn start_fixture() -> Fixture {
     let dir = prepare_dir();
     let (helper, windows) = WindowHelper::spawn(&dir);
@@ -2377,7 +2542,7 @@ Start-Sleep -Milliseconds 150
       ..ParsedConfig::default()
     };
 
-    let (root, displayed, container_a, container_b) =
+    let (root, displayed, container_a, container_b, container_c) =
       tree(&windows, &window_a, &window_b);
     let working_area = windows.working_area.clone();
     let strip_width = reserved_width(&stage_config, windows.scale_factor);
@@ -2405,25 +2570,30 @@ Start-Sleep -Milliseconds 150
     println!("strip visible: {}", probe_output.trim());
     assert_eq!(value_of(&probe_output, "FG_OURS"), "False");
 
+    // Once both test windows are minimized, the strip shows two cards: the
+    // PowerShell card and the placeholder card, on a centered page.
     let layout = StripLayout::new(
       &stage_config,
       windows.scale_factor,
       working_area.height(),
-      1,
+      2,
       Scroll::start(),
     );
 
     // The front card sits at the bottom of the slot box (which holds the
     // three-layer stack).
-    let slot = layout.cards[0].rect.clone();
     let unit = design_unit(&stage_config, windows.scale_factor);
     let (card_height, slot_box) = card_metrics(unit);
-    let card_rect = Rect::from_xy(
-      slot.x(),
-      slot.y() + slot_box - card_height,
-      slot.width(),
-      card_height,
-    );
+    let front_card_rect = |slot: &Rect| {
+      Rect::from_xy(
+        slot.x(),
+        slot.y() + slot_box - card_height,
+        slot.width(),
+        card_height,
+      )
+    };
+    let card_rect = front_card_rect(&layout.cards[0].rect);
+    let placeholder_card_rect = front_card_rect(&layout.cards[1].rect);
 
     Fixture {
       helper,
@@ -2433,6 +2603,7 @@ Start-Sleep -Milliseconds 150
       displayed,
       window_a: container_a,
       window_b: container_b,
+      window_c: container_c,
       strip_rect: Rect::from_xy(
         working_area.left,
         working_area.top,
@@ -2440,15 +2611,15 @@ Start-Sleep -Milliseconds 150
         working_area.height(),
       ),
       card_rect,
+      placeholder_card_rect,
       stage_manager,
       intent_rx,
     }
   }
 
-  /// Screen point at the center of the card's body.
-  fn card_body_point(fixture: &Fixture) -> Point {
+  /// Screen point at the center of the given strip-local card body.
+  fn card_body_point(fixture: &Fixture, card: &Rect) -> Point {
     let working_area = &fixture.windows.working_area;
-    let card = &fixture.card_rect;
 
     Point {
       x: working_area.left + card.x() + card.width() / 2,
@@ -2540,7 +2711,7 @@ Start-Sleep -Milliseconds 150
 
     // Both windows are minimized in one card, A in front (recorded last
     // in `verify_pictures`).
-    let body = card_body_point(fixture);
+    let body = card_body_point(fixture, &fixture.card_rect);
     assert!(click(&dir, &body));
     let intent = recv_intent(&mut fixture.intent_rx);
     println!("intent after card click: {intent:?}");
@@ -2559,6 +2730,98 @@ Start-Sleep -Milliseconds 150
       intent,
       StageIntent::CloseWindows {
         window_ids: vec![fixture.window_a.id(), fixture.window_b.id()]
+      }
+    );
+  }
+
+  /// Verifies that the placeholder card (a window minimized from the
+  /// start that was never live, so it has no still) is drawn as a dark
+  /// card surface rather than showing the desktop through, and that
+  /// clicking it emits `RestoreWindows` with its window's ID.
+  fn verify_placeholder_card(fixture: &mut Fixture) {
+    let dir = fixture.helper.dir.clone();
+    let card = fixture.placeholder_card_rect.clone();
+
+    let shot = screenshot(&dir, &fixture.strip_rect);
+
+    // The card is tilted about its outer (left) edge, so its dark surface
+    // is tallest near that edge and shrinks towards its inner edge; the
+    // surface is clear of the rounded corners and the centered icon
+    // (which starts at a third of the card width) between 5% and 25% of
+    // the card width, and of the corner app icon below 70% of its height.
+    let card_height = card.width() * 112 / 176;
+    let sample = Rect::from_xy(
+      card.x() + card.width() * 5 / 100,
+      card.y() + card_height * 30 / 100,
+      card.width() * 20 / 100,
+      card_height * 40 / 100,
+    );
+    let card_brightness = mean_brightness(&shot, &sample);
+
+    // The top of the strip is above the centered page of cards: the
+    // desktop behind the strip shows through there.
+    let desktop = Rect::from_xy(
+      fixture.strip_rect.width() / 2,
+      4,
+      fixture.strip_rect.width() / 2,
+      8,
+    );
+    let desktop_brightness = mean_brightness(&shot, &desktop);
+
+    println!(
+      "placeholder card brightness: card={card_brightness:.1} \
+       desktop={desktop_brightness:.1}"
+    );
+    assert!(
+      card_brightness < 70.0,
+      "the placeholder card should be a dark surface, got brightness \
+       {card_brightness:.1}"
+    );
+    assert!(
+      desktop_brightness < 70.0
+        || card_brightness < desktop_brightness * 0.5,
+      "the placeholder card should be much darker than the desktop \
+       ({desktop_brightness:.1}) behind the strip"
+    );
+
+    // Trapezoid: compare the height of the dark surface in a column
+    // near the outer edge with one 12 px inside the inner edge (clear
+    // of the rounded corners); the corner app icon covers the bottom of
+    // the outermost 18% of the card, so the outer column starts at 20%.
+    let column =
+      |x: i32| dark_column(&shot, x, card.y(), card.y() + card_height);
+    let outer_x = card.x() + card.width() * 20 / 100;
+    let inner_x = (card.x()..card.right)
+      .rev()
+      .find(|x| column(*x).is_some())
+      .unwrap_or_else(|| panic!("expected a dark placeholder card"))
+      - 12;
+    let (outer_top, outer_bottom) = column(outer_x)
+      .unwrap_or_else(|| panic!("no dark pixel at x {outer_x}"));
+    let (inner_top, inner_bottom) = column(inner_x)
+      .unwrap_or_else(|| panic!("no dark pixel at x {inner_x}"));
+    let (outer_height, inner_height) =
+      (outer_bottom - outer_top, inner_bottom - inner_top);
+
+    println!(
+      "placeholder card trapezoid: outer column {outer_x} = \
+       {outer_height} px, inner column {inner_x} = {inner_height} px"
+    );
+    assert!(
+      outer_height >= inner_height + 4,
+      "the placeholder card should recede towards its inner edge, got \
+       {outer_height} px at x {outer_x} and {inner_height} px at x \
+       {inner_x}"
+    );
+
+    let point = card_body_point(fixture, &card);
+    assert!(click(&dir, &point));
+    let intent = recv_intent(&mut fixture.intent_rx);
+    println!("intent after placeholder click: {intent:?}");
+    assert_eq!(
+      intent,
+      StageIntent::RestoreWindows {
+        window_ids: vec![fixture.window_c.id()]
       }
     );
   }
@@ -2666,13 +2929,16 @@ Start-Sleep -Milliseconds 150
   /// monitor (ignored: it shows two small test windows on the desktop).
   ///
   /// Drives the real `StageManager` with a mock tree whose displayed
-  /// workspace holds the two test windows as live windows, and verifies
-  /// that the strip appears without taking the foreground, captures the
-  /// live windows into stills that minimized windows show on their
-  /// cards, groups both minimized windows into one two-layer app card,
-  /// emits `RestoreWindows` / `CloseWindows` with all of its window IDs
-  /// on a card / close-button click, hides while paused, and shuts down
-  /// within budget leaving no helper process or screenshots behind.
+  /// workspace holds the two test windows as live windows plus a third
+  /// window that starts minimized and is never live, and verifies that
+  /// the strip appears without taking the foreground, captures the live
+  /// windows into stills that minimized windows show on their cards,
+  /// groups both minimized windows into one two-layer app card, draws the
+  /// never-live window as a dark placeholder card and restores it on a
+  /// click, emits `RestoreWindows` / `CloseWindows` with all of a card's
+  /// window IDs on a card / close-button click, hides while paused, and
+  /// shuts down within budget leaving no helper process or screenshots
+  /// behind.
   #[test]
   #[ignore = "shows test windows on the desktop; run explicitly with --ignored"]
   fn stage_runtime_smoke() {
@@ -2685,6 +2951,7 @@ Start-Sleep -Milliseconds 150
 
     verify_pictures(&mut fixture);
     verify_card_intents(&mut fixture);
+    verify_placeholder_card(&mut fixture);
     verify_capture_plan_follows_snapshot(&mut fixture);
     verify_pause(&mut fixture);
     verify_shutdown(fixture);

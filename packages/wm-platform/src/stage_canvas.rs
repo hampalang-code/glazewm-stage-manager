@@ -145,34 +145,54 @@ impl CanvasTransform {
   }
 
   /// Creates a rotation of `degrees` about the vertical (Y) axis through
-  /// `pivot_x`, with a perspective distance of `perspective` physical
-  /// pixels.
+  /// the point (`pivot_x`, `pivot_y`), with a perspective distance of
+  /// `perspective` physical pixels.
+  ///
+  /// Points at `x > pivot_x` recede for positive `degrees` (and points at
+  /// `x < pivot_x` for negative ones): a card tilted about its outer edge
+  /// is drawn as a trapezoid whose inner edge is shorter, centred on
+  /// `pivot_y`. The pivot edge itself keeps its position and size.
   ///
   /// Smaller `perspective` values produce stronger foreshortening; values
   /// around 600-1200 work well for card-sized strips.
   #[must_use]
-  pub fn y_rotation(degrees: f32, pivot_x: f32, perspective: f32) -> Self {
+  pub fn y_rotation(
+    degrees: f32,
+    pivot_x: f32,
+    pivot_y: f32,
+    perspective: f32,
+  ) -> Self {
     let radians = degrees * std::f32::consts::PI / 180.0;
     let (sin, cos) = radians.sin_cos();
 
-    // Row-vector matrix: `T(-pivot) * RotY(perspective) * T(pivot)`.
+    // Depth weight per pixel right of the pivot: a point at rotated depth
+    // `z = (x - pivot_x) · sin` is scaled by `w = 1 + z / perspective`.
+    let depth = sin / perspective;
+
+    // Row-vector matrix (`[x y z 1] · M`) for `T(pivot) · P · RotY ·
+    // T(-pivot)`, with `P` the perspective divide by `w`. Direct2D
+    // divides the transformed `x` and `y` by `w = x · m14 + m44`, so the
+    // depth enters through column 4; the translations and the vertical
+    // pivot are weighted by `w` so that they survive the division. The
+    // third row carries the rotated depth for consistency; Direct2D only
+    // uses the projected `x` and `y`.
     Self {
-      m11: cos,
-      m12: 0.0,
+      m11: cos + pivot_x * depth,
+      m12: pivot_y * depth,
       m13: sin,
-      m14: 0.0,
+      m14: depth,
       m21: 0.0,
       m22: 1.0,
       m23: 0.0,
       m24: 0.0,
-      m31: -sin,
+      m31: sin,
       m32: 0.0,
       m33: cos,
-      m34: -1.0 / perspective,
-      m41: pivot_x * (1.0 - cos),
-      m42: 0.0,
+      m34: 0.0,
+      m41: pivot_x * (1.0 - cos - pivot_x * depth),
+      m42: -pivot_x * pivot_y * depth,
       m43: -pivot_x * sin,
-      m44: 1.0,
+      m44: 1.0 - pivot_x * depth,
     }
   }
 }
@@ -190,7 +210,8 @@ pub enum CanvasTextAlign {
 
 /// A picture (image) that can be drawn on a [`Canvas`].
 ///
-/// Created via `StageCanvas::create_still` (a fillable still texture) or
+/// Created via `StageCanvas::create_still` (a fillable still texture),
+/// `StageCanvas::create_card_surface` (a filled rounded surface), or
 /// `StageCanvas::picture_from_icon` (an `HICON`).
 ///
 /// # Platform-specific
@@ -322,6 +343,35 @@ impl StageCanvas {
     })
   }
 
+  /// Creates a card-sized picture filled with `color` inside a rounded
+  /// rect of `corner_radius`, fully transparent outside it (`0.0` fills a
+  /// square).
+  ///
+  /// Used as the cached surface of placeholder card layers: the rounded
+  /// corners are baked into the picture, so it can be drawn with a
+  /// perspective transform without an axis-aligned clip.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when the surface texture, its D2D bitmap, or the
+  /// solid color brush cannot be created.
+  pub fn create_card_surface(
+    &self,
+    width: u32,
+    height: u32,
+    corner_radius: f32,
+    color: CanvasColor,
+  ) -> crate::Result<PictureBitmap> {
+    Ok(PictureBitmap {
+      inner: self.inner.create_card_surface(
+        width,
+        height,
+        corner_radius,
+        color,
+      )?,
+    })
+  }
+
   /// Creates a picture from an icon handle (e.g. an app icon for a
   /// placeholder card).
   ///
@@ -372,10 +422,15 @@ impl Canvas<'_> {
   }
 
   /// Draws a picture into `dest` with an optional 4x4 perspective
-  /// `transform` (e.g. a 22-degree card tilt), `opacity`, an optional
-  /// rounded-rect `clip`, and an optional Gaussian `blur` sigma in
-  /// physical pixels (for blurred/faded edge piles; the transform, clip
+  /// `transform` (e.g. a card tilted about its outer edge), `opacity`, an
+  /// optional rounded-rect `clip`, and an optional Gaussian `blur` sigma
+  /// in physical pixels (for blurred/faded edge piles; the transform, clip
   /// and opacity apply to the blurred result).
+  ///
+  /// A `clip` is axis-aligned in un-transformed space, so it truncates
+  /// the perspective quad of a tilted picture; bake rounded corners into
+  /// the picture (see `StageCanvas::create_card_surface`) and pass `None`
+  /// instead.
   ///
   /// # Errors
   ///
@@ -439,38 +494,78 @@ impl Canvas<'_> {
 mod tests {
   use super::CanvasTransform;
 
-  #[test]
-  fn y_rotation_at_zero_degrees_is_identity_with_perspective() {
-    let transform = CanvasTransform::y_rotation(0.0, 100.0, 900.0);
-    let identity = CanvasTransform::identity();
+  /// Projects a point through a transform the way Direct2D does: the row
+  /// vector `(x, y, 0, 1)` multiplied by the matrix, divided by the
+  /// resulting `w`.
+  fn project(transform: &CanvasTransform, x: f32, y: f32) -> (f32, f32) {
+    let w = x * transform.m14 + transform.m44;
 
-    // At zero degrees only the perspective term remains.
-    assert_eq!(
-      CanvasTransform {
-        m34: transform.m34,
-        ..identity
-      },
-      transform
-    );
-    assert!((transform.m34 + 1.0 / 900.0).abs() < 1e-9);
+    (
+      (x * transform.m11 + y * transform.m21 + transform.m41) / w,
+      (x * transform.m12 + y * transform.m22 + transform.m42) / w,
+    )
   }
 
   #[test]
-  fn y_rotation_at_ninety_degrees_matches_expected_rows() {
-    let transform = CanvasTransform::y_rotation(90.0, 200.0, 900.0);
+  fn y_rotation_at_zero_degrees_is_identity() {
+    assert_eq!(
+      CanvasTransform::y_rotation(0.0, 100.0, 50.0, 900.0),
+      CanvasTransform::identity()
+    );
+  }
 
-    // cos(90) == 0, sin(90) == 1.
-    assert!((transform.m11 - 0.0).abs() < 1e-6);
-    assert!((transform.m13 - 1.0).abs() < 1e-6);
-    assert!((transform.m31 + 1.0).abs() < 1e-6);
-    assert!((transform.m33 - 0.0).abs() < 1e-6);
+  /// Worked example: a 176 x 112 card at (24, 555) tilted 24° about its
+  /// left edge with a perspective distance of 640. The pivot edge keeps
+  /// its position and size; the right edge recedes to a depth of
+  /// `1 + 176 · sin 24° / 640 = 1.1118`, so it is drawn at
+  /// `24 + 176 · cos 24° / 1.1118 = 168.6` and shrinks to
+  /// `112 / 1.1118 = 100.7` px, centred on the card's vertical centre
+  /// (611): 560.6 to 661.4.
+  #[test]
+  fn y_rotation_about_the_outer_edge_recedes_the_inner_edge() {
+    let transform = CanvasTransform::y_rotation(24.0, 24.0, 611.0, 640.0);
 
-    // Perspective row.
-    assert!((transform.m34 + 1.0 / 900.0).abs() < 1e-9);
+    let (x, top) = project(&transform, 24.0, 555.0);
+    assert!((x - 24.0).abs() < 0.1, "pivot x = {x}");
+    assert!((top - 555.0).abs() < 0.1, "pivot top = {top}");
 
-    // Pivot-preserving translation row.
-    assert!((transform.m41 - 200.0).abs() < 1e-4);
-    assert!((transform.m43 + 200.0).abs() < 1e-4);
-    assert!((transform.m44 - 1.0).abs() < 1e-9);
+    let (x, bottom) = project(&transform, 24.0, 667.0);
+    assert!((x - 24.0).abs() < 0.1, "pivot x = {x}");
+    assert!((bottom - 667.0).abs() < 0.1, "pivot bottom = {bottom}");
+
+    let (x, top) = project(&transform, 200.0, 555.0);
+    assert!((x - 168.6).abs() < 0.1, "inner edge x = {x}");
+    assert!((top - 560.6).abs() < 0.1, "inner edge top = {top}");
+
+    let (_, bottom) = project(&transform, 200.0, 667.0);
+    assert!((bottom - 661.4).abs() < 0.1, "inner edge bottom = {bottom}");
+  }
+
+  /// A negative tilt moves the recession to the left of the pivot, so a
+  /// right-docked card tilted about its right edge (212) also recedes
+  /// towards the stage: its left edge x = 36 is drawn at
+  /// `212 − 144.6 = 67.4` and shrinks to the same 100.7 px.
+  #[test]
+  fn negative_y_rotation_recedes_the_left_of_the_pivot() {
+    let transform =
+      CanvasTransform::y_rotation(-24.0, 212.0, 611.0, 640.0);
+
+    let (x, top) = project(&transform, 36.0, 555.0);
+    assert!((x - 67.4).abs() < 0.1, "inner edge x = {x}");
+    assert!((top - 560.6).abs() < 0.1, "inner edge top = {top}");
+
+    let (x, y) = project(&transform, 212.0, 555.0);
+    assert!((x - 212.0).abs() < 0.1 && (y - 555.0).abs() < 0.1);
+  }
+
+  /// The pivot point is invariant under any tilt and perspective.
+  #[test]
+  fn y_rotation_keeps_the_pivot_in_place() {
+    let transform = CanvasTransform::y_rotation(37.0, 40.0, 80.0, 500.0);
+
+    let (x, y) = project(&transform, 40.0, 80.0);
+
+    assert!((x - 40.0).abs() < 1e-3, "pivot x = {x}");
+    assert!((y - 80.0).abs() < 1e-3, "pivot y = {y}");
   }
 }

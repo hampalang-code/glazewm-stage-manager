@@ -133,6 +133,11 @@ impl crate::StageCanvas {
   /// contents of a captured frame, scaling the frame to the still's size
   /// on the GPU.
   ///
+  /// The still is cleared to fully transparent and the frame is clipped
+  /// to a rounded rect of the still's size with `corner_radius` (`0.0`
+  /// draws a square frame), so the still carries transparent rounded
+  /// corners that stay correct under a perspective transform.
+  ///
   /// Must not be called while a drawing frame is open
   /// (`StageCanvas::begin`).
   ///
@@ -144,7 +149,12 @@ impl crate::StageCanvas {
     &self,
     frame: &CapturedFrame,
     still: &PictureBitmap,
+    corner_radius: f32,
   ) -> crate::Result<()> {
-    self.inner.copy_frame_into_still(&frame.inner, &still.inner)
+    self.inner.copy_frame_into_still(
+      &frame.inner,
+      &still.inner,
+      corner_radius,
+    )
   }
 }

@@ -573,22 +573,95 @@ impl StageCanvas {
   /// Fills a still picture with the contents of a captured frame, scaling
   /// the frame to the still's size on the GPU.
   ///
+  /// The still is cleared to fully transparent and the frame is clipped to
+  /// a rounded rect of the still's size with `corner_radius` (`0.0` draws
+  /// a square frame), so the still carries transparent rounded corners.
+  ///
   /// Must not be called while a frame is open (`begin`).
   pub(crate) fn copy_frame_into_still(
     &self,
     frame: &super::stage_capture::CapturedFrame,
     still: &PictureBitmap,
+    corner_radius: f32,
+  ) -> crate::Result<()> {
+    // SAFETY: The frame stays alive for the duration of this call, and the
+    // wrapping bitmap is dropped before this function returns.
+    let frame_bitmap = frame.create_bitmap(&self.d2d_context)?;
+
+    self.draw_into_still(still, corner_radius, |context, bounds| {
+      let dest_rect = to_d2d_rect(&bounds);
+
+      // SAFETY: Valid while the still's draw is open; the frame bitmap
+      // lives until `draw_into_still` returns.
+      unsafe {
+        context.DrawBitmap(
+          frame_bitmap.bitmap(),
+          Some(std::ptr::from_ref(&dest_rect)),
+          1.0,
+          D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+          None,
+        );
+      }
+
+      Ok(())
+    })
+  }
+
+  /// Creates a card-sized picture filled with `color` inside a rounded
+  /// rect of `corner_radius`, fully transparent outside it (`0.0` fills a
+  /// square).
+  ///
+  /// The picture is backed by its own still texture, so it can be drawn
+  /// with a perspective transform without an axis-aligned clip (e.g. as
+  /// the cached surface of placeholder card layers).
+  pub(crate) fn create_card_surface(
+    &self,
+    width: u32,
+    height: u32,
+    corner_radius: f32,
+    color: CanvasColor,
+  ) -> crate::Result<PictureBitmap> {
+    let surface = self.create_still(width, height)?;
+
+    self.draw_into_still(&surface, corner_radius, |context, bounds| {
+      // SAFETY: A solid color brush with no extra properties is always
+      // valid; the brush and bounds are used while the still's draw is
+      // open.
+      unsafe {
+        let brush =
+          context.CreateSolidColorBrush(&to_d2d_color(color), None)?;
+        context.FillRectangle(&to_d2d_rect(&bounds), &brush);
+      }
+
+      Ok(())
+    })?;
+
+    Ok(surface)
+  }
+
+  /// Draws into a still picture outside of a canvas frame.
+  ///
+  /// Clears the still to fully transparent, clips to a rounded rect of the
+  /// still's size with `corner_radius` (`0.0` clips nothing), runs `draw`
+  /// on the device context with the still's bounds, and restores the
+  /// canvas target.
+  ///
+  /// Must not be called while a frame is open (`begin`).
+  fn draw_into_still(
+    &self,
+    still: &PictureBitmap,
+    corner_radius: f32,
+    draw: impl FnOnce(&ID2D1DeviceContext, CanvasRect) -> crate::Result<()>,
   ) -> crate::Result<()> {
     let Some(texture) = still.still_texture() else {
       return Err(crate::Error::Platform(
-        "Cannot copy a frame into a picture that is not a still."
-          .to_string(),
+        "Cannot draw into a picture that is not a still.".to_string(),
       ));
     };
 
     if self.in_frame {
       return Err(crate::Error::Platform(
-        "Cannot copy a frame into a still while a canvas frame is open."
+        "Cannot draw into a still while a canvas frame is open."
           .to_string(),
       ));
     }
@@ -600,20 +673,16 @@ impl StageCanvas {
 
     #[allow(clippy::cast_precision_loss)]
     // Texture sizes fit well within `f32` precision.
-    let dest_rect = D2D_RECT_F {
-      left: 0.0,
-      top: 0.0,
-      right: texture_desc.Width as f32,
-      bottom: texture_desc.Height as f32,
-    };
-
-    // SAFETY: The frame stays alive for the duration of this call, and the
-    // wrapping bitmap is dropped before this function returns.
-    let frame_bitmap = frame.create_bitmap(&self.d2d_context)?;
+    let bounds = CanvasRect::new(
+      0.0,
+      0.0,
+      texture_desc.Width as f32,
+      texture_desc.Height as f32,
+    );
 
     let still_image: ID2D1Image = still.bitmap().cast().map_err(|_| {
       crate::Error::Platform(
-        "Failed to cast the still picture for the frame copy.".to_string(),
+        "Failed to cast the still picture for drawing.".to_string(),
       )
     })?;
 
@@ -625,14 +694,21 @@ impl StageCanvas {
     unsafe {
       self.d2d_context.SetTarget(&still_image);
       self.d2d_context.BeginDraw();
-      self.d2d_context.DrawBitmap(
-        frame_bitmap.bitmap(),
-        Some(std::ptr::from_ref(&dest_rect)),
-        1.0,
-        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-        None,
-      );
+      self.d2d_context.Clear(Some(&transparent_color()));
     }
+
+    let draw_result = (|| {
+      let _clip = if corner_radius > 0.0 {
+        Some(ClipLayer::push(
+          self,
+          &CanvasRoundedRect::new(bounds, corner_radius),
+        )?)
+      } else {
+        None
+      };
+
+      draw(&self.d2d_context, bounds)
+    })();
 
     // SAFETY: Balances the `BeginDraw` above; the error and rect pointers
     // are null.
@@ -641,7 +717,7 @@ impl StageCanvas {
     if let Some(previous) = previous_target.as_ref() {
       let previous_image: ID2D1Image = previous.cast().map_err(|_| {
         crate::Error::Platform(
-          "Failed to restore the canvas target after the frame copy."
+          "Failed to restore the canvas target after drawing into a still."
             .to_string(),
         )
       })?;
@@ -650,6 +726,7 @@ impl StageCanvas {
       unsafe { self.d2d_context.SetTarget(&previous_image) };
     }
 
+    draw_result?;
     end_result.map_err(map_device_lost)?;
     Ok(())
   }
@@ -774,19 +851,12 @@ pub(crate) struct StageCanvasFrame<'a> {
 impl StageCanvasFrame<'_> {
   /// Clears the back buffer to fully transparent.
   pub(crate) fn clear(&mut self) {
-    let transparent = D2D1_COLOR_F {
-      r: 0.0,
-      g: 0.0,
-      b: 0.0,
-      a: 0.0,
-    };
-
     // SAFETY: Valid while a frame is open.
     unsafe {
       self
         .canvas
         .d2d_context
-        .Clear(Some(std::ptr::from_ref(&transparent)));
+        .Clear(Some(std::ptr::from_ref(&transparent_color())));
     }
   }
 
@@ -817,8 +887,11 @@ impl StageCanvasFrame<'_> {
   }
 
   /// Draws a picture into `dest` with an optional 4x4 perspective
-  /// `transform` (e.g. the 22-degree card tilt), `opacity`, an optional
-  /// rounded-rect `clip`, and an optional Gaussian `blur` sigma.
+  /// `transform` (e.g. a card tilted about its outer edge), `opacity`, an
+  /// optional rounded-rect `clip`, and an optional Gaussian `blur` sigma.
+  ///
+  /// A `clip` is axis-aligned in un-transformed space and truncates the
+  /// perspective quad of a tilted picture.
   pub(crate) fn draw_picture(
     &mut self,
     picture: &PictureBitmap,
@@ -944,12 +1017,7 @@ impl StageCanvasFrame<'_> {
     // original target is restored before returning.
     unsafe {
       self.canvas.d2d_context.SetTarget(&intermediate_image);
-      self.canvas.d2d_context.Clear(Some(&D2D1_COLOR_F {
-        r: 0.0,
-        g: 0.0,
-        b: 0.0,
-        a: 0.0,
-      }));
+      self.canvas.d2d_context.Clear(Some(&transparent_color()));
       self.canvas.d2d_context.DrawImage(
         &output_image,
         None,
@@ -1276,6 +1344,17 @@ fn to_d2d_color(color: CanvasColor) -> D2D1_COLOR_F {
     g: color.g,
     b: color.b,
     a: color.a,
+  }
+}
+
+/// Fully transparent D2D color.
+#[must_use]
+fn transparent_color() -> D2D1_COLOR_F {
+  D2D1_COLOR_F {
+    r: 0.0,
+    g: 0.0,
+    b: 0.0,
+    a: 0.0,
   }
 }
 

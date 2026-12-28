@@ -98,7 +98,8 @@ ops). Depth `k` (0 = front, 1, 2) has:
 The front layer sits at the bottom of the slot box: `(slot.x, slot.y + slot_box −
 card_height, card_width, card_height)`. Layers are emitted back to front (index 2, 1, 0),
 each carrying its own window's `has_picture` and a `is_front` flag (true only for depth
-0).
+0). Every layer is drawn with the card's tilt about its **own outer edge**, so a stack
+fans out towards the stage.
 
 **Live windows.** The displayed workspace's non-minimized windows, in focus order; the
 runtime keeps a live capture session for each so its still is ready when the window is
@@ -135,7 +136,7 @@ any rect is computed, and reports whether a reservation changed; in that case
 
 | Item | Value |
 | --- | --- |
-| Card | 176 × 112, tilted 22° about the vertical axis, perspective distance 340, corner radius 8 |
+| Card | 176 × 112, tilted 24° about the vertical axis through its outer edge (the screen-edge side; the inner edge recedes to 112 / (1 + 176 · sin 24° / 640) ≈ 101 px at rest, centred on the card), perspective distance 640, corner radius 8 |
 | Stack layers | at most 3; each layer behind the front shrinks 10%, shifts up 8% of the card height (8.96 px) and towards the stage 1.4 × that step |
 | Strip layout | slot box 130 px tall (112 + 2 × 8.96 = 129.92 → 130, room for the three-layer stack), 36 px gap whose first 24 px hold the label |
 | Margins | 24 px from the screen edge, 24 px to tiled windows |
@@ -144,7 +145,7 @@ any rect is computed, and reports whether a reservation changed; in that case
 | Edge fade | first and last visible card are blurred (sigma 6 px) at 0.6 opacity while more cards exist beyond them; the hovered card is never faded |
 | App icon | 38 px at the bottom-left corner of the front layer; 22% of its size overhangs the card's left edge, 30% hangs below its bottom edge; never tilted, scales with the card's appear/hover scale; opacity follows the card (appear/leave and edge fade 0.6), never blurred |
 | Label | 24 px tall below the stack; text is the front window's title, indented `(1 − 0.22) × 38 + 4 = 33.64 px` from the card's left edge so it starts right of the corner icon; single line, truncated with `…` |
-| Placeholder | dark rounded layer without a still; the front layer additionally shows the window icon centered at 48 px |
+| Placeholder | a layer without a still draws the strip's cached dark card surface (a still-sized picture with baked 8 px rounded corners, one per strip) with the same tilt about its outer edge; the front layer additionally shows the window icon centered at 48 px, tilted with the card |
 
 With the default constants at scale factor 1.0, the slot box is 130 px and the slot
 period is 166 px (130 + 36). On a 1050 px strip six cards fit: (1050 − 48 + 36) / 166 =
@@ -280,21 +281,35 @@ frames, so nothing holds one.
   evicted, and least recently used non-card stills are evicted and recaptured at the
   slowest retry rate. Picture availability is tracked per window
   (`Presenter::set_picture_available`), so each layer carries its own `has_picture`.
+  Every still carries **baked rounded corners**: `StageCanvas::copy_frame_into_still`
+  clears the still to transparent and clips the copied frame to an 8 px rounded rect of
+  the still's size, so the corners stay correct under the card's perspective transform.
 - **App icons**: the front window's icon (`window_icon`, resolved once per window with
   hung-window timeouts) is drawn as the untilted corner overlay of every card, and as
   the centered icon (48 px) of a placeholder front layer. Card layers besides the front
   never draw a centered icon. A missing icon is skipped.
-- **Placeholders**: a layer without a still is drawn as a dark rounded layer; the front
-  layer additionally shows the window's icon centered (48 px). This covers windows that
-  cannot be captured (elevated, startup-minimized, or rejected by `CreateForWindow`
-  because of their window styles) and windows whose capture has not produced a frame yet.
-  Every card still gets the corner app icon overlay and its label.
+- **Placeholders**: a layer without a still is drawn from the strip's cached **card
+  surface** (`StageCanvas::create_card_surface`: a still-sized picture filled with the
+  dark surface colour inside an 8 px rounded rect, fully transparent outside it). The
+  surface is created lazily outside an open frame, once per still size, and dropped with
+  the other pictures when the GPU device is rebuilt; it is drawn exactly like a still,
+  so placeholder cards tilt about their outer edge too. The front layer additionally
+  shows the window's icon centered (48 px) with the card's transform and no clip. This
+  covers windows that cannot be captured (elevated, startup-minimized, or rejected by
+  `CreateForWindow` because of their window styles) and windows whose capture has not
+  produced a frame yet. Every card still gets the corner app icon overlay and its label.
 - **Drawing ops**: per card the presenter emits every layer back to front
   (`DrawOp::Card`), then the corner app icon (`DrawOp::AppIcon`, front window ID, final
   axis-aligned strip-local physical-pixel rect, card opacity, no tilt/clip/blur), then
   the label (`DrawOp::Label`, front window title), then the close button while hovered.
   Layer ops share the card's tilt, scale, opacity and blur; edge-faded cards dim and blur
-  all layers and dim the app icon, which stays sharp.
+  all layers and dim the app icon, which stays sharp. The renderer scales each layer
+  about its center, then draws its picture with the 4×4 perspective transform
+  `CanvasTransform::y_rotation(tilt, outer_edge_x, center_y, 640 × unit)` (a rotation
+  about the vertical axis through the midpoint of the outer edge: the left edge of a
+  left-docked strip, the right edge of a right-docked one, where the presenter mirrors
+  rects and negates the tilt) and **no clip** — the rounded corners are part of the
+  pictures, and an axis-aligned clip would truncate the perspective quad (§8).
 - **Labels** are drawn single-line: line breaks are flattened to spaces, word wrapping
   is disabled, and text wider than the indented label rect is trimmed at the character
   level with an ellipsis (`…`).
@@ -356,6 +371,18 @@ These were established by hands-on probes on Windows 11 and are load-bearing:
 - The corner app icon overlay is drawn in strip space, not in a card's 3D transform: it is
   never tilted, perspective-transformed, clipped or blurred; only its position and size
   follow the card's appear/hover scale.
+- Direct2D's `DrawBitmap` perspective transform multiplies the row vector `(x, y, 0, 1)`
+  (the bitmap lies in the plane `z = 0`) and divides by
+  `w = x · m14 + y · m24 + z · m34 + m44`. A perspective term placed only in `m34`
+  therefore does nothing: the rotated depth must reach `w` through `m14`, which is what
+  `CanvasTransform::y_rotation` does (translation and vertical pivot are weighted by `w`
+  so they survive the division). Measured on the reference machine: the old matrix drew
+  every card column exactly 112 px tall; the current one 112 px at the outer edge and
+  ≈ 101 px at the inner edge.
+- An axis-aligned clip layer (`PushLayer` with a rounded-rect mask) is applied in
+  un-transformed device space and truncates the perspective quad of a bitmap drawn with
+  a 4×4 transform. Rounded corners are baked into stills and the card surface instead of
+  being clipped at draw time.
 
 ### 9. Verification status
 
@@ -364,13 +391,17 @@ Verified on the reference machine (Windows 11 build 28000, single 1920×1080 mon
 displayed workspace's windows feed stills that minimized windows show on their cards,
 including updates received while live; two minimized windows of the same application
 (PowerShell) form one card whose layers follow the minimize order (both stills are kept
-and shown as each window becomes the front layer); clicking the card emits
-`RestoreWindows` with both window IDs in order and clicking its close button emits
-`CloseWindows` with both IDs; pausing hides the strip and resuming shows it; and shutdown
-is orderly (about 30–50 ms, well within the 2 s budget) with no helper process or
-screenshots left behind (`stage_runtime_smoke`). Hover, wheel paging, edge fade, stacking
-geometry, app icon placement and right-docked mirroring are covered by presenter unit
-tests.
+and shown as each window becomes the front layer); a window minimized from the start and
+never captured is drawn as a dark placeholder card — its surface measures ≈ 107 px tall
+in a column 20 % into the card and ≈ 101 px 12 px inside its inner edge, i.e. a
+trapezoid, and a click on it emits `RestoreWindows` with its ID; clicking the PowerShell
+card emits `RestoreWindows` with both window IDs in order and clicking its close button
+emits `CloseWindows` with both IDs; pausing hides the strip and resuming shows it; and
+shutdown is orderly (about 30–50 ms, well within the 2 s budget) with no helper process
+or screenshots left behind (`stage_runtime_smoke`). Hover, wheel paging, edge fade,
+stacking geometry, app icon placement and right-docked mirroring are covered by presenter
+unit tests; the perspective transform's geometry (pivot edge fixed, inner edge receded,
+mirrored for negative tilt) by `wm-platform` unit tests.
 
 Not verified on real hardware: other Windows 11 builds (including stable 24H2/25H2),
 multi-monitor behaviour, the GPU-device-loss recovery path, right-docked strips, the
