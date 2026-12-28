@@ -323,6 +323,17 @@ pub trait NativeWindowWindowsExt {
     &self,
     opacity_delta: &Delta<OpacityValue>,
   ) -> crate::Result<()>;
+
+  /// Disables the OS animate transitions (minimize/restore) of the window
+  /// (`DWMWA_TRANSITIONS_FORCEDISABLED`, set to `TRUE`).
+  ///
+  /// The window manager draws its own minimize/restore animation, so it
+  /// asks DWM to play none for the window's taskbar-directed transitions.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn disable_transitions(&self) -> crate::Result<()>;
 }
 
 #[cfg(target_os = "windows")]
@@ -427,6 +438,10 @@ impl NativeWindowWindowsExt for NativeWindow {
     opacity_delta: &Delta<OpacityValue>,
   ) -> crate::Result<()> {
     self.inner.adjust_transparency(opacity_delta)
+  }
+
+  fn disable_transitions(&self) -> crate::Result<()> {
+    self.inner.disable_transitions()
   }
 }
 

@@ -9,8 +9,8 @@ use windows::{
     Graphics::Dwm::{
       DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
       DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_EXTENDED_FRAME_BOUNDS,
-      DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND,
-      DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
+      DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE,
+      DWMWCP_DEFAULT, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
     },
     System::Threading::{
       OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -691,6 +691,23 @@ impl NativeWindow {
         None,
         opacity_value.to_alpha(),
         LWA_ALPHA,
+      )?;
+    }
+
+    Ok(())
+  }
+
+  /// Implements [`NativeWindowWindowsExt::disable_transitions`].
+  pub(crate) fn disable_transitions(&self) -> crate::Result<()> {
+    let disabled = BOOL::from(true);
+
+    unsafe {
+      #[allow(clippy::cast_possible_truncation)]
+      DwmSetWindowAttribute(
+        self.hwnd(),
+        DWMWA_TRANSITIONS_FORCEDISABLED,
+        std::ptr::from_ref(&disabled).cast(),
+        std::mem::size_of::<BOOL>() as u32,
       )?;
     }
 
