@@ -886,6 +886,40 @@ impl StageCanvasFrame<'_> {
     Ok(())
   }
 
+  /// Strokes a rounded rectangle outline with the given RGBA color
+  /// (straight alpha).
+  ///
+  /// `stroke_width` is in physical pixels; the outline is centered on the
+  /// rounded rectangle's path, with the default solid stroke style.
+  pub(crate) fn stroke_rounded_rect(
+    &mut self,
+    rect: &CanvasRoundedRect,
+    stroke_width: f32,
+    color: CanvasColor,
+  ) -> crate::Result<()> {
+    // SAFETY: A solid color brush with no extra properties is always
+    // valid.
+    let brush = unsafe {
+      self
+        .canvas
+        .d2d_context
+        .CreateSolidColorBrush(&to_d2d_color(color), None)
+    }?;
+
+    // SAFETY: Valid while a frame is open; the brush was created above and
+    // a null stroke style selects the default solid stroke.
+    unsafe {
+      self.canvas.d2d_context.DrawRoundedRectangle(
+        &to_d2d_rounded_rect(rect),
+        &brush,
+        stroke_width,
+        None,
+      );
+    }
+
+    Ok(())
+  }
+
   /// Draws a picture into `dest` with an optional 4x4 perspective
   /// `transform` (e.g. a card tilted about its outer edge), `opacity`, an
   /// optional rounded-rect `clip`, and an optional Gaussian `blur` sigma.

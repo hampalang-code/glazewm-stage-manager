@@ -421,6 +421,24 @@ impl Canvas<'_> {
     self.inner.fill_rounded_rect(rect, color)
   }
 
+  /// Strokes a rounded rectangle outline with the given color.
+  ///
+  /// `stroke_width` is the width of the outline in physical pixels. The
+  /// outline is centered on the rounded rectangle's path and uses the
+  /// default solid stroke style.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when the brush cannot be created.
+  pub fn stroke_rounded_rect(
+    &mut self,
+    rect: &CanvasRoundedRect,
+    stroke_width: f32,
+    color: CanvasColor,
+  ) -> crate::Result<()> {
+    self.inner.stroke_rounded_rect(rect, stroke_width, color)
+  }
+
   /// Draws a picture into `dest` with an optional 4x4 perspective
   /// `transform` (e.g. a card tilted about its outer edge), `opacity`, an
   /// optional rounded-rect `clip`, and an optional Gaussian `blur` sigma
