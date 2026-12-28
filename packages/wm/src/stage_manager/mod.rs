@@ -1,3 +1,4 @@
+pub mod groups;
 pub mod intent;
 pub mod layout;
 pub mod presenter;
@@ -5,6 +6,8 @@ pub mod presenter;
 mod runtime;
 pub mod snapshot;
 pub mod spring;
+
+use std::collections::HashSet;
 
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tracing::{info, warn};
@@ -19,6 +22,7 @@ use wm_platform::Point;
 use crate::{
   models::{Monitor, RootContainer},
   stage_manager::{
+    groups::AppGroups,
     intent::StageIntent,
     snapshot::{build_snapshot, MinimizeOrder, StageSnapshot},
   },
@@ -51,6 +55,10 @@ pub struct StageManager {
   /// Most to least recently minimized windows.
   minimize_order: MinimizeOrder,
 
+  /// Applications that share a card, held in memory until ungrouped or
+  /// until an application has no window in the tree anymore.
+  groups: AppGroups,
+
   /// Sender kept alive by the stage manager so the receiver never
   /// closes; cloned into every strip thread.
   intent_tx: UnboundedSender<StageIntent>,
@@ -70,12 +78,14 @@ impl Default for StageManager {
 }
 
 impl StageManager {
-  /// Creates the stage manager state with an empty minimize order.
+  /// Creates the stage manager state with an empty minimize order and no
+  /// app groups.
   pub fn new() -> Self {
     let (intent_tx, intent_rx) = mpsc::unbounded_channel();
 
     Self {
       minimize_order: MinimizeOrder::new(),
+      groups: AppGroups::new(),
       intent_tx,
       intent_rx: Some(intent_rx),
       #[cfg(target_os = "windows")]
@@ -87,6 +97,30 @@ impl StageManager {
   /// minimized window.
   pub fn record_minimized(&mut self, window_id: Uuid) {
     self.minimize_order.record(window_id);
+  }
+
+  /// Groups the applications of `a` and `b` into one card.
+  ///
+  /// Every existing group that contains any of the keys is merged into the
+  /// new group as well. The group lives in memory until it is ungrouped or
+  /// one of its applications has no window in the tree anymore.
+  pub fn group(&mut self, a: &[String], b: &[String]) {
+    self.groups.group(a, b);
+  }
+
+  /// Ungroups the applications of a card: each key is removed from its
+  /// group.
+  pub fn ungroup(&mut self, keys: &[String]) {
+    self.groups.ungroup(keys);
+  }
+
+  /// Application groups, as used when building snapshots.
+  ///
+  /// Only for tests that build snapshots directly; the runtime is fed
+  /// through [`StageManager::sync`].
+  #[cfg(test)]
+  pub fn groups(&self) -> &AppGroups {
+    &self.groups
   }
 
   /// Minimize order of windows, as used when building snapshots.
@@ -163,6 +197,7 @@ impl StageManager {
   }
 
   /// Prunes the minimize order of windows that are no longer minimized,
+  /// prunes the app groups of applications without windows in the tree,
   /// and feeds the strips with a snapshot of the container tree while
   /// applying the strip reservations to the monitors.
   ///
@@ -180,14 +215,25 @@ impl StageManager {
     #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
     config: &StageManagerConfig,
   ) -> bool {
-    let minimized_window_ids = root
-      .descendants()
-      .filter_map(|container| container.as_window_container().ok())
+    let windows = || {
+      root
+        .descendants()
+        .filter_map(|container| container.as_window_container().ok())
+    };
+
+    let minimized_window_ids: Vec<Uuid> = windows()
       .filter(|window| window.state() == WindowState::Minimized)
       .map(|window| window.id())
-      .collect::<Vec<_>>();
+      .collect();
 
     self.minimize_order.prune(minimized_window_ids);
+
+    // An application is only kept in a group while it still has a window
+    // in the tree.
+    let live_apps: HashSet<String> = windows()
+      .map(|window| window.native_properties().process_name)
+      .collect();
+    self.groups.prune(&live_apps);
 
     #[cfg(target_os = "windows")]
     {
@@ -197,7 +243,7 @@ impl StageManager {
         return clear_reservations(root);
       };
 
-      let snapshot = build_snapshot(root, order, config);
+      let snapshot = build_snapshot(root, order, &self.groups, config);
       runtime.update(&snapshot);
 
       apply_reservations(root, &snapshot, config, runtime)
@@ -360,6 +406,24 @@ mod visuals {
   /// Scale of a card while hovered.
   pub const HOVER_SCALE: f32 = 1.06;
 
+  /// Movement of the cursor, in logical pixels, that turns a pressed card
+  /// into a drag instead of a click.
+  pub const DRAG_THRESHOLD: f32 = 8.0;
+
+  /// Scale of a card while dragged (upright, like a hovered card).
+  pub const DRAG_SCALE: f32 = 1.08;
+
+  /// Width of the light-blue surface visible around a drag's drop target
+  /// card, in logical pixels at the default `card_width`.
+  pub const DROP_TARGET_RIM: f32 = 2.0;
+
+  /// Scale of the highlight drawn behind a drag's drop target card: the
+  /// front layer is enlarged by the highlight rim on both sides.
+  // LINT: The card width is a small constant.
+  #[allow(clippy::cast_precision_loss)]
+  pub const DROP_TARGET_SCALE: f32 =
+    1.0 + 2.0 * DROP_TARGET_RIM / CARD_WIDTH as f32;
+
   /// Additional margin kept between the enlarged (hovered) card and
   /// tiled windows.
   pub const INNER_MARGIN: f32 = 24.0;
@@ -398,6 +462,13 @@ mod visuals {
 
   /// Gap between the label text and the app icon's right edge.
   pub const APP_ICON_LABEL_GAP: f32 = 4.0;
+
+  /// Fraction of an app icon's width that the next app icon of a group
+  /// card overlaps it by, towards the stage.
+  pub const APP_ICON_OVERLAP: f32 = 0.62;
+
+  /// Maximum number of app icons drawn on a group card.
+  pub const MAX_APP_ICONS: usize = 3;
 
   /// Vertical offset of each stacked layer behind the front layer,
   /// relative to the card height.
@@ -534,8 +605,12 @@ mod tests {
     root: &RootContainer,
     state: &StageManager,
   ) -> Vec<String> {
-    let snapshot =
-      build_snapshot(root, state.minimize_order(), &enabled_config());
+    let snapshot = build_snapshot(
+      root,
+      state.minimize_order(),
+      state.groups(),
+      &enabled_config(),
+    );
 
     snapshot.monitors[0]
       .cards
@@ -659,29 +734,101 @@ mod tests {
     state.record_minimized(w2.id());
     state.sync(&root, &enabled_config());
 
-    let snapshot =
-      build_snapshot(&root, state.minimize_order(), &enabled_config());
+    let snapshot = build_snapshot(
+      &root,
+      state.minimize_order(),
+      state.groups(),
+      &enabled_config(),
+    );
 
     assert_eq!(
       snapshot.monitors[0].cards,
       vec![
         CardSnapshot {
-          app_key: "app-second".to_string(),
+          app_keys: vec!["app-second".to_string()],
           windows: vec![CardWindowSnapshot {
             window_id: w2.id(),
             native_window_id: w2.native().id(),
             title: "second".to_string(),
+            app_key: "app-second".to_string(),
           }],
         },
         CardSnapshot {
-          app_key: "app-first".to_string(),
+          app_keys: vec!["app-first".to_string()],
           windows: vec![CardWindowSnapshot {
             window_id: w1.id(),
             native_window_id: w1.native().id(),
             title: "first".to_string(),
+            app_key: "app-first".to_string(),
           }],
         },
       ]
     );
+  }
+
+  /// `sync` drops an application from its group once it has no window in
+  /// the tree anymore, and dissolves a group left with a single
+  /// application. An application whose windows are all restored (but
+  /// still exist) stays in its group.
+  #[test]
+  fn sync_prunes_groups_of_apps_without_windows() {
+    let w1 = NonTilingWindow::mock()
+      .title("w1".to_string())
+      .process_name("app-w1".to_string())
+      .state(WindowState::Minimized)
+      .call();
+    let w2 = NonTilingWindow::mock()
+      .title("w2".to_string())
+      .process_name("app-w2".to_string())
+      .state(WindowState::Minimized)
+      .call();
+    let w3 = NonTilingWindow::mock()
+      .title("w3".to_string())
+      .process_name("app-w3".to_string())
+      .state(WindowState::Minimized)
+      .call();
+
+    let displayed = Workspace::mock()
+      .name("1".to_string())
+      .non_tiling_windows(vec![w1.clone(), w2.clone(), w3.clone()])
+      .call();
+    let monitor = Monitor::mock().workspaces(vec![displayed]).call();
+    let root = RootContainer::new();
+    attach_container(&monitor.clone().into(), &root.clone().into(), None)
+      .unwrap();
+
+    let config = enabled_config();
+    let mut state = StageManager::new();
+    state.group(&["app-w1".to_string()], &["app-w2".to_string()]);
+    state.group(&["app-w2".to_string()], &["app-w3".to_string()]);
+    state.sync(&root, &config);
+    assert_eq!(
+      state.groups().groups(),
+      &[vec![
+        "app-w1".to_string(),
+        "app-w2".to_string(),
+        "app-w3".to_string()
+      ]]
+    );
+
+    // Restoring a window keeps its application in the group.
+    w1.set_state(WindowState::Tiling);
+    state.sync(&root, &config);
+    assert_eq!(state.groups().groups().len(), 1);
+
+    // A window that left the tree removes its application from the group.
+    crate::commands::container::detach_container(w3.clone().into())
+      .unwrap();
+    state.sync(&root, &config);
+    assert_eq!(
+      state.groups().groups(),
+      &[vec!["app-w1".to_string(), "app-w2".to_string()]]
+    );
+
+    // The last other application leaving dissolves the group.
+    crate::commands::container::detach_container(w2.clone().into())
+      .unwrap();
+    state.sync(&root, &config);
+    assert_eq!(state.groups().groups(), &[] as &[Vec<String>]);
   }
 }

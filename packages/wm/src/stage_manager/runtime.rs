@@ -21,6 +21,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 use wm_common::{StageManagerConfig, StripSide};
 use wm_platform::{
+  cursor_position, is_left_button_down,
   stage_capture::{self, WindowCaptureSession},
   wait_for_vsync, window_icon, Canvas, CanvasColor, CanvasRect,
   CanvasRoundedRect, CanvasTextAlign, CanvasTransform, CapturedFrame,
@@ -33,7 +34,7 @@ use super::{
   intent::StageIntent,
   presenter::{DrawOp, Presenter, StripGeometry},
   reserved_width,
-  snapshot::{MonitorStrip, StageSnapshot},
+  snapshot::{CardWindowSnapshot, MonitorStrip, StageSnapshot},
   visuals,
 };
 
@@ -679,6 +680,10 @@ struct StripState {
   /// size; `None` until a card needs it.
   placeholder_card: Option<CardSurface>,
 
+  /// Cached light-blue surface of the drop target highlight, for the
+  /// current still size; `None` until a drag highlights a card.
+  drop_highlight: Option<CardSurface>,
+
   /// Icon pictures per window, for app icon overlays and placeholder
   /// fronts; `None` when the icon could not be resolved (not retried).
   icons: HashMap<Uuid, Option<PictureBitmap>>,
@@ -741,6 +746,7 @@ impl StripState {
       captures: HashMap::new(),
       stills: HashMap::new(),
       placeholder_card: None,
+      drop_highlight: None,
       icons: HashMap::new(),
       backoff: HashMap::new(),
       surface,
@@ -779,6 +785,7 @@ impl StripState {
     }
 
     self.drain_input(intent_tx);
+    self.poll_drag(intent_tx);
     self.poll_frames()?;
     self.reconcile_captures()?;
     self.render_frame()?;
@@ -891,14 +898,11 @@ impl StripState {
           self.presenter.on_cursor_move(x, y);
 
           if let Some(intent) = self.presenter.on_button_up() {
-            if let Err(err) = intent_tx.send(intent) {
-              debug!(
-                "Stage strip for monitor {}: intent receiver is gone: \
-                 {err}",
-                self.device_name()
-              );
-            }
+            self.send_intent(intent, intent_tx);
           }
+        }
+        StripInput::RightButtonUp { x, y } => {
+          self.show_context_menu(x, y, intent_tx);
         }
       }
 
@@ -906,8 +910,109 @@ impl StripState {
     }
   }
 
+  /// Reports an intent to the WM thread, logging a closed receiver.
+  fn send_intent(
+    &self,
+    intent: StageIntent,
+    intent_tx: &UnboundedSender<StageIntent>,
+  ) {
+    if let Err(err) = intent_tx.send(intent) {
+      debug!(
+        "Stage strip for monitor {}: intent receiver is gone: {err}",
+        self.device_name()
+      );
+    }
+  }
+
+  /// Labels of the card context menu, in order.
+  const CONTEXT_MENU_ITEMS: [&'static str; 2] =
+    ["Ungroup", "Close all windows"];
+
+  /// Shows the context menu of the card under the given window-local
+  /// point and reports the chosen action.
+  ///
+  /// `Ungroup` is enabled only for a card with at least two applications;
+  /// `Close all windows` closes every window of the card. Blocks the strip
+  /// thread in the menu's own loop until the menu is dismissed.
+  fn show_context_menu(
+    &mut self,
+    x: i32,
+    y: i32,
+    intent_tx: &UnboundedSender<StageIntent>,
+  ) {
+    let Some((app_keys, window_ids)) =
+      self.presenter.context_menu_target(x, y)
+    else {
+      return;
+    };
+
+    let can_ungroup = app_keys.len() >= 2;
+
+    let chosen = self.surface.window.show_context_menu(
+      &Self::CONTEXT_MENU_ITEMS,
+      &[can_ungroup, true],
+      x,
+      y,
+    );
+
+    match chosen {
+      Ok(Some(0)) => {
+        self.send_intent(StageIntent::UngroupCard { app_keys }, intent_tx);
+      }
+      Ok(Some(_)) => {
+        self.send_intent(
+          StageIntent::CloseWindows { window_ids },
+          intent_tx,
+        );
+      }
+      Ok(None) => {}
+      Err(err) => debug!(
+        "Stage strip for monitor {}: context menu failed: {err}",
+        self.device_name()
+      ),
+    }
+  }
+
+  /// Follows the cursor while a card is dragged.
+  ///
+  /// The overlay window never activates, so it receives no mouse input
+  /// once the cursor leaves it; the cursor position and the left button
+  /// state are polled instead. A release ends the drag and reports the
+  /// drop; a release that happened inside the window was already
+  /// delivered as input and ended the drag there, so the poll finds no
+  /// drag and does nothing.
+  fn poll_drag(&mut self, intent_tx: &UnboundedSender<StageIntent>) {
+    if !self.presenter.is_dragging() {
+      return;
+    }
+
+    let origin = window_rect(&self.config, &self.strip);
+
+    match cursor_position() {
+      Ok(cursor) => {
+        self
+          .presenter
+          .on_cursor_move(cursor.x - origin.x(), cursor.y - origin.y());
+      }
+      Err(err) => debug!(
+        "Stage strip for monitor {}: cursor position unavailable: {err}",
+        self.device_name()
+      ),
+    }
+
+    self.render.dirty = true;
+
+    if is_left_button_down() {
+      return;
+    }
+
+    if let Some(intent) = self.presenter.on_button_up() {
+      self.send_intent(intent, intent_tx);
+    }
+  }
+
   /// Scrolls the strip for a wheel event inside the overlay window,
-  /// unless the WM is paused or the strip is hidden.
+  /// unless the WM is paused, the strip is hidden, or a card is dragged.
   fn on_wheel(&mut self, screen_x: i32, screen_y: i32, delta: i32) {
     let inside =
       window_rect(&self.config, &self.strip).contains_point(&Point {
@@ -915,7 +1020,11 @@ impl StripState {
         y: screen_y,
       });
 
-    if self.paused || !self.presenter.is_strip_visible() || !inside {
+    if self.paused
+      || self.presenter.is_dragging()
+      || !self.presenter.is_strip_visible()
+      || !inside
+    {
       return;
     }
 
@@ -1034,6 +1143,37 @@ impl StripState {
     )?;
 
     self.placeholder_card = Some(CardSurface {
+      size: self.still_size,
+      picture,
+    });
+
+    Ok(())
+  }
+
+  /// Creates the cached drop target highlight surface for the current
+  /// still size, unless a surface of that size is already cached.
+  ///
+  /// Like the placeholder surface, it is created outside any open frame
+  /// and drawn like a card layer.
+  fn ensure_drop_highlight(&mut self) -> Result<(), Error> {
+    let is_current = self
+      .drop_highlight
+      .as_ref()
+      .is_some_and(|surface| surface.size == self.still_size);
+
+    if is_current {
+      return Ok(());
+    }
+
+    let unit = design_unit(&self.config, self.strip.scale_factor);
+    let picture = self.surface.canvas.create_card_surface(
+      self.still_size.0,
+      self.still_size.1,
+      visuals::CORNER_RADIUS * unit,
+      drop_highlight_color(),
+    )?;
+
+    self.drop_highlight = Some(CardSurface {
       size: self.still_size,
       picture,
     });
@@ -1170,22 +1310,39 @@ impl StripState {
     }
   }
 
-  /// Resolves the icons of card front windows once per window.
-  ///
-  /// The icon is drawn as the corner overlay of every card and as the
-  /// centered icon of a placeholder front layer.
+  /// Resolves the icons of the card windows that are drawn with one, once
+  /// per window: each card's front window (the centered icon of a
+  /// placeholder front layer and the first corner overlay) and, for a
+  /// group card, the front window of each of its other applications
+  /// (their corner overlays).
   fn ensure_icons(&mut self) -> Result<(), Error> {
-    let missing: Vec<(Uuid, isize)> = self
-      .strip
-      .cards
-      .iter()
-      .filter_map(|card| card.windows.first())
-      .filter(|window| !self.icons.contains_key(&window.window_id))
-      .map(|window| (window.window_id, window.native_window_id.0))
-      .collect();
+    let mut wanted: Vec<&CardWindowSnapshot> = Vec::new();
 
-    for (window_id, hwnd) in missing {
-      let icon = window_icon(hwnd)
+    for card in &self.strip.cards {
+      let app_fronts = card.app_keys.iter().filter_map(|app_key| {
+        card
+          .windows
+          .iter()
+          .find(|window| &window.app_key == app_key)
+      });
+
+      for window in card.windows.iter().take(1).chain(app_fronts) {
+        let is_new = !wanted
+          .iter()
+          .any(|known| known.window_id == window.window_id);
+
+        if is_new {
+          wanted.push(window);
+        }
+      }
+    }
+
+    for window in wanted {
+      if self.icons.contains_key(&window.window_id) {
+        continue;
+      }
+
+      let icon = window_icon(window.native_window_id.0)
         .and_then(|icon| self.surface.canvas.picture_from_icon(&icon));
 
       let icon = match icon {
@@ -1196,13 +1353,13 @@ impl StripState {
             "Stage strip for monitor {}: icon of window '{}' is \
              unavailable: {err}",
             self.device_name(),
-            window_id
+            window.window_id
           );
           None
         }
       };
 
-      self.icons.insert(window_id, icon);
+      self.icons.insert(window.window_id, icon);
     }
 
     Ok(())
@@ -1268,10 +1425,27 @@ impl StripState {
     let frame = self.presenter.frame(dt);
     self.render.animating = frame.is_animating;
 
+    // The highlight surface is created lazily, outside the open frame.
+    if frame.ops.iter().any(|op| {
+      matches!(
+        op,
+        DrawOp::Card {
+          drop_target: true,
+          ..
+        }
+      )
+    }) {
+      self.ensure_drop_highlight()?;
+    }
+
     let painter = FramePainter {
       stills: &self.stills,
       placeholder: self
         .placeholder_card
+        .as_ref()
+        .map(|surface| &surface.picture),
+      drop_highlight: self
+        .drop_highlight
         .as_ref()
         .map(|surface| &surface.picture),
       icons: &self.icons,
@@ -1322,11 +1496,12 @@ impl StripState {
     }
   }
 
-  /// Waits for input or a wake: until the next vblank while animating
-  /// (dispatching pending input without blocking), otherwise up to the
-  /// idle timeout. Returns whether the message loop is still running.
+  /// Waits for input or a wake: until the next vblank while animating or
+  /// dragging a card (dispatching pending input without blocking, so the
+  /// cursor poll keeps running), otherwise up to the idle timeout.
+  /// Returns whether the message loop is still running.
   fn wait(&self) -> bool {
-    let pumped = if self.render.animating {
+    let pumped = if self.render.animating || self.presenter.is_dragging() {
       if let Err(err) = wait_for_vsync() {
         debug!("Vsync wait failed: {err}");
       }
@@ -1444,6 +1619,7 @@ fn rebuild_after_device_loss(
     captures: HashMap::new(),
     stills: HashMap::new(),
     placeholder_card: None,
+    drop_highlight: None,
     icons: HashMap::new(),
     backoff: HashMap::new(),
     surface,
@@ -1517,6 +1693,10 @@ struct FramePainter<'a> {
   /// Cached dark surface of placeholder card layers, if one exists.
   placeholder: Option<&'a PictureBitmap>,
 
+  /// Cached light-blue surface of the drop target highlight, if one
+  /// exists.
+  drop_highlight: Option<&'a PictureBitmap>,
+
   /// Icon pictures by window ID, for placeholders.
   icons: &'a HashMap<Uuid, Option<PictureBitmap>>,
 
@@ -1553,6 +1733,10 @@ struct CardStyle {
 
 impl FramePainter<'_> {
   /// Draws the ops of one frame, in order, onto a cleared canvas.
+  ///
+  /// A card's layers are contiguous in `ops` and the front layer is their
+  /// last; when the first layer of a drop target card is reached, the
+  /// highlight is drawn behind the whole stack, before that layer.
   fn draw_frame(
     &self,
     canvas: &mut Canvas<'_>,
@@ -1560,7 +1744,27 @@ impl FramePainter<'_> {
   ) -> Result<(), Error> {
     canvas.clear();
 
-    for op in ops {
+    for (index, op) in ops.iter().enumerate() {
+      let is_target_layer = matches!(
+        op,
+        DrawOp::Card {
+          drop_target: true,
+          ..
+        }
+      );
+      let was_target_layer = index > 0
+        && matches!(
+          ops[index - 1],
+          DrawOp::Card {
+            drop_target: true,
+            ..
+          }
+        );
+
+      if is_target_layer && !was_target_layer {
+        self.draw_drop_highlight(canvas, &ops[index..])?;
+      }
+
       match op {
         DrawOp::Card {
           window_id,
@@ -1571,6 +1775,7 @@ impl FramePainter<'_> {
           has_picture,
           blur,
           is_front,
+          drop_target: _,
         } => {
           self.draw_card(
             canvas,
@@ -1716,6 +1921,68 @@ impl FramePainter<'_> {
     Ok(())
   }
 
+  /// Draws the highlight behind a drag's drop target card, whose flagged
+  /// layers start at the front of `ops`: the cached light-blue card
+  /// surface, scaled up slightly about the front layer's center and
+  /// tilted about the card's outer edge like the layers, so a rim of the
+  /// highlight shows around the card.
+  fn draw_drop_highlight(
+    &self,
+    canvas: &mut Canvas<'_>,
+    ops: &[DrawOp],
+  ) -> Result<(), Error> {
+    let Some(highlight) = self.drop_highlight else {
+      return Ok(());
+    };
+
+    let Some((rect, tilt_deg, opacity)) = ops
+      .iter()
+      .take_while(|op| {
+        matches!(
+          op,
+          DrawOp::Card {
+            drop_target: true,
+            ..
+          }
+        )
+      })
+      .find_map(|op| match op {
+        DrawOp::Card {
+          rect,
+          tilt_deg,
+          opacity,
+          is_front: true,
+          ..
+        } => Some((rect, *tilt_deg, *opacity)),
+        _ => None,
+      })
+    else {
+      return Ok(());
+    };
+
+    let dest = scaled_rect(rect, visuals::DROP_TARGET_SCALE);
+    let pivot_x = if self.is_right_docked {
+      dest.right
+    } else {
+      dest.left
+    };
+    let transform = CanvasTransform::y_rotation(
+      tilt_deg,
+      pivot_x,
+      f32::midpoint(dest.top, dest.bottom),
+      visuals::PERSPECTIVE_DISTANCE * self.unit,
+    );
+
+    canvas.draw_picture(
+      highlight,
+      &dest,
+      Some(&transform),
+      opacity,
+      None,
+      None,
+    )
+  }
+
   /// Draws a card label.
   fn draw_label(
     &self,
@@ -1812,6 +2079,11 @@ fn white(opacity: f32) -> CanvasColor {
 /// full opacity.
 fn dark_surface_color() -> CanvasColor {
   CanvasColor::new(0.08, 0.08, 0.10, 0.85)
+}
+
+/// Light-blue color of the drop target highlight surface.
+fn drop_highlight_color() -> CanvasColor {
+  CanvasColor::new(0.40, 0.64, 1.0, 0.95)
 }
 
 /// Dark surface color (close buttons) with the given opacity.
@@ -1933,6 +2205,10 @@ mod tests {
     /// Strip-local front card rect of the placeholder card, in the
     /// two-card page.
     placeholder_card_rect: Rect,
+
+    /// Strip-local front card rect of the single card shown once both
+    /// cards are grouped, on the one-card page.
+    group_card_rect: Rect,
 
     /// The stage manager under test.
     stage_manager: StageManager,
@@ -2122,6 +2398,138 @@ Start-Sleep -Milliseconds 150
 "OK FG_BEFORE=$fgBefore FG_AFTER=$([Input]::GetForegroundWindow()) FG_PID=$([Input]::ForegroundPid()) FG_SAME=$($fgBefore -eq [Input]::GetForegroundWindow())"
 "#;
 
+  /// Presses the left button at one point, moves the cursor in ten steps
+  /// to another point, and releases it; restores the cursor afterwards.
+  ///
+  /// Each step waits long enough for the strip's drag poll (paced by the
+  /// vblank) to see the cursor move.
+  const DRAG_SCRIPT: &str = r#"param([int]$x1, [int]$y1, [int]$x2, [int]$y2)
+$src = @"
+using System;
+using System.Runtime.InteropServices;
+public static class Input {
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+  [DllImport("user32.dll")] public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr ctx);
+}
+"@
+Add-Type -TypeDefinition $src
+[void][Input]::SetProcessDpiAwarenessContext([IntPtr](-4))
+$orig = New-Object Input+POINT
+[void][Input]::GetCursorPos([ref]$orig)
+[void][Input]::SetCursorPos($x1, $y1)
+Start-Sleep -Milliseconds 250
+[Input]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+Start-Sleep -Milliseconds 100
+for ($i = 1; $i -le 10; $i++) {
+  $x = [int]($x1 + ($x2 - $x1) * $i / 10)
+  $y = [int]($y1 + ($y2 - $y1) * $i / 10)
+  [void][Input]::SetCursorPos($x, $y)
+  Start-Sleep -Milliseconds 60
+}
+Start-Sleep -Milliseconds 250
+[Input]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+Start-Sleep -Milliseconds 150
+[void][Input]::SetCursorPos($orig.X, $orig.Y)
+"OK"
+"#;
+
+  /// Right-clicks a point, waits for the native popup menu of the strip
+  /// process (a visible `#32768` window) to appear, saves a screenshot of
+  /// a region while the menu is open, dismisses the menu (`esc` presses
+  /// Escape, `item` left-clicks the item at the given offset from the
+  /// click point), saves a second screenshot of the same region once the
+  /// menu is gone, and restores the cursor.
+  ///
+  /// Reports `MENU_OPEN`, `MENU_CLOSED`, and whether the foreground window
+  /// did not change (`FG_SAME`) across the menu.
+  const MENU_SCRIPT: &str = r##"param([uint32]$targetPid, [int]$x, [int]$y, [string]$action, [int]$itemX, [int]$itemY, [string]$out, [string]$out2, [int]$sx, [int]$sy, [int]$w, [int]$h)
+Add-Type -AssemblyName System.Drawing
+$src = @"
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class Menu {
+  public delegate bool EnumProc(IntPtr hwnd, IntPtr lparam);
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lparam);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd, StringBuilder sb, int n);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr ctx);
+  // A native popup menu is a visible window of class '#32768' owned by the
+  // process that tracks it.
+  public static bool MenuOpen(uint pid) {
+    bool found = false;
+    EnumWindows((h, l) => {
+      uint p; GetWindowThreadProcessId(h, out p);
+      if (p == pid && IsWindowVisible(h)) {
+        var cls = new StringBuilder(16); GetClassName(h, cls, 16);
+        if (cls.ToString() == "#32768") { found = true; return false; }
+      }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+}
+"@
+Add-Type -TypeDefinition $src
+[void][Menu]::SetProcessDpiAwarenessContext([IntPtr](-4))
+function Save-Shot($path) {
+  $bmp = New-Object System.Drawing.Bitmap $w, $h
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.CopyFromScreen($sx, $sy, 0, 0, (New-Object System.Drawing.Size $w, $h))
+  $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+  $g.Dispose()
+  $bmp.Dispose()
+}
+$orig = New-Object Menu+POINT
+[void][Menu]::GetCursorPos([ref]$orig)
+$fgBefore = [Menu]::GetForegroundWindow()
+[void][Menu]::SetCursorPos($x, $y)
+Start-Sleep -Milliseconds 250
+[Menu]::mouse_event(0x0008, 0, 0, 0, [UIntPtr]::Zero)
+Start-Sleep -Milliseconds 60
+[Menu]::mouse_event(0x0010, 0, 0, 0, [UIntPtr]::Zero)
+$sw = [Diagnostics.Stopwatch]::StartNew()
+while (-not [Menu]::MenuOpen($targetPid) -and $sw.ElapsedMilliseconds -lt 3000) { Start-Sleep -Milliseconds 30 }
+$open = [Menu]::MenuOpen($targetPid)
+if ($open -and $out -ne "none") { Start-Sleep -Milliseconds 200; Save-Shot $out }
+if ($open) {
+  if ($action -eq "esc") {
+    [Menu]::keybd_event(0x1B, 0, 0, [UIntPtr]::Zero)
+    [Menu]::keybd_event(0x1B, 0, 2, [UIntPtr]::Zero)
+  } else {
+    [void][Menu]::SetCursorPos($x + $itemX, $y + $itemY)
+    Start-Sleep -Milliseconds 200
+    [Menu]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 60
+    [Menu]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+  }
+}
+$sw.Restart()
+while ([Menu]::MenuOpen($targetPid) -and $sw.ElapsedMilliseconds -lt 3000) { Start-Sleep -Milliseconds 30 }
+$closed = -not [Menu]::MenuOpen($targetPid)
+# Best-effort cleanup so a failed run does not leave a menu open.
+if (-not $closed) {
+  [Menu]::keybd_event(0x1B, 0, 0, [UIntPtr]::Zero)
+  [Menu]::keybd_event(0x1B, 0, 2, [UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 300
+}
+Start-Sleep -Milliseconds 250
+if ($out2 -ne "none") { Save-Shot $out2 }
+$fgAfter = [Menu]::GetForegroundWindow()
+[void][Menu]::SetCursorPos($orig.X, $orig.Y)
+"OK FG_BEFORE=$fgBefore FG_AFTER=$fgAfter FG_SAME=$($fgBefore -eq $fgAfter) MENU_OPEN=$([int]$open) MENU_CLOSED=$([int]$closed)"
+"##;
+
   /// Recreates the scratch directory with the helper scripts in it.
   fn prepare_dir() -> PathBuf {
     let dir = std::env::temp_dir().join("glazewm-stage-smoke");
@@ -2137,6 +2545,8 @@ Start-Sleep -Milliseconds 150
       ("probe.ps1", PROBE_SCRIPT),
       ("shot.ps1", SHOT_SCRIPT),
       ("click.ps1", CLICK_SCRIPT),
+      ("drag.ps1", DRAG_SCRIPT),
+      ("menu.ps1", MENU_SCRIPT),
     ] {
       fs::write(dir.join(name), script).unwrap();
     }
@@ -2320,7 +2730,12 @@ Start-Sleep -Milliseconds 150
 
     assert!(output.starts_with("OK"), "{output}");
 
-    image::load_from_memory(&fs::read(&path).unwrap())
+    load_shot(dir, "shot.png")
+  }
+
+  /// Loads a screenshot saved by a helper script.
+  fn load_shot(dir: &Path, name: &str) -> RgbImage {
+    image::load_from_memory(&fs::read(dir.join(name)).unwrap())
       .unwrap()
       .to_rgb8()
   }
@@ -2426,6 +2841,133 @@ Start-Sleep -Milliseconds 150
 
     value_of(&output, "FG_PID").parse::<u32>().unwrap()
       != std::process::id()
+  }
+
+  /// Simulates a drag with the left button from one screen point to
+  /// another (press, move in steps, release).
+  fn drag(dir: &Path, from: &Point, to: &Point) {
+    let output = run_script(
+      dir,
+      "drag.ps1",
+      &[
+        &from.x.to_string(),
+        &from.y.to_string(),
+        &to.x.to_string(),
+        &to.y.to_string(),
+      ],
+    );
+
+    assert!(output.starts_with("OK"), "{output}");
+    println!("drag from {from:?} to {to:?}");
+  }
+
+  /// Right-clicks a screen point to open the strip's context menu, then
+  /// dismisses it again with `action` (`"esc"` presses Escape; `"item"`
+  /// left-clicks the menu item at `item_offset` from the click point).
+  ///
+  /// Returns the helper's report (`MENU_OPEN`, `MENU_CLOSED`, `FG_SAME`).
+  /// When `shot` is given, a screenshot of that region is saved while the
+  /// menu is open (`context-menu.png`) and once it closed
+  /// (`context-menu-closed.png`).
+  fn menu(
+    dir: &Path,
+    point: &Point,
+    action: &str,
+    item_offset: (i32, i32),
+    shot: Option<&Rect>,
+  ) -> String {
+    let (out, out2, sx, sy, w, h) = match shot {
+      Some(rect) => (
+        dir.join("context-menu.png").to_string_lossy().to_string(),
+        dir
+          .join("context-menu-closed.png")
+          .to_string_lossy()
+          .to_string(),
+        rect.x(),
+        rect.y(),
+        rect.width(),
+        rect.height(),
+      ),
+      // A bare `-` would be parsed as a parameter name by PowerShell.
+      None => ("none".to_string(), "none".to_string(), 0, 0, 0, 0),
+    };
+
+    let output = run_script(
+      dir,
+      "menu.ps1",
+      &[
+        &std::process::id().to_string(),
+        &point.x.to_string(),
+        &point.y.to_string(),
+        action,
+        &item_offset.0.to_string(),
+        &item_offset.1.to_string(),
+        &out,
+        &out2,
+        &sx.to_string(),
+        &sy.to_string(),
+        &w.to_string(),
+        &h.to_string(),
+      ],
+    );
+
+    assert!(output.starts_with("OK"), "{output}");
+    println!("context menu ({action}) at {point:?}: {}", output.trim());
+
+    output
+  }
+
+  /// Offset from the context menu's click point to the center of its
+  /// item `index` (1 = first item): the menu opens with its top-left
+  /// corner at the click point, and each item is about 22 logical px
+  /// tall.
+  #[allow(clippy::cast_precision_loss)] // Small item indexes.
+  fn menu_item_offset(fixture: &Fixture, index: i32) -> (i32, i32) {
+    let scale = fixture.windows.scale_factor;
+
+    (
+      scaled(40.0, scale),
+      scaled(10.0 + 22.0 * (index - 1) as f32, scale),
+    )
+  }
+
+  /// Sample region of a placeholder card that is clear of its rounded
+  /// corners, centered icon and corner app icon, for brightness checks.
+  fn placeholder_sample(card: &Rect) -> Rect {
+    let card_height = card.width() * 112 / 176;
+
+    Rect::from_xy(
+      card.x() + card.width() * 5 / 100,
+      card.y() + card_height * 30 / 100,
+      card.width() * 20 / 100,
+      card_height * 40 / 100,
+    )
+  }
+
+  /// Fraction of pixels of `rect` whose color differs between two
+  /// screenshots of the same region by more than 12 in any channel.
+  fn differing_fraction(a: &RgbImage, b: &RgbImage, rect: &Rect) -> f64 {
+    let mut differing = 0_u32;
+    let mut total = 0_u32;
+
+    for y in rect.y()..rect.bottom {
+      for x in rect.x()..rect.right {
+        let x = u32::try_from(x).unwrap();
+        let y = u32::try_from(y).unwrap();
+        let pa = a.get_pixel(x, y).0;
+        let pb = b.get_pixel(x, y).0;
+
+        total += 1;
+
+        if pa.iter().zip(pb.iter()).any(|(channel_a, channel_b)| {
+          channel_a.abs_diff(*channel_b) > 12
+        }) {
+          differing += 1;
+        }
+      }
+    }
+
+    f64::from(differing) / f64::from(total)
   }
 
   /// Waits for the next strip intent.
@@ -2595,6 +3137,17 @@ Start-Sleep -Milliseconds 150
     let card_rect = front_card_rect(&layout.cards[0].rect);
     let placeholder_card_rect = front_card_rect(&layout.cards[1].rect);
 
+    // Once both cards are grouped, the strip shows one card on a page
+    // of its own, centered.
+    let group_layout = StripLayout::new(
+      &stage_config,
+      windows.scale_factor,
+      working_area.height(),
+      1,
+      Scroll::start(),
+    );
+    let group_card_rect = front_card_rect(&group_layout.cards[0].rect);
+
     Fixture {
       helper,
       windows,
@@ -2612,6 +3165,7 @@ Start-Sleep -Milliseconds 150
       ),
       card_rect,
       placeholder_card_rect,
+      group_card_rect,
       stage_manager,
       intent_rx,
     }
@@ -2702,10 +3256,10 @@ Start-Sleep -Milliseconds 150
     );
   }
 
-  /// Verifies that clicking a card emits `RestoreWindows` with all of the
-  /// card's windows (front window first) and clicking its close button
-  /// emits `CloseWindows` with all of them, without changing the
-  /// foreground.
+  /// Verifies that clicking a card emits `SwitchToCard` with the card's
+  /// applications and all of its windows (front window first) and clicking
+  /// its close button emits `CloseWindows` with all of them, without
+  /// changing the foreground.
   fn verify_card_intents(fixture: &mut Fixture) {
     let dir = fixture.helper.dir.clone();
 
@@ -2717,8 +3271,9 @@ Start-Sleep -Milliseconds 150
     println!("intent after card click: {intent:?}");
     assert_eq!(
       intent,
-      StageIntent::RestoreWindows {
-        window_ids: vec![fixture.window_a.id(), fixture.window_b.id()]
+      StageIntent::SwitchToCard {
+        app_keys: vec!["powershell".to_string()],
+        window_ids: vec![fixture.window_a.id(), fixture.window_b.id()],
       }
     );
 
@@ -2737,7 +3292,7 @@ Start-Sleep -Milliseconds 150
   /// Verifies that the placeholder card (a window minimized from the
   /// start that was never live, so it has no still) is drawn as a dark
   /// card surface rather than showing the desktop through, and that
-  /// clicking it emits `RestoreWindows` with its window's ID.
+  /// clicking it emits `SwitchToCard` with its application and window.
   fn verify_placeholder_card(fixture: &mut Fixture) {
     let dir = fixture.helper.dir.clone();
     let card = fixture.placeholder_card_rect.clone();
@@ -2746,17 +3301,11 @@ Start-Sleep -Milliseconds 150
 
     // The card is tilted about its outer (left) edge, so its dark surface
     // is tallest near that edge and shrinks towards its inner edge; the
-    // surface is clear of the rounded corners and the centered icon
-    // (which starts at a third of the card width) between 5% and 25% of
-    // the card width, and of the corner app icon below 70% of its height.
+    // sample is clear of the rounded corners, the centered icon and the
+    // corner app icon.
     let card_height = card.width() * 112 / 176;
-    let sample = Rect::from_xy(
-      card.x() + card.width() * 5 / 100,
-      card.y() + card_height * 30 / 100,
-      card.width() * 20 / 100,
-      card_height * 40 / 100,
-    );
-    let card_brightness = mean_brightness(&shot, &sample);
+    let card_brightness =
+      mean_brightness(&shot, &placeholder_sample(&card));
 
     // The top of the strip is above the centered page of cards: the
     // desktop behind the strip shows through there.
@@ -2820,15 +3369,291 @@ Start-Sleep -Milliseconds 150
     println!("intent after placeholder click: {intent:?}");
     assert_eq!(
       intent,
-      StageIntent::RestoreWindows {
-        window_ids: vec![fixture.window_c.id()]
+      StageIntent::SwitchToCard {
+        app_keys: vec!["placeholder-app".to_string()],
+        window_ids: vec![fixture.window_c.id()],
       }
     );
   }
 
+  /// Verifies that dragging the PowerShell card onto the placeholder card
+  /// emits `GroupCards`, and that applying the group (as the WM thread
+  /// does) shows one card on the strip whose front layer is still window
+  /// A's lime still, now on the centered one-card page.
+  fn verify_drag_to_group(fixture: &mut Fixture) {
+    let dir = fixture.helper.dir.clone();
+
+    let from = card_body_point(fixture, &fixture.card_rect);
+    let to = card_body_point(fixture, &fixture.placeholder_card_rect);
+    drag(&dir, &from, &to);
+
+    let intent = recv_intent(&mut fixture.intent_rx);
+    println!("intent after drag: {intent:?}");
+    let expected = StageIntent::GroupCards {
+      source: vec!["powershell".to_string()],
+      target: vec!["placeholder-app".to_string()],
+    };
+    assert_eq!(intent, expected);
+
+    // Nothing else was reported for the same drag.
+    assert!(fixture.intent_rx.try_recv().is_err());
+
+    // Apply the group like `apply_intent` does on the WM thread.
+    let StageIntent::GroupCards { source, target } = expected else {
+      unreachable!("checked above");
+    };
+
+    fixture.stage_manager.group(&source, &target);
+    fixture.sync();
+    assert_eq!(
+      fixture.stage_manager.groups().groups(),
+      &[vec![
+        "placeholder-app".to_string(),
+        "powershell".to_string()
+      ]]
+    );
+
+    thread::sleep(Duration::from_millis(1200));
+
+    let shot = screenshot(&dir, &fixture.strip_rect);
+    let green =
+      color_fraction(&shot, &fixture.group_card_rect, Color::Green);
+    println!("grouped card front color: green={green:.2}");
+    assert!(
+      green > 0.5,
+      "the grouped card should show window A's lime still on the \
+       one-card page"
+    );
+
+    // The old two-card slots are empty again: the desktop shows through
+    // where the placeholder card used to be.
+    let old =
+      color_fraction(&shot, &fixture.placeholder_card_rect, Color::Blue);
+    println!("old placeholder slot color: blue={old:.2}");
+  }
+
+  /// Applications and windows of the grouped card: both applications
+  /// sorted, and all three windows front window first.
+  fn grouped_card(fixture: &Fixture) -> (Vec<String>, Vec<uuid::Uuid>) {
+    (
+      vec!["placeholder-app".to_string(), "powershell".to_string()],
+      vec![
+        fixture.window_a.id(),
+        fixture.window_b.id(),
+        fixture.window_c.id(),
+      ],
+    )
+  }
+
+  /// Opens the context menu of the grouped card and clicks its item
+  /// `index` (1 = `Ungroup`, 2 = `Close all windows`); asserts that the
+  /// menu opened, closed on the click and left the foreground window
+  /// unchanged, and returns the reported intent.
+  fn click_menu_item(fixture: &mut Fixture, index: i32) -> StageIntent {
+    let body = card_body_point(fixture, &fixture.group_card_rect);
+    let output = menu(
+      &fixture.helper.dir,
+      &body,
+      "item",
+      menu_item_offset(fixture, index),
+      None,
+    );
+
+    assert_eq!(
+      value_of(&output, "MENU_OPEN"),
+      "1",
+      "item {index}: the context menu must open"
+    );
+    assert_eq!(
+      value_of(&output, "MENU_CLOSED"),
+      "1",
+      "item {index}: clicking the item must close the menu"
+    );
+    assert_eq!(
+      value_of(&output, "FG_SAME"),
+      "True",
+      "item {index}: the foreground window must be restored"
+    );
+
+    let intent = recv_intent(&mut fixture.intent_rx);
+    println!("intent after menu item {index}: {intent:?}");
+    assert!(
+      fixture.intent_rx.try_recv().is_err(),
+      "item {index}: one intent per click"
+    );
+
+    intent
+  }
+
+  /// Verifies that Escape dismisses the grouped card's context menu: a
+  /// right click opens the native popup menu (a visible `#32768` window of
+  /// this process, drawn over the click point), Escape closes it with the
+  /// foreground window unchanged and no intent, and a left click right
+  /// afterwards is not swallowed.
+  fn verify_menu_dismissal(fixture: &mut Fixture) {
+    let dir = fixture.helper.dir.clone();
+    let working_area = fixture.windows.working_area.clone();
+    let (grouped_apps, grouped_windows) = grouped_card(fixture);
+    let body = card_body_point(fixture, &fixture.group_card_rect);
+
+    let output =
+      menu(&dir, &body, "esc", (0, 0), Some(&fixture.strip_rect));
+    assert_eq!(
+      value_of(&output, "MENU_OPEN"),
+      "1",
+      "the context menu must open"
+    );
+    assert_eq!(
+      value_of(&output, "MENU_CLOSED"),
+      "1",
+      "Escape must dismiss the context menu"
+    );
+    assert_eq!(
+      value_of(&output, "FG_SAME"),
+      "True",
+      "the foreground window must be restored after the menu closes"
+    );
+
+    // The menu unfolds from the click point over the card: the area right
+    // of the click point inside the strip shows the menu in the first
+    // screenshot and the card again in the second.
+    let shot_open = load_shot(&dir, "context-menu.png");
+    let shot_closed = load_shot(&dir, "context-menu-closed.png");
+    let menu_area = Rect::from_xy(
+      body.x - working_area.left + 6,
+      body.y - working_area.top + 2,
+      fixture.strip_rect.width() / 3,
+      36,
+    );
+    let menu_changed =
+      differing_fraction(&shot_open, &shot_closed, &menu_area);
+    println!(
+      "context menu area changed: {menu_changed:.2} (screenshot {})",
+      dir.join("context-menu.png").display()
+    );
+    assert!(
+      menu_changed > 0.3,
+      "the context menu should be drawn at the click point, got \
+       {menu_changed:.2} changed pixels"
+    );
+
+    assert!(
+      fixture.intent_rx.try_recv().is_err(),
+      "dismissing the menu must report no intent"
+    );
+
+    // The left click right after the menu closed is not swallowed.
+    assert!(click(&dir, &body));
+    let intent = recv_intent(&mut fixture.intent_rx);
+    println!("intent after grouped card click: {intent:?}");
+    assert_eq!(
+      intent,
+      StageIntent::SwitchToCard {
+        app_keys: grouped_apps,
+        window_ids: grouped_windows,
+      }
+    );
+    assert!(fixture.intent_rx.try_recv().is_err());
+  }
+
+  /// Verifies that `Ungroup` reports `UngroupCard`, and that applying it
+  /// (as `apply_intent` does) splits the grouped card back into the
+  /// PowerShell card and the dark placeholder card; then groups both cards
+  /// again by dragging, as the later phases expect one grouped card.
+  fn verify_menu_ungroup(fixture: &mut Fixture) {
+    let dir = fixture.helper.dir.clone();
+    let (grouped_apps, _) = grouped_card(fixture);
+
+    let intent = click_menu_item(fixture, 1);
+    assert_eq!(
+      intent,
+      StageIntent::UngroupCard {
+        app_keys: grouped_apps.clone(),
+      }
+    );
+
+    fixture.stage_manager.ungroup(&grouped_apps);
+    fixture.sync();
+    thread::sleep(Duration::from_millis(1200));
+
+    let shot = screenshot(&dir, &fixture.strip_rect);
+    let green = color_fraction(&shot, &fixture.card_rect, Color::Green);
+    println!("ungrouped PowerShell card color: green={green:.2}");
+    assert!(
+      green > 0.5,
+      "after ungrouping, the PowerShell card should show window A's lime \
+       still on the two-card page"
+    );
+
+    let placeholder = mean_brightness(
+      &shot,
+      &placeholder_sample(&fixture.placeholder_card_rect),
+    );
+    println!("ungrouped placeholder card brightness: {placeholder:.1}");
+    assert!(
+      placeholder < 70.0,
+      "after ungrouping, the placeholder card should be drawn again, got \
+       brightness {placeholder:.1}"
+    );
+
+    // Group the two cards again by dragging the PowerShell card onto the
+    // placeholder card.
+    let from = card_body_point(fixture, &fixture.card_rect);
+    let to = card_body_point(fixture, &fixture.placeholder_card_rect);
+    drag(&dir, &from, &to);
+    let intent = recv_intent(&mut fixture.intent_rx);
+    println!("intent after regroup drag: {intent:?}");
+    assert_eq!(
+      intent,
+      StageIntent::GroupCards {
+        source: vec!["powershell".to_string()],
+        target: vec!["placeholder-app".to_string()],
+      }
+    );
+    fixture.stage_manager.group(
+      &["powershell".to_string()],
+      &["placeholder-app".to_string()],
+    );
+    fixture.sync();
+    thread::sleep(Duration::from_millis(1200));
+
+    let shot = screenshot(&dir, &fixture.strip_rect);
+    let green =
+      color_fraction(&shot, &fixture.group_card_rect, Color::Green);
+    println!("regrouped card color: green={green:.2}");
+    assert!(
+      green > 0.5,
+      "the regrouped card should show window A's lime still on the \
+       one-card page"
+    );
+  }
+
+  /// Verifies that `Close all windows` reports `CloseWindows` with every
+  /// window of the grouped card.
+  fn verify_menu_close_all(fixture: &mut Fixture) {
+    let (_, grouped_windows) = grouped_card(fixture);
+
+    let intent = click_menu_item(fixture, 2);
+    assert_eq!(
+      intent,
+      StageIntent::CloseWindows {
+        window_ids: grouped_windows,
+      }
+    );
+  }
+
+  /// Verifies the context menu of the grouped card: Escape dismisses it
+  /// cleanly, `Ungroup` and `Close all windows` report their intents, and
+  /// the grouped card is restored for the later phases.
+  fn verify_context_menu(fixture: &mut Fixture) {
+    verify_menu_dismissal(fixture);
+    verify_menu_ungroup(fixture);
+    verify_menu_close_all(fixture);
+  }
+
   /// Restores both windows (live again), waits for their live capture
   /// sessions to restart, toggles window A back to red, then minimizes it
-  /// again so its card shows the refreshed red still.
+  /// again so the grouped card shows the refreshed red still.
   fn verify_capture_plan_follows_snapshot(fixture: &mut Fixture) {
     let dir = fixture.helper.dir.clone();
 
@@ -2848,8 +3673,10 @@ Start-Sleep -Milliseconds 150
     fixture.sync();
     thread::sleep(Duration::from_millis(800));
 
+    // The group card still shares the page with the placeholder card,
+    // which was never restored, and stays on the one-card page.
     let shot = screenshot(&dir, &fixture.strip_rect);
-    let red = color_fraction(&shot, &fixture.card_rect, Color::Red);
+    let red = color_fraction(&shot, &fixture.group_card_rect, Color::Red);
     println!("restored card A color: red={red:.2}");
     assert!(
       red > 0.5,
@@ -2934,11 +3761,15 @@ Start-Sleep -Milliseconds 150
   /// the strip appears without taking the foreground, captures the live
   /// windows into stills that minimized windows show on their cards,
   /// groups both minimized windows into one two-layer app card, draws the
-  /// never-live window as a dark placeholder card and restores it on a
-  /// click, emits `RestoreWindows` / `CloseWindows` with all of a card's
-  /// window IDs on a card / close-button click, hides while paused, and
-  /// shuts down within budget leaving no helper process or screenshots
-  /// behind.
+  /// never-live window as a dark placeholder card, emits `SwitchToCard` /
+  /// `CloseWindows` with a card's applications and windows on a card /
+  /// close-button click, groups the two cards on a drag (`GroupCards`)
+  /// and shows the grouped card, opens the context menu of the grouped
+  /// card on a right click, dismisses it with Escape (foreground restored,
+  /// no swallowed click), reports `UngroupCard` and `CloseWindows` from
+  /// its items, splits the grouped card on ungroup and groups it again on
+  /// a drag, hides while paused, and shuts down within budget leaving no
+  /// helper process or screenshots behind.
   #[test]
   #[ignore = "shows test windows on the desktop; run explicitly with --ignored"]
   fn stage_runtime_smoke() {
@@ -2952,6 +3783,8 @@ Start-Sleep -Milliseconds 150
     verify_pictures(&mut fixture);
     verify_card_intents(&mut fixture);
     verify_placeholder_card(&mut fixture);
+    verify_drag_to_group(&mut fixture);
+    verify_context_menu(&mut fixture);
     verify_capture_plan_follows_snapshot(&mut fixture);
     verify_pause(&mut fixture);
     verify_shutdown(fixture);

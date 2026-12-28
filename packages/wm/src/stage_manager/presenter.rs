@@ -17,6 +17,9 @@ use super::{
   visuals,
 };
 
+/// Identity of a card: the sorted application keys shown by the card.
+type CardKey = Vec<String>;
+
 /// Rounds a rectangle computed in floating-point pixels to whole pixels.
 // LINT: Rounded to the nearest pixel before truncating.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -27,6 +30,27 @@ fn rounded_rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
     width.round() as i32,
     height.round() as i32,
   )
+}
+
+/// Moves every rectangle of the ops by (`dx`, `dy`) pixels.
+fn translate_ops(ops: &mut [DrawOp], dx: i32, dy: i32) {
+  let translate = |rect: &mut Rect| {
+    *rect = Rect::from_xy(
+      rect.x() + dx,
+      rect.y() + dy,
+      rect.width(),
+      rect.height(),
+    );
+  };
+
+  for op in ops.iter_mut() {
+    match op {
+      DrawOp::Card { rect, .. }
+      | DrawOp::AppIcon { rect, .. }
+      | DrawOp::Label { rect, .. }
+      | DrawOp::CloseButton { rect, .. } => translate(rect),
+    }
+  }
 }
 
 /// A single animated scalar driven by a spring.
@@ -169,6 +193,37 @@ impl CardState {
   }
 }
 
+/// A left button press on a card that may turn into a drag.
+#[derive(Debug)]
+struct Pressed {
+  /// Card under the cursor when the button went down.
+  card: CardKey,
+
+  /// Cursor position (strip-local) when the button went down.
+  position: (i32, i32),
+}
+
+/// A card dragged with the left button held down.
+#[derive(Debug)]
+struct Drag {
+  /// Dragged card.
+  card: CardKey,
+
+  /// Offset from the card's front rect origin to the grab point, in
+  /// left-docked space.
+  offset: (i32, i32),
+}
+
+/// How a card is posed in a frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pose {
+  /// At rest or hovered: the hover spring drives tilt and scale.
+  Rest,
+
+  /// Dragged: upright and enlarged, regardless of the hover spring.
+  Dragged,
+}
+
 /// Physical pixel geometry of a monitor's stage manager overlay window.
 ///
 /// All coordinates emitted by [`Presenter`] are strip-local physical
@@ -230,12 +285,19 @@ pub enum DrawOp {
     /// minimized window). Only the front layer draws a placeholder's
     /// centered icon.
     is_front: bool,
+
+    /// Whether the card is the current drop target of a drag. Every
+    /// layer of the target card carries the flag; the renderer draws the
+    /// highlight behind the card's layers.
+    drop_target: bool,
   },
 
   /// The app icon overlay at the bottom-left corner of a card's front
-  /// layer, drawn untilted and unblurred.
+  /// layer, drawn untilted and unblurred. A group card emits one per
+  /// application, overlapped towards the stage.
   AppIcon {
-    /// ID of the card's front window, whose application icon is drawn.
+    /// ID of the window whose application icon is drawn: the front
+    /// window of the application.
     window_id: Uuid,
 
     /// Final axis-aligned rectangle in strip-local physical pixels.
@@ -277,9 +339,9 @@ pub enum DrawOp {
 /// [`StageIntent`]s. It performs no rendering, no platform calls, and
 /// keeps no clocks: time is passed in via [`Presenter::frame`].
 ///
-/// Cards are keyed by their application (`CardSnapshot::app_key`), so a
-/// card keeps its animation state while the minimized windows of the
-/// application change.
+/// Cards are keyed by their applications (`CardSnapshot::app_keys`), so a
+/// card keeps its animation state while the minimized windows of its
+/// applications change.
 ///
 /// All emitted rectangles are computed in floating-point physical
 /// pixels in a canonical left-docked space, rounded to the nearest
@@ -291,9 +353,10 @@ pub struct Presenter {
   layout: StripLayout,
   cards: Vec<CardState>,
   leaving: Vec<CardState>,
-  hovered: Option<String>,
+  hovered: Option<CardKey>,
   cursor: Option<(i32, i32)>,
-  pressed: Option<String>,
+  pressed: Option<Pressed>,
+  dragging: Option<Drag>,
   scroll: Scroll,
   pictures: HashSet<Uuid>,
 }
@@ -320,6 +383,7 @@ impl Presenter {
       hovered: None,
       cursor: None,
       pressed: None,
+      dragging: None,
       scroll: Scroll::start(),
       pictures: HashSet::new(),
     }
@@ -327,9 +391,9 @@ impl Presenter {
 
   /// Reconciles the strip's cards with the given snapshot.
   ///
-  /// Cards are keyed by `app_key`: new cards appear at their slot,
-  /// missing cards fade out and are then dropped, and cards that stay
-  /// keep their animation state and shift to their new slot if it
+  /// Cards are keyed by their application keys: new cards appear at their
+  /// slot, missing cards fade out and are then dropped, and cards that
+  /// stay keep their animation state and shift to their new slot if it
   /// changed.
   pub fn apply_snapshot(&mut self, strip: MonitorStrip) {
     self.visible = strip.is_visible;
@@ -338,8 +402,8 @@ impl Presenter {
     let mut next = Vec::with_capacity(strip.cards.len());
 
     for snapshot in strip.cards {
-      let state = match Self::take_card(&mut previous, &snapshot.app_key)
-        .or_else(|| Self::take_card(&mut self.leaving, &snapshot.app_key))
+      let state = match Self::take_card(&mut previous, &snapshot.app_keys)
+        .or_else(|| Self::take_card(&mut self.leaving, &snapshot.app_keys))
       {
         Some(mut card) => {
           card.data = snapshot;
@@ -364,6 +428,27 @@ impl Presenter {
 
     self.cards = next;
     self.relayout();
+
+    // A press or drag on a card that is gone ends with the card.
+    let is_present = |key: &CardKey| {
+      self.cards.iter().any(|card| &card.data.app_keys == key)
+    };
+
+    if self
+      .pressed
+      .as_ref()
+      .is_some_and(|pressed| !is_present(&pressed.card))
+    {
+      self.pressed = None;
+    }
+
+    if self
+      .dragging
+      .as_ref()
+      .is_some_and(|drag| !is_present(&drag.card))
+    {
+      self.dragging = None;
+    }
   }
 
   /// Forgets picture availability for windows that are no longer in any
@@ -382,14 +467,15 @@ impl Presenter {
     self.pictures.retain(|window_id| live.contains(window_id));
   }
 
-  /// Removes the card with the given application key from the list,
+  /// Removes the card with the given application keys from the list,
   /// returning it.
   fn take_card(
     cards: &mut Vec<CardState>,
-    app_key: &str,
+    app_keys: &[String],
   ) -> Option<CardState> {
-    let position =
-      cards.iter().position(|card| card.data.app_key == app_key)?;
+    let position = cards
+      .iter()
+      .position(|card| card.data.app_keys == app_keys)?;
 
     Some(cards.remove(position))
   }
@@ -434,15 +520,33 @@ impl Presenter {
 
   /// Moves the cursor to the given strip-local position, updating the
   /// hovered card.
+  ///
+  /// While the left button is held down on a card, moving the cursor by
+  /// at least [`visuals::DRAG_THRESHOLD`] logical pixels starts dragging
+  /// that card; from then on the cursor position only drives the dragged
+  /// card and the drop target, and no card is hovered. Coordinates
+  /// outside the overlay window are accepted, since the runtime polls
+  /// the cursor while a drag is in progress.
   pub fn on_cursor_move(&mut self, x: i32, y: i32) {
     self.cursor = Some((x, y));
+
+    if self.dragging.is_some() {
+      return;
+    }
+
+    if self.start_drag() {
+      // Hover of other cards is suppressed while dragging.
+      let hovered = self.hovered.take();
+      self.retarget_hover(hovered.as_deref(), 0.0);
+      return;
+    }
 
     let (x, y) = self.local_point(x, y);
     let hovered = self
       .layout
       .card_at(x, y)
       .and_then(|index| self.cards.get(index))
-      .map(|card| card.data.app_key.clone());
+      .map(|card| card.data.app_keys.clone());
 
     if hovered != self.hovered {
       let previous = self.hovered.clone();
@@ -453,7 +557,14 @@ impl Presenter {
   }
 
   /// Clears the cursor, un-hovering the hovered card.
+  ///
+  /// Ignored while a card is dragged: the runtime keeps polling the
+  /// cursor then, and the drag ends on the button release.
   pub fn on_cursor_leave(&mut self) {
+    if self.dragging.is_some() {
+      return;
+    }
+
     self.cursor = None;
 
     let hovered = self.hovered.take();
@@ -475,8 +586,12 @@ impl Presenter {
   /// Wheel deltas accumulate; every 120 units moves the visible page by
   /// one card. While every card fits, wheel input is dropped and the
   /// scroll position is reset, so a later overflowing card starts at the
-  /// first card.
+  /// first card. Wheel input is ignored while a card is dragged.
   pub fn on_wheel(&mut self, delta: i32) {
+    if self.dragging.is_some() {
+      return;
+    }
+
     let card_count = self.cards.len();
 
     if self.layout.capacity >= card_count {
@@ -513,29 +628,58 @@ impl Presenter {
     self.visible
   }
 
-  /// Records a left button press at the current cursor position.
-  pub fn on_button_down(&mut self) {
-    self.pressed = self.hovered.clone();
+  /// Whether a card is currently dragged with the left button.
+  ///
+  /// While dragging, the runtime polls the cursor position and the left
+  /// button state instead of relying on input events, since the overlay
+  /// window never activates and receives no input once the cursor leaves
+  /// it.
+  pub fn is_dragging(&self) -> bool {
+    self.dragging.is_some()
   }
 
-  /// Ends a left button press, returning the intent the click produced.
-  ///
-  /// A click is a press and release on the same card: releasing on the
-  /// close button of the hovered card closes all of its windows,
-  /// releasing elsewhere on the card restores and focuses all of its
-  /// windows, and releasing anywhere else yields no intent. Window IDs
-  /// are ordered front window first, as in the card snapshot.
-  pub fn on_button_up(&mut self) -> Option<StageIntent> {
-    let pressed = self.pressed.take()?;
+  /// Records a left button press on the hovered card, at the current
+  /// cursor position.
+  pub fn on_button_down(&mut self) {
+    self.pressed = self
+      .hovered
+      .clone()
+      .zip(self.cursor)
+      .map(|(card, position)| Pressed { card, position });
+  }
 
-    if self.hovered.as_deref() != Some(pressed.as_str()) {
+  /// Ends a left button press, returning the intent it produced.
+  ///
+  /// Releasing a dragged card drops it: dropped on another card, the two
+  /// cards' applications are grouped (`GroupCards`); dropped on itself
+  /// or outside every other card, nothing happens.
+  ///
+  /// Otherwise the release is a click, i.e. a press and release on the
+  /// same card: releasing on the close button of the hovered card closes
+  /// all of its windows, releasing elsewhere on the card switches to the
+  /// card's stage (restores all of its windows, minimizes the other
+  /// applications' visible windows, and focuses the card's front
+  /// window), and releasing anywhere else yields no intent. Window IDs
+  /// are ordered front window first, as in the card snapshot.
+  ///
+  /// Releasing twice yields no second intent.
+  pub fn on_button_up(&mut self) -> Option<StageIntent> {
+    if let Some(drag) = self.dragging.take() {
+      self.pressed = None;
+      return self.drop_intent(&drag);
+    }
+
+    let pressed = self.pressed.take()?;
+    let Pressed { card, .. } = pressed;
+
+    if self.hovered != Some(card.clone()) {
       return None;
     }
 
     let card = self
       .cards
       .iter()
-      .find(|card| card.data.app_key == pressed)?;
+      .find(|state| state.data.app_keys == card)?;
 
     let window_ids: Vec<Uuid> = card
       .data
@@ -548,7 +692,135 @@ impl Presenter {
       return Some(StageIntent::CloseWindows { window_ids });
     }
 
-    Some(StageIntent::RestoreWindows { window_ids })
+    Some(StageIntent::SwitchToCard {
+      app_keys: card.data.app_keys.clone(),
+      window_ids,
+    })
+  }
+
+  /// The card under the given strip-local point, for a context menu:
+  /// its application keys and the IDs of its windows, front window first.
+  ///
+  /// Uses the same hit test as hovering, and `None` outside every card.
+  pub fn context_menu_target(
+    &self,
+    x: i32,
+    y: i32,
+  ) -> Option<(CardKey, Vec<Uuid>)> {
+    let (x, y) = self.local_point(x, y);
+    let card = self
+      .layout
+      .card_at(x, y)
+      .and_then(|index| self.cards.get(index))?;
+
+    let window_ids = card
+      .data
+      .windows
+      .iter()
+      .map(|window| window.window_id)
+      .collect();
+
+    Some((card.data.app_keys.clone(), window_ids))
+  }
+
+  /// Starts dragging the pressed card if the cursor moved at least
+  /// [`visuals::DRAG_THRESHOLD`] logical pixels since the press; returns
+  /// whether a drag started.
+  fn start_drag(&mut self) -> bool {
+    let Some(pressed) = &self.pressed else {
+      return false;
+    };
+
+    let Some((cursor_x, cursor_y)) = self.cursor else {
+      return false;
+    };
+
+    let (cursor_x, cursor_y) = self.local_point(cursor_x, cursor_y);
+    let (press_x, press_y) =
+      self.local_point(pressed.position.0, pressed.position.1);
+    let threshold = scaled(visuals::DRAG_THRESHOLD, self.unit());
+
+    if (cursor_x - press_x).abs().max((cursor_y - press_y).abs())
+      < threshold
+    {
+      return false;
+    }
+
+    let card = pressed.card.clone();
+
+    let Some(front) = self
+      .cards
+      .iter()
+      .find(|state| state.data.app_keys == card)
+      .map(|state| self.card_rect(state))
+    else {
+      self.pressed = None;
+      return false;
+    };
+
+    self.dragging = Some(Drag {
+      card,
+      offset: (press_x - front.x(), press_y - front.y()),
+    });
+
+    true
+  }
+
+  /// Intent of dropping a dragged card at the current cursor position:
+  /// `GroupCards` when the cursor is over another card, otherwise
+  /// `None`.
+  fn drop_intent(&self, drag: &Drag) -> Option<StageIntent> {
+    let target = self.card_under_cursor_except(&drag.card)?;
+
+    Some(StageIntent::GroupCards {
+      source: drag.card.clone(),
+      target: target.data.app_keys.clone(),
+    })
+  }
+
+  /// The card under the cursor while dragging, other than the dragged
+  /// card itself.
+  fn drop_target(&self) -> Option<&CardState> {
+    let drag = self.dragging.as_ref()?;
+    self.card_under_cursor_except(&drag.card)
+  }
+
+  /// The visible card under the cursor, unless it is the card `excluded`.
+  fn card_under_cursor_except(
+    &self,
+    excluded: &CardKey,
+  ) -> Option<&CardState> {
+    let (x, y) = self.cursor?;
+    let (x, y) = self.local_point(x, y);
+
+    self
+      .layout
+      .card_at(x, y)
+      .and_then(|index| self.cards.get(index))
+      .filter(|card| &card.data.app_keys != excluded)
+  }
+
+  /// Translation of the dragged card in strip-local space, so that its
+  /// front rect keeps the grab offset under the cursor.
+  fn drag_delta(&self) -> Option<(i32, i32)> {
+    let drag = self.dragging.as_ref()?;
+    let (cursor_x, cursor_y) = self.cursor?;
+    let (cursor_x, cursor_y) = self.local_point(cursor_x, cursor_y);
+
+    let card = self
+      .cards
+      .iter()
+      .find(|state| state.data.app_keys == drag.card)?;
+    let front = self.card_rect(card);
+
+    let dx = cursor_x - drag.offset.0 - front.x();
+    let dy = cursor_y - drag.offset.1 - front.y();
+
+    Some(if self.is_right_docked() {
+      (-dx, dy)
+    } else {
+      (dx, dy)
+    })
   }
 
   /// Whether the current cursor is on the card's close button.
@@ -614,17 +886,17 @@ impl Presenter {
     )
   }
 
-  /// Starts the hover spring of the card with the given application key
+  /// Starts the hover spring of the card with the given application keys
   /// towards `to`, if such a card exists.
-  fn retarget_hover(&mut self, app_key: Option<&str>, to: f32) {
-    let Some(app_key) = app_key else {
+  fn retarget_hover(&mut self, app_keys: Option<&[String]>, to: f32) {
+    let Some(app_keys) = app_keys else {
       return;
     };
 
     if let Some(card) = self
       .cards
       .iter_mut()
-      .find(|card| card.data.app_key == app_key)
+      .find(|card| card.data.app_keys == app_keys)
     {
       card.hover.retarget(to, SHIFT_DURATION_SECS, SHIFT_ZETA);
     }
@@ -684,11 +956,11 @@ impl Presenter {
     }
 
     // The hovered card must exist and be visible.
-    let hovered_visible = self.hovered.as_ref().is_some_and(|app_key| {
+    let hovered_visible = self.hovered.as_ref().is_some_and(|app_keys| {
       self
         .cards
         .iter()
-        .any(|card| &card.data.app_key == app_key && card.visible)
+        .any(|card| &card.data.app_keys == app_keys && card.visible)
     });
     if !hovered_visible {
       self.hovered = None;
@@ -700,27 +972,65 @@ impl Presenter {
   /// Collects the ops of one frame in draw order.
   ///
   /// Leaving cards are drawn first (underneath the remaining content),
-  /// cards are drawn from the bottom slot up, and the hovered card is
-  /// drawn last, on top of everything.
+  /// cards are drawn from the bottom slot up, the hovered card is drawn
+  /// last, and a dragged card on top of everything, translated so that it
+  /// follows the cursor. Every layer of the card under the cursor during
+  /// a drag (other than the dragged one) is flagged as the drop target.
   fn build_ops(&self) -> Vec<DrawOp> {
+    let dragged_key = self.dragging.as_ref().map(|drag| &drag.card);
+    let drop_target = self.drop_target().map(|card| &card.data.app_keys);
+
     let mut order: Vec<&CardState> =
       self.cards.iter().filter(|card| card.visible).collect();
     order.sort_by_key(|card| Reverse(card.slot));
 
     if let Some(position) = order.iter().position(|card| {
-      self.hovered.as_deref() == Some(card.data.app_key.as_str())
+      self.hovered.as_deref() == Some(card.data.app_keys.as_slice())
     }) {
       let hovered = order.remove(position);
       order.push(hovered);
     }
 
+    // The dragged card is drawn last, on top of everything.
+    if let Some(position) = order
+      .iter()
+      .position(|card| Some(&card.data.app_keys) == dragged_key)
+    {
+      let dragged = order.remove(position);
+      order.push(dragged);
+    }
+
     let mut ops: Vec<DrawOp> = self
       .leaving
       .iter()
-      .flat_map(|card| self.card_ops(card))
+      .flat_map(|card| self.card_ops(card, Pose::Rest, false))
       .collect();
 
-    ops.extend(order.iter().flat_map(|card| self.card_ops(card)));
+    // The dragged card (moved to the end above) is drawn separately,
+    // translated to the cursor.
+    let dragged = order
+      .last()
+      .filter(|card| Some(&card.data.app_keys) == dragged_key)
+      .copied();
+    let rest = match dragged {
+      Some(_) => &order[..order.len() - 1],
+      None => &order[..],
+    };
+
+    for card in rest {
+      let is_target = drop_target == Some(&card.data.app_keys);
+      ops.extend(self.card_ops(card, Pose::Rest, is_target));
+    }
+
+    if let Some(card) = dragged {
+      let mut dragged_ops = self.card_ops(card, Pose::Dragged, false);
+
+      if let Some((dx, dy)) = self.drag_delta() {
+        translate_ops(&mut dragged_ops, dx, dy);
+      }
+
+      ops.extend(dragged_ops);
+    }
 
     ops
   }
@@ -728,36 +1038,48 @@ impl Presenter {
   /// Drawing instructions of a single card.
   ///
   /// Emits the card's layers from the back layer to the front layer,
-  /// then the app icon overlay, the label, and (while hovered) the close
-  /// button. Cards at a clipped edge of the strip are blurred and dimmed,
-  /// except the hovered card; the app icon follows the opacity but is
-  /// never blurred.
-  fn card_ops(&self, card: &CardState) -> Vec<DrawOp> {
+  /// then the app icon overlays (one per application, the first one on
+  /// top), the label, and (while hovered) the close button. Every layer
+  /// of a drop target card is flagged, so the renderer draws the
+  /// highlight behind the card's layers. Cards at a clipped edge of the
+  /// strip are blurred and dimmed, except the hovered card and the drop
+  /// target; the app icons follow the opacity but are never blurred.
+  ///
+  /// A dragged card is drawn in the drag pose: upright and scaled by
+  /// [`visuals::DRAG_SCALE`], without a close button.
+  fn card_ops(
+    &self,
+    card: &CardState,
+    pose: Pose,
+    is_drop_target: bool,
+  ) -> Vec<DrawOp> {
     let Some(front_window) = card.data.windows.first() else {
       return Vec::new();
     };
 
-    let is_hovered =
-      self.hovered.as_deref() == Some(card.data.app_key.as_str());
+    let is_hovered = pose == Pose::Rest
+      && self.hovered.as_deref() == Some(card.data.app_keys.as_slice());
     // LINT: `edge_fade` is exactly 0 or 1 from the layout, so an exact
     // comparison is intentional.
     #[allow(clippy::float_cmp)]
-    let faded = card.edge_fade == 1.0 && !is_hovered;
+    let faded = card.edge_fade == 1.0
+      && !is_hovered
+      && !is_drop_target
+      && pose == Pose::Rest;
     let opacity = if faded {
       card.appear.value * visuals::EDGE_FADE_OPACITY
     } else {
       card.appear.value
     };
-    let tilt_deg = if self.is_right_docked() {
-      -card.tilt()
-    } else {
-      card.tilt()
+    let (tilt, scale) = match pose {
+      Pose::Rest => (card.tilt(), card.scale()),
+      Pose::Dragged => (visuals::HOVER_TILT_DEG, visuals::DRAG_SCALE),
     };
-    let scale = card.scale();
+    let tilt_deg = if self.is_right_docked() { -tilt } else { tilt };
 
     let layer_count =
       card.data.windows.len().min(visuals::MAX_CARD_LAYERS);
-    let mut ops = Vec::with_capacity(layer_count + 3);
+    let mut ops = Vec::with_capacity(layer_count + 4);
 
     for depth in (0..layer_count).rev() {
       let window = &card.data.windows[depth];
@@ -771,18 +1093,45 @@ impl Presenter {
         has_picture: self.pictures.contains(&window.window_id),
         blur: faded,
         is_front: depth == 0,
+        drop_target: is_drop_target,
       });
     }
 
-    ops.push(DrawOp::AppIcon {
-      window_id: front_window.window_id,
-      rect: self.mirrored(self.app_icon_rect(card)),
-      opacity,
-    });
+    // The front windows of the card's applications, in card order (the
+    // order of their windows); only applications with a window in the
+    // card get an icon.
+    let icon_windows: Vec<Uuid> = {
+      let mut seen: Vec<&str> = Vec::new();
+
+      card
+        .data
+        .windows
+        .iter()
+        .filter(|window| {
+          if seen.contains(&window.app_key.as_str()) {
+            return false;
+          }
+
+          seen.push(&window.app_key);
+          true
+        })
+        .map(|window| window.window_id)
+        .take(visuals::MAX_APP_ICONS)
+        .collect()
+    };
+
+    // Drawn back to front, so the first application's icon is on top.
+    for (index, window_id) in icon_windows.iter().enumerate().rev() {
+      ops.push(DrawOp::AppIcon {
+        window_id: *window_id,
+        rect: self.mirrored(self.app_icon_rect(card, scale, index)),
+        opacity,
+      });
+    }
 
     ops.push(DrawOp::Label {
       text: front_window.title.clone(),
-      rect: self.mirrored(self.label_rect(card)),
+      rect: self.mirrored(self.label_rect(card, icon_windows.len())),
       opacity,
       align_right: self.is_right_docked(),
     });
@@ -813,21 +1162,26 @@ impl Presenter {
 
   /// Rectangle of the card's label zone, below the slot box.
   ///
-  /// The label is indented by the part of the app icon that overlaps the
+  /// The label is indented by the part of the app icons that overlaps the
   /// label zone plus a small gap, so the text starts to the right of the
-  /// corner icon.
+  /// icons: the first icon overhangs the card's left edge by
+  /// `APP_ICON_LEFT_OVERHANG`, and each further icon of a group card
+  /// (`icon_count` in total) extends the row by the non-overlapping part
+  /// of its width.
   // LINT: Pixel values are bounded; rounding happens once per rect.
   #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
   )]
-  fn label_rect(&self, card: &CardState) -> Rect {
+  fn label_rect(&self, card: &CardState, icon_count: usize) -> Rect {
     let unit = self.unit();
     let label_height = scaled(visuals::LABEL_HEIGHT, unit);
-    let indent = (1.0 - visuals::APP_ICON_LEFT_OVERHANG)
-      * visuals::APP_ICON_SIZE
-      * unit
+    let icon_size = visuals::APP_ICON_SIZE * unit;
+    let indent = (1.0 - visuals::APP_ICON_LEFT_OVERHANG) * icon_size
+      + icon_count.saturating_sub(1) as f32
+        * (1.0 - visuals::APP_ICON_OVERLAP)
+        * icon_size
       + visuals::APP_ICON_LABEL_GAP * unit;
     let (card_width, _) = self.card_size();
 
@@ -841,13 +1195,15 @@ impl Presenter {
     )
   }
 
-  /// Rectangle of the app icon of a card in left-docked space.
+  /// Rectangle of the app icon `index` of a card in left-docked space.
   ///
-  /// The icon is anchored to the outer bottom-left corner of the card's
-  /// scaled front rect: it overhangs the left edge and hangs below the
-  /// bottom edge by fixed fractions of the icon size. The icon scales
-  /// with the card's current appear and hover scale, and is never
-  /// tilted.
+  /// The first icon (index 0) is anchored to the outer bottom-left corner
+  /// of the card's scaled front rect: it overhangs the left edge and
+  /// hangs below the bottom edge by fixed fractions of the icon size. Each
+  /// further icon of a group card is placed towards the stage (right in
+  /// left-docked space), overlapping the previous one by
+  /// `APP_ICON_OVERLAP` of the icon width. The icons scale with the
+  /// card's current scale and are never tilted.
   // LINT: Pixel values are bounded; rounding happens once per rect.
   #[allow(
     clippy::cast_precision_loss,
@@ -855,9 +1211,13 @@ impl Presenter {
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss
   )]
-  fn app_icon_rect(&self, card: &CardState) -> Rect {
+  fn app_icon_rect(
+    &self,
+    card: &CardState,
+    scale: f32,
+    index: usize,
+  ) -> Rect {
     let card_rect = self.card_rect(card);
-    let scale = card.scale();
 
     let center_x =
       f32::midpoint(card_rect.left as f32, card_rect.right as f32);
@@ -867,7 +1227,8 @@ impl Presenter {
     let scaled_bottom = center_y + card_rect.height() as f32 * scale / 2.0;
 
     let size = visuals::APP_ICON_SIZE * self.unit() * scale;
-    let left = scaled_left - visuals::APP_ICON_LEFT_OVERHANG * size;
+    let step = index as f32 * (1.0 - visuals::APP_ICON_OVERLAP) * size;
+    let left = scaled_left - visuals::APP_ICON_LEFT_OVERHANG * size + step;
     let top =
       scaled_bottom - (1.0 - visuals::APP_ICON_BOTTOM_OVERHANG) * size;
 
@@ -955,16 +1316,34 @@ mod tests {
       window_id,
       native_window_id: wm_platform::WindowId(1),
       title: title.to_string(),
+      app_key: String::new(),
     }
   }
 
-  /// Creates an app card snapshot with the given windows, front first.
+  /// Creates a single-app card snapshot with the given windows, front
+  /// first; every window gets the card's application key.
   fn card(
     app_key: &str,
+    mut windows: Vec<CardWindowSnapshot>,
+  ) -> CardSnapshot {
+    for window in &mut windows {
+      window.app_key = app_key.to_string();
+    }
+
+    CardSnapshot {
+      app_keys: vec![app_key.to_string()],
+      windows,
+    }
+  }
+
+  /// Creates a group card snapshot of the given applications, with
+  /// windows front first; each window keeps the `app_key` set on it.
+  fn group_card(
+    app_keys: &[&str],
     windows: Vec<CardWindowSnapshot>,
   ) -> CardSnapshot {
     CardSnapshot {
-      app_key: app_key.to_string(),
+      app_keys: app_keys.iter().map(ToString::to_string).collect(),
       windows,
     }
   }
@@ -1053,6 +1432,7 @@ mod tests {
           has_picture,
           blur,
           is_front,
+          ..
         } if *id == window_id => Some(LayerOp {
           rect: rect.clone(),
           tilt_deg: *tilt_deg,
@@ -1279,11 +1659,12 @@ mod tests {
     assert_eq!(scale, 1.0);
   }
 
-  /// Clicking (press + release on the same card) restores and focuses
-  /// every window of the card, front window first, including windows
-  /// beyond the three drawn layers.
+  /// Clicking (press + release on the same card) switches to the card:
+  /// the intent carries every window of the card, front window first,
+  /// including windows beyond the three drawn layers, and the card's
+  /// applications.
   #[test]
-  fn click_on_card_restores_all_windows_of_card() {
+  fn click_on_card_switches_to_the_card_with_all_windows() {
     let windows: Vec<Uuid> = (0..4).map(|_| Uuid::new_v4()).collect();
     let card_windows: Vec<CardWindowSnapshot> = windows
       .iter()
@@ -1301,8 +1682,9 @@ mod tests {
 
     assert_eq!(
       presenter.on_button_up(),
-      Some(StageIntent::RestoreWindows {
-        window_ids: windows
+      Some(StageIntent::SwitchToCard {
+        app_keys: vec!["chrome".to_string()],
+        window_ids: windows,
       })
     );
   }
@@ -1338,24 +1720,16 @@ mod tests {
     );
   }
 
-  /// Pressing on one card and releasing on another card or outside the
-  /// cards yields no intent.
+  /// Pressing on one card and releasing on another card drags it there
+  /// (see the drag tests); releasing outside every card yields no intent.
   #[test]
-  fn press_and_release_on_different_cards_yields_no_intent() {
+  fn press_and_release_outside_every_card_yields_no_intent() {
     let (cards, _) = cards_with_titles(6);
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
 
-    // Press on card 0 (center of slot 0), release on card 1 (center of
-    // slot 1 at y 201..355).
-    presenter.on_cursor_move(112, 112);
-    presenter.on_button_down();
-    presenter.on_cursor_move(112, 278);
-
-    assert_eq!(presenter.on_button_up(), None);
-
-    // Press on card 0, release outside every card.
+    // Press on card 0 (center of slot 0), release outside every card.
     presenter.on_cursor_move(112, 112);
     presenter.on_button_down();
     presenter.on_cursor_move(10, 500);
@@ -1630,6 +2004,43 @@ mod tests {
     // All other cards are drawn before the chrome card at slot 0.
   }
 
+  /// A group card stacks the windows of all its applications in the order
+  /// they were minimized, shows the front window's title and draws an app
+  /// icon for the front window.
+  #[test]
+  fn group_card_draws_all_windows_with_front_title() {
+    let a1 = Uuid::new_v4();
+    let a2 = Uuid::new_v4();
+    let b1 = Uuid::new_v4();
+    let mut alpha1 = window(a1, "a1");
+    alpha1.app_key = "alpha".to_string();
+    let mut alpha2 = window(a2, "a2");
+    alpha2.app_key = "alpha".to_string();
+    let mut beta1 = window(b1, "b1");
+    beta1.app_key = "beta".to_string();
+
+    let mut presenter = Presenter::new(config(), geometry());
+    presenter.apply_snapshot(strip(vec![group_card(
+      &["alpha", "beta"],
+      vec![alpha2, beta1, alpha1],
+    )]));
+    settle(&mut presenter);
+
+    let frame = presenter.frame(0.0);
+
+    assert_eq!(layer_order(&frame), vec![a1, b1, a2]);
+    let front_layer = layer(&frame, a2);
+    assert!(front_layer.is_front);
+    assert_eq!(front_layer.rect, Rect::from_xy(24, 468, 176, 112));
+
+    let (label_rect, _, _) = label(&frame, "a2");
+    // Two app icons indent the label by 33.64 + 14.44 = 48.08 px.
+    assert_eq!(label_rect, Rect::from_xy(72, 580, 128, 24));
+
+    let (icon_rect, _) = app_icon(&frame, a2);
+    assert_eq!(icon_rect, Rect::from_xy(16, 553, 38, 38));
+  }
+
   /// A card draws at most three layers; windows beyond the front three
   /// produce no ops, and the label and app icon still use the front
   /// window.
@@ -1690,6 +2101,396 @@ mod tests {
     let (rect, opacity) = app_icon(&hovered, ids[0]);
     assert_eq!(rect, Rect::from_xy(10, 140, 40, 40));
     assert_eq!(opacity, 1.0);
+  }
+
+  /// Window IDs of the app icon ops in draw order.
+  fn app_icon_order(frame: &Frame) -> Vec<Uuid> {
+    frame
+      .ops
+      .iter()
+      .filter_map(|op| match op {
+        DrawOp::AppIcon { window_id, .. } => Some(*window_id),
+        _ => None,
+      })
+      .collect()
+  }
+
+  /// App icon rects of the given window's card, in draw order.
+  fn app_icon_rects(frame: &Frame, window_id: Uuid) -> Vec<Rect> {
+    frame
+      .ops
+      .iter()
+      .filter_map(|op| match op {
+        DrawOp::AppIcon {
+          window_id: id,
+          rect,
+          ..
+        } if *id == window_id => Some(rect.clone()),
+        _ => None,
+      })
+      .collect()
+  }
+
+  /// Whether the card layer op showing the given window is flagged as
+  /// the drop target.
+  fn is_drop_target(frame: &Frame, window_id: Uuid) -> bool {
+    frame
+      .ops
+      .iter()
+      .find_map(|op| match op {
+        DrawOp::Card {
+          window_id: id,
+          drop_target,
+          ..
+        } if *id == window_id => Some(*drop_target),
+        _ => None,
+      })
+      .unwrap_or_else(|| panic!("expected a card op"))
+  }
+
+  /// Presses on the card under the given point, moves the cursor by
+  /// (`dx`, `dy`) and releases it.
+  fn press_move_release(
+    presenter: &mut Presenter,
+    x: i32,
+    y: i32,
+    dx: i32,
+    dy: i32,
+  ) -> Option<StageIntent> {
+    presenter.on_cursor_move(x, y);
+    presenter.on_button_down();
+    presenter.on_cursor_move(x + dx, y + dy);
+    presenter.on_button_up()
+  }
+
+  /// A release after moving less than the drag threshold (8 logical px)
+  /// is still a click on the card: it switches to the card and never
+  /// reports a drag.
+  #[test]
+  fn movement_below_threshold_stays_a_click() {
+    let (cards, ids) = cards_with_titles(6);
+    let mut presenter = Presenter::new(config(), geometry());
+    presenter.apply_snapshot(strip(cards));
+    settle(&mut presenter);
+
+    presenter.on_cursor_move(112, 112);
+    presenter.on_button_down();
+    presenter.on_cursor_move(119, 112);
+    assert!(!presenter.is_dragging());
+
+    assert_eq!(
+      presenter.on_button_up(),
+      Some(StageIntent::SwitchToCard {
+        app_keys: vec!["app-1".to_string()],
+        window_ids: vec![ids[0]],
+      })
+    );
+  }
+
+  /// Moving 8 px with the button down starts a drag: the dragged card is
+  /// drawn upright at scale 1.08 with its grab offset under the cursor,
+  /// the other cards lose their hover, and the dragged card is emitted
+  /// last.
+  ///
+  /// Worked example (6 cards, slot 0 at y 35, front card (24, 53)): the
+  /// grab point is (112, 112), i.e. 88 px right of and 59 px below the
+  /// card's origin. Moving 8 px right translates the card to (32, 53);
+  /// moving on to (60, 300) puts its origin at (60 - 88, 300 - 59) =
+  /// (-28, 241), its label and app icon move by the same delta.
+  #[test]
+  fn dragging_moves_the_card_under_the_cursor_in_hover_pose() {
+    let (cards, ids) = cards_with_titles(6);
+    let mut presenter = Presenter::new(config(), geometry());
+    presenter.apply_snapshot(strip(cards));
+    settle(&mut presenter);
+
+    presenter.on_cursor_move(112, 112);
+    presenter.on_button_down();
+    presenter.on_cursor_move(120, 112);
+
+    assert!(presenter.is_dragging());
+
+    let frame = presenter.frame(0.0);
+
+    let dragged = layer(&frame, ids[0]);
+    assert_eq!(dragged.rect, Rect::from_xy(32, 53, 176, 112));
+    assert_eq!(dragged.tilt_deg, 0.0);
+    assert_eq!(dragged.scale, 1.08);
+    assert!(!is_drop_target(&frame, ids[0]));
+
+    // No other card is hovered or flagged.
+    let (tilt, scale) = tilt_scale(&frame, ids[1]);
+    assert_eq!((tilt, scale), (24.0, 1.0));
+    assert!(!is_drop_target(&frame, ids[1]));
+    assert!(
+      !frame
+        .ops
+        .iter()
+        .any(|op| matches!(op, DrawOp::CloseButton { .. })),
+      "no close button while dragging"
+    );
+
+    // The dragged card is drawn last, on top.
+    assert_eq!(layer_order(&frame).last(), Some(&ids[0]));
+
+    // Moving on keeps the grab offset under the cursor.
+    presenter.on_cursor_move(60, 300);
+    let frame = presenter.frame(0.0);
+
+    assert_eq!(
+      card_rect(&frame, ids[0]),
+      Rect::from_xy(-28, 241, 176, 112)
+    );
+    let (label_rect, _, _) = label(&frame, "1");
+    // Resting label (58, 165) shifted by (-52, 188).
+    assert_eq!(label_rect, Rect::from_xy(6, 353, 142, 24));
+    let (icon_rect, _) = app_icon(&frame, ids[0]);
+    // The icon scales with the drag pose (1.08): untranslated it is
+    // (8, 141, 41 x 41) instead of the resting (16, 138, 38 x 38); shifted
+    // by (-52, 188).
+    assert_eq!(icon_rect, Rect::from_xy(-44, 329, 41, 41));
+  }
+
+  /// Dropping a dragged card on another card groups the two cards;
+  /// dropping it on itself or outside every other card does nothing. A
+  /// drag ends on the first release, whatever it dropped on.
+  #[test]
+  fn dropping_on_another_card_groups_them_and_otherwise_cancels() {
+    let (cards, ids) = cards_with_titles(6);
+    let mut presenter = Presenter::new(config(), geometry());
+    presenter.apply_snapshot(strip(cards));
+    settle(&mut presenter);
+
+    // Card 0 to card 1 (slot 1 at y 201..355).
+    assert_eq!(
+      press_move_release(&mut presenter, 112, 112, 10, 0),
+      None,
+      "a drag that ends on the dragged card itself cancels"
+    );
+    assert!(!presenter.is_dragging());
+
+    presenter.on_cursor_move(112, 112);
+    presenter.on_button_down();
+    presenter.on_cursor_move(122, 112);
+    presenter.on_cursor_move(112, 278);
+
+    // While over card 1, every layer of card 1 is flagged as the drop
+    // target and nothing else is.
+    let frame = presenter.frame(0.0);
+    assert!(is_drop_target(&frame, ids[1]));
+    assert!(!is_drop_target(&frame, ids[0]));
+    assert!(!is_drop_target(&frame, ids[2]));
+
+    assert_eq!(
+      presenter.on_button_up(),
+      Some(StageIntent::GroupCards {
+        source: vec!["app-1".to_string()],
+        target: vec!["app-2".to_string()],
+      })
+    );
+    assert_eq!(presenter.on_button_up(), None, "no second intent");
+
+    // Outside every card (left of the 24 px edge margin).
+    assert_eq!(
+      press_move_release(&mut presenter, 112, 112, -102, 388),
+      None
+    );
+    assert!(!presenter.is_dragging());
+  }
+
+  /// While dragging, the cursor leaving the window is ignored and wheel
+  /// input does not scroll the strip.
+  #[test]
+  fn cursor_leave_and_wheel_are_ignored_while_dragging() {
+    let (cards, ids) = cards_with_titles(7);
+    let mut presenter = Presenter::new(config(), geometry());
+    presenter.apply_snapshot(strip(cards));
+    settle(&mut presenter);
+
+    presenter.on_cursor_move(112, 112);
+    presenter.on_button_down();
+    presenter.on_cursor_move(130, 112);
+    presenter.on_cursor_leave();
+    settle(&mut presenter);
+
+    assert!(presenter.is_dragging());
+    let before = presenter.frame(0.0);
+    assert_eq!(
+      card_rect(&before, ids[0]),
+      Rect::from_xy(42, 53, 176, 112)
+    );
+
+    // With 7 cards on a capacity of 6 a wheel step would scroll; during
+    // a drag it does not.
+    presenter.on_wheel(120);
+    let after = presenter.frame(0.016);
+
+    assert!(!after.is_animating);
+    assert_eq!(card_rect(&after, ids[0]), card_rect(&before, ids[0]));
+    assert_eq!(card_rect(&after, ids[1]).y(), 219);
+  }
+
+  /// A card that leaves the snapshot during a drag ends the drag, and a
+  /// release afterwards yields no intent.
+  #[test]
+  fn dragged_card_leaving_the_snapshot_cancels_the_drag() {
+    let (cards, ids) = cards_with_titles(2);
+    let mut presenter = Presenter::new(config(), geometry());
+    presenter.apply_snapshot(strip(cards));
+    settle(&mut presenter);
+
+    presenter.on_cursor_move(112, 450);
+    presenter.on_button_down();
+    presenter.on_cursor_move(140, 450);
+    assert!(presenter.is_dragging());
+
+    presenter
+      .apply_snapshot(strip(vec![single_card("app-2", ids[1], "2")]));
+
+    assert!(!presenter.is_dragging());
+    assert_eq!(presenter.on_button_up(), None);
+  }
+
+  /// A group card draws up to three app icons, one per application that
+  /// has minimized windows, at the front window of each application: the
+  /// first application's icon at the corner and each following one
+  /// overlapped by 62% towards the stage, with the later ones drawn first
+  /// so the first application is on top. The label is indented past the
+  /// icons.
+  ///
+  /// Worked example (single card, slot y 450, front card (24, 468), rest
+  /// icon size 38): the corner icon is (16, 553); each next icon steps
+  /// 0.38 * 38 = 14.44 px right: (30, 553), (45, 553). The label indent
+  /// is 33.64 + 2 * 14.44 = 62.52 → the label starts at x = 86.52 → 87.
+  #[test]
+  fn group_card_draws_up_to_three_overlapping_app_icons() {
+    let ids: Vec<Uuid> = (0..4).map(|_| Uuid::new_v4()).collect();
+    let apps = ["a", "b", "c", "d"];
+    let windows: Vec<CardWindowSnapshot> = ids
+      .iter()
+      .enumerate()
+      .map(|(index, id)| CardWindowSnapshot {
+        app_key: apps[index].to_string(),
+        ..window(*id, &format!("w{index}"))
+      })
+      .collect();
+
+    let mut presenter = Presenter::new(config(), geometry());
+    presenter.apply_snapshot(strip(vec![group_card(&apps, windows)]));
+    settle(&mut presenter);
+
+    let frame = presenter.frame(0.0);
+
+    assert_eq!(app_icon_order(&frame), vec![ids[2], ids[1], ids[0]]);
+    assert_eq!(
+      app_icon_rects(&frame, ids[0]),
+      vec![Rect::from_xy(16, 553, 38, 38)]
+    );
+    assert_eq!(
+      app_icon_rects(&frame, ids[1]),
+      vec![Rect::from_xy(30, 553, 38, 38)]
+    );
+    assert_eq!(
+      app_icon_rects(&frame, ids[2]),
+      vec![Rect::from_xy(45, 553, 38, 38)]
+    );
+
+    let (label_rect, _, _) = label(&frame, "w0");
+    assert_eq!(label_rect, Rect::from_xy(87, 580, 113, 24));
+  }
+
+  /// A group card draws icons only for the applications that have
+  /// minimized windows, in the order of their front windows in the card:
+  /// the front window's application sits at the corner and is drawn on
+  /// top.
+  #[test]
+  fn group_card_draws_icons_in_front_window_order() {
+    let a1 = Uuid::new_v4();
+    let c1 = Uuid::new_v4();
+    let mut alpha = window(a1, "a1");
+    alpha.app_key = "alpha".to_string();
+    let mut gamma = window(c1, "c1");
+    gamma.app_key = "gamma".to_string();
+
+    let mut presenter = Presenter::new(config(), geometry());
+    presenter.apply_snapshot(strip(vec![group_card(
+      &["alpha", "gamma"],
+      vec![gamma, alpha],
+    )]));
+    settle(&mut presenter);
+
+    let frame = presenter.frame(0.0);
+
+    assert_eq!(app_icon_order(&frame), vec![a1, c1]);
+    assert_eq!(
+      app_icon_rects(&frame, c1),
+      vec![Rect::from_xy(16, 553, 38, 38)]
+    );
+    assert_eq!(
+      app_icon_rects(&frame, a1),
+      vec![Rect::from_xy(30, 553, 38, 38)]
+    );
+  }
+
+  /// The context menu target is the card under the point (same hit test
+  /// as hovering), carrying its applications and all of its windows.
+  #[test]
+  fn context_menu_target_is_the_card_under_the_point() {
+    let (cards, ids) = cards_with_titles(6);
+    let mut presenter = Presenter::new(config(), geometry());
+    presenter.apply_snapshot(strip(cards));
+    settle(&mut presenter);
+
+    assert_eq!(
+      presenter.context_menu_target(112, 112),
+      Some((vec!["app-1".to_string()], vec![ids[0]]))
+    );
+    // The label zone below the stack belongs to the card.
+    assert_eq!(
+      presenter.context_menu_target(112, 178),
+      Some((vec!["app-1".to_string()], vec![ids[0]]))
+    );
+    assert_eq!(presenter.context_menu_target(10, 500), None);
+    assert_eq!(presenter.context_menu_target(112, 190), None);
+  }
+
+  /// A right-docked strip drags correctly too: the card follows the
+  /// mirrored cursor and the drop on another card groups them.
+  ///
+  /// Worked example (235 px strip): card 0's hit rect spans x 35..211.
+  /// Pressing at strip x 123 (local 112) and moving to strip x 113
+  /// (local 122) drags the card 10 px towards the screen edge: its front
+  /// rect mirrors from local (34, 53) to (25, 53).
+  #[test]
+  fn right_docked_strip_drags_with_mirrored_coordinates() {
+    let config = StageManagerConfig {
+      side: StripSide::Right,
+      ..config()
+    };
+    let (cards, ids) = cards_with_titles(6);
+    let mut presenter = Presenter::new(config, geometry());
+    presenter.apply_snapshot(strip(cards));
+    settle(&mut presenter);
+
+    presenter.on_cursor_move(123, 112);
+    presenter.on_button_down();
+    presenter.on_cursor_move(113, 112);
+
+    assert!(presenter.is_dragging());
+
+    let frame = presenter.frame(0.0);
+    let dragged = layer(&frame, ids[0]);
+    assert_eq!(dragged.rect, Rect::from_xy(25, 53, 176, 112));
+    assert_eq!(dragged.tilt_deg, 0.0);
+
+    presenter.on_cursor_move(123, 278);
+    assert_eq!(
+      presenter.on_button_up(),
+      Some(StageIntent::GroupCards {
+        source: vec!["app-1".to_string()],
+        target: vec!["app-2".to_string()],
+      })
+    );
   }
 
   /// A hidden strip produces an empty, non-animating frame.

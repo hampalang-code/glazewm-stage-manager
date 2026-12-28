@@ -6,6 +6,7 @@ use wm_platform::{Rect, WindowId};
 
 use crate::{
   models::RootContainer,
+  stage_manager::groups::AppGroups,
   traits::{CommonGetters, WindowGetters},
 };
 
@@ -80,9 +81,8 @@ pub struct MonitorStrip {
   /// displayed workspace has a fullscreen window.
   pub is_visible: bool,
 
-  /// Minimized windows of the displayed workspace grouped into one card
-  /// per application, ordered by the most recently minimized window of
-  /// each application.
+  /// Minimized windows of the displayed workspace grouped into cards,
+  /// ordered by the most recently minimized window of each card.
   pub cards: Vec<CardSnapshot>,
 
   /// Non-minimized windows of the displayed workspace, in focus order,
@@ -90,23 +90,28 @@ pub struct MonitorStrip {
   pub live_windows: Vec<LiveWindowSnapshot>,
 }
 
-/// Snapshot of an application shown as a card in the strip.
+/// Snapshot of a card in the strip.
 ///
-/// A card groups every minimized window of the application in the
-/// displayed workspace and draws up to three of them as stacked layers.
+/// A card shows the minimized windows of one application, or of a group of
+/// applications that share a card, and draws up to three of them as
+/// stacked layers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CardSnapshot {
-  /// Process name of the application (e.g. `chrome`); identifies the card
-  /// across snapshots.
-  pub app_key: String,
+  /// Applications of the card that have minimized windows in the
+  /// displayed workspace, sorted; identifies the card across snapshots.
+  ///
+  /// A card without groups has a single entry (its application's process
+  /// name); a group card lists every application of the group that
+  /// currently has minimized windows.
+  pub app_keys: Vec<String>,
 
-  /// Minimized windows of the application in the displayed workspace,
-  /// most recently minimized first. The first window is the card's front
-  /// layer and its title is the card's label.
+  /// Minimized windows of the card in the displayed workspace, most
+  /// recently minimized first, regardless of their application. The first
+  /// window is the card's front layer and its title is the card's label.
   pub windows: Vec<CardWindowSnapshot>,
 }
 
-/// Snapshot of a minimized window of an application card.
+/// Snapshot of a minimized window of a card.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CardWindowSnapshot {
   /// ID of the window's container in the WM tree, used to restore or
@@ -118,6 +123,9 @@ pub struct CardWindowSnapshot {
 
   /// Cached title of the window.
   pub title: String,
+
+  /// Process name of the window's application (e.g. `chrome`).
+  pub app_key: String,
 }
 
 /// Snapshot of a non-minimized window of the displayed workspace.
@@ -133,10 +141,15 @@ pub struct LiveWindowSnapshot {
 
 /// Builds a snapshot of the stage manager strips for all monitors.
 ///
+/// Minimized windows are grouped into cards: applications that share a
+/// group in `groups` form one card together, all other applications form a
+/// card of their own.
+///
 /// Returns a snapshot without monitors if the stage manager is disabled.
 pub fn build_snapshot(
   root: &RootContainer,
   order: &MinimizeOrder,
+  groups: &AppGroups,
   config: &StageManagerConfig,
 ) -> StageSnapshot {
   if !config.enabled {
@@ -148,7 +161,7 @@ pub fn build_snapshot(
   let monitors = root
     .monitors()
     .iter()
-    .map(|monitor| monitor_strip(monitor, order))
+    .map(|monitor| monitor_strip(monitor, order, groups))
     .collect();
 
   StageSnapshot { monitors }
@@ -159,6 +172,7 @@ pub fn build_snapshot(
 fn monitor_strip(
   monitor: &crate::models::Monitor,
   order: &MinimizeOrder,
+  groups: &AppGroups,
 ) -> MonitorStrip {
   let native_properties = monitor.native_properties();
 
@@ -184,7 +198,7 @@ fn monitor_strip(
     .filter(|window| window.state() == WindowState::Minimized)
     .collect();
 
-  let cards = cards_of(&minimized, order);
+  let cards = cards_of(&minimized, order, groups);
 
   MonitorStrip {
     device_name: native_properties.device_name,
@@ -197,14 +211,18 @@ fn monitor_strip(
   }
 }
 
-/// Groups minimized windows into one card per application.
+/// Groups minimized windows into cards.
 ///
 /// Windows are ordered most recently minimized first (unrecorded windows
-/// keep focus order behind recorded ones), and each application's card
-/// keeps the position of its first (most recently minimized) window.
+/// keep focus order behind recorded ones). Applications that share a group
+/// form one card together, all other applications form a card of their
+/// own; a card keeps the position of its first (most recently minimized)
+/// window, and its `app_keys` list only the applications that currently
+/// have minimized windows in it.
 fn cards_of(
   minimized: &[&crate::models::WindowContainer],
   order: &MinimizeOrder,
+  groups: &AppGroups,
 ) -> Vec<CardSnapshot> {
   let mut minimized = minimized.to_vec();
   minimized.sort_by_key(|window| {
@@ -215,22 +233,32 @@ fn cards_of(
 
   for window in minimized {
     let properties = window.native_properties();
+    let app_key = properties.process_name;
+    let app_keys = groups
+      .group_of(&app_key)
+      .map_or_else(|| vec![app_key.clone()], <[String]>::to_vec);
     let window_snapshot = CardWindowSnapshot {
       window_id: window.id(),
       native_window_id: window.native().id(),
       title: properties.title,
+      app_key,
     };
 
-    match cards
-      .iter_mut()
-      .find(|card| card.app_key == properties.process_name)
-    {
+    match cards.iter_mut().find(|card| card.app_keys == app_keys) {
       Some(card) => card.windows.push(window_snapshot),
       None => cards.push(CardSnapshot {
-        app_key: properties.process_name,
+        app_keys,
         windows: vec![window_snapshot],
       }),
     }
+  }
+
+  // A group card only lists the applications that currently have
+  // minimized windows; the group itself is kept by the stage manager.
+  for card in &mut cards {
+    card.app_keys.retain(|key| {
+      card.windows.iter().any(|window| &window.app_key == key)
+    });
   }
 
   cards
@@ -260,6 +288,7 @@ mod tests {
     models::{
       Monitor, NonTilingWindow, RootContainer, TilingWindow, Workspace,
     },
+    stage_manager::groups::AppGroups,
     traits::{CommonGetters, WindowGetters},
   };
 
@@ -269,6 +298,14 @@ mod tests {
       enabled: true,
       ..StageManagerConfig::default()
     }
+  }
+
+  /// Builds a snapshot without any app groups.
+  fn snapshot_of(
+    root: &RootContainer,
+    order: &MinimizeOrder,
+  ) -> super::StageSnapshot {
+    build_snapshot(root, order, &AppGroups::new(), &enabled_config())
   }
 
   /// Creates a root container with the given monitor attached.
@@ -297,12 +334,12 @@ mod tests {
     minimized_window_with_app(title, "")
   }
 
-  /// Application keys of the cards of a monitor strip, in snapshot order.
+  /// Application keys of all cards of a monitor strip, in card order.
   fn card_apps(strip: &super::MonitorStrip) -> Vec<String> {
     strip
       .cards
       .iter()
-      .map(|card| card.app_key.clone())
+      .flat_map(|card| card.app_keys.iter().cloned())
       .collect()
   }
 
@@ -332,7 +369,8 @@ mod tests {
     let order = MinimizeOrder::new();
     let config = StageManagerConfig::default();
 
-    let snapshot = build_snapshot(&root, &order, &config);
+    let snapshot =
+      build_snapshot(&root, &order, &AppGroups::new(), &config);
 
     assert!(
       snapshot.monitors.is_empty(),
@@ -357,8 +395,8 @@ mod tests {
 
     let order = MinimizeOrder::new();
 
-    let first = build_snapshot(&root, &order, &enabled_config());
-    let second = build_snapshot(&root, &order, &enabled_config());
+    let first = snapshot_of(&root, &order);
+    let second = snapshot_of(&root, &order);
 
     assert_eq!(first, second);
 
@@ -366,7 +404,7 @@ mod tests {
       properties.title = "Changed".to_string();
     });
 
-    let third = build_snapshot(&root, &order, &enabled_config());
+    let third = snapshot_of(&root, &order);
 
     assert_ne!(third, second);
   }
@@ -383,7 +421,7 @@ mod tests {
     let root = root_with_monitor(&monitor);
     let order = MinimizeOrder::new();
 
-    let snapshot = build_snapshot(&root, &order, &enabled_config());
+    let snapshot = snapshot_of(&root, &order);
 
     let strip = &snapshot.monitors[0];
     assert_eq!(strip.device_name, "DISPLAY1");
@@ -431,8 +469,7 @@ mod tests {
       Monitor::mock().workspaces(vec![displayed, stowed]).call();
     let root = root_with_monitor(&monitor);
 
-    let snapshot =
-      build_snapshot(&root, &MinimizeOrder::new(), &enabled_config());
+    let snapshot = snapshot_of(&root, &MinimizeOrder::new());
 
     let strip = &snapshot.monitors[0];
 
@@ -492,7 +529,7 @@ mod tests {
     order.record(b1.id());
     order.record(a2.id());
 
-    let snapshot = build_snapshot(&root, &order, &enabled_config());
+    let snapshot = snapshot_of(&root, &order);
     let strip = &snapshot.monitors[0];
 
     assert_eq!(card_apps(strip), vec!["alpha", "beta", "gamma"]);
@@ -508,7 +545,104 @@ mod tests {
     assert_eq!(alpha_ids, vec![a2.id(), a1.id()]);
   }
 
-  /// Windows inside an app card follow the minimize order (most recently
+  /// Applications that share a group form one card: the card lists their
+  /// keys sorted, keeps their windows in minimize order regardless of
+  /// application, and sits at the position of the group's most recently
+  /// minimized window. Applications outside the group keep their own card.
+  ///
+  /// The windows are attached in the order a1, b1, a2, c1. Minimizing a1,
+  /// then b1, then a2 puts a2 first, so the `alpha`+`beta` group card
+  /// (a2, b1, a1) leads, followed by `gamma` (c1, never recorded).
+  #[test]
+  fn grouped_apps_form_one_card_in_minimize_order() {
+    let a1 = minimized_window_with_app("a1", "alpha");
+    let b1 = minimized_window_with_app("b1", "beta");
+    let a2 = minimized_window_with_app("a2", "alpha");
+    let c1 = minimized_window_with_app("c1", "gamma");
+
+    let displayed = Workspace::mock()
+      .name("1".to_string())
+      .non_tiling_windows(vec![
+        a1.clone(),
+        b1.clone(),
+        a2.clone(),
+        c1.clone(),
+      ])
+      .call();
+    let monitor = Monitor::mock().workspaces(vec![displayed]).call();
+    let root = root_with_monitor(&monitor);
+
+    let mut order = MinimizeOrder::new();
+    order.record(a1.id());
+    order.record(b1.id());
+    order.record(a2.id());
+
+    let mut groups = AppGroups::new();
+    groups.group(&["alpha".to_string()], &["beta".to_string()]);
+
+    let snapshot =
+      build_snapshot(&root, &order, &groups, &enabled_config());
+    let strip = &snapshot.monitors[0];
+
+    assert_eq!(strip.cards.len(), 2);
+    assert_eq!(
+      strip.cards[0].app_keys,
+      vec!["alpha".to_string(), "beta".to_string()]
+    );
+    assert_eq!(window_titles(&strip.cards[0]), vec!["a2", "b1", "a1"]);
+    let group_window_apps: Vec<String> = strip.cards[0]
+      .windows
+      .iter()
+      .map(|window| window.app_key.clone())
+      .collect();
+    assert_eq!(group_window_apps, vec!["alpha", "beta", "alpha"]);
+
+    assert_eq!(strip.cards[1].app_keys, vec!["gamma".to_string()]);
+    assert_eq!(window_titles(&strip.cards[1]), vec!["c1"]);
+  }
+
+  /// A group card lists only the applications of the group that currently
+  /// have minimized windows: with one application's windows all visible,
+  /// the card looks like a single-app card while the group is kept.
+  #[test]
+  fn group_card_shows_only_apps_with_minimized_windows() {
+    let a1 = minimized_window_with_app("a1", "alpha");
+    let b1 = TilingWindow::mock()
+      .title("b1".to_string())
+      .process_name("beta".to_string())
+      .call();
+
+    let displayed = Workspace::mock()
+      .name("1".to_string())
+      .tiling_containers(vec![b1.clone().into()])
+      .non_tiling_windows(vec![a1.clone()])
+      .call();
+    let monitor = Monitor::mock().workspaces(vec![displayed]).call();
+    let root = root_with_monitor(&monitor);
+
+    let mut groups = AppGroups::new();
+    groups.group(&["alpha".to_string()], &["beta".to_string()]);
+
+    let snapshot = build_snapshot(
+      &root,
+      &MinimizeOrder::new(),
+      &groups,
+      &enabled_config(),
+    );
+    let strip = &snapshot.monitors[0];
+
+    assert_eq!(strip.cards.len(), 1);
+    assert_eq!(strip.cards[0].app_keys, vec!["alpha".to_string()]);
+    assert_eq!(window_titles(&strip.cards[0]), vec!["a1"]);
+
+    // The group itself is untouched.
+    assert_eq!(
+      groups.groups(),
+      &[vec!["alpha".to_string(), "beta".to_string()]]
+    );
+  }
+
+  /// Windows inside a card follow the minimize order (most recently
   /// minimized first); windows never recorded come after recorded ones in
   /// focus order. Recording a window again moves it back to the front.
   #[test]
@@ -530,7 +664,7 @@ mod tests {
     order.record(windows[1].id());
     order.record(windows[2].id());
 
-    let snapshot = build_snapshot(&root, &order, &enabled_config());
+    let snapshot = snapshot_of(&root, &order);
 
     // w3 was minimized most recently, then w2; w1 and w4 were never
     // recorded and keep their focus (attach) order after them.
@@ -560,8 +694,7 @@ mod tests {
     let monitor = Monitor::mock().workspaces(vec![displayed]).call();
     let root = root_with_monitor(&monitor);
 
-    let snapshot =
-      build_snapshot(&root, &MinimizeOrder::new(), &enabled_config());
+    let snapshot = snapshot_of(&root, &MinimizeOrder::new());
 
     let strip = &snapshot.monitors[0];
     assert_eq!(card_apps(strip), vec!["chrome"]);
@@ -591,7 +724,7 @@ mod tests {
     order.record(w2.id());
     order.prune([w1.id()]);
 
-    let snapshot = build_snapshot(&root, &order, &enabled_config());
+    let snapshot = snapshot_of(&root, &order);
 
     // Only w1 remains recorded, so it comes before the now-unrecorded
     // w2 despite w2 having been recorded more recently.
@@ -625,8 +758,7 @@ mod tests {
       Monitor::mock().workspaces(vec![displayed, stowed]).call();
     let root = root_with_monitor(&monitor);
 
-    let snapshot =
-      build_snapshot(&root, &MinimizeOrder::new(), &enabled_config());
+    let snapshot = snapshot_of(&root, &MinimizeOrder::new());
 
     let strip = &snapshot.monitors[0];
     let live_ids: Vec<uuid::Uuid> = strip
@@ -653,8 +785,7 @@ mod tests {
     let monitor = Monitor::mock().workspaces(vec![displayed]).call();
     let root = root_with_monitor(&monitor);
 
-    let snapshot =
-      build_snapshot(&root, &MinimizeOrder::new(), &enabled_config());
+    let snapshot = snapshot_of(&root, &MinimizeOrder::new());
 
     let strip = &snapshot.monitors[0];
     assert!(!strip.is_visible);
@@ -682,8 +813,7 @@ mod tests {
       Monitor::mock().workspaces(vec![displayed, stowed]).call();
     let root = root_with_monitor(&monitor);
 
-    let snapshot =
-      build_snapshot(&root, &MinimizeOrder::new(), &enabled_config());
+    let snapshot = snapshot_of(&root, &MinimizeOrder::new());
 
     let strip = &snapshot.monitors[0];
     assert!(strip.is_visible);
@@ -722,8 +852,7 @@ mod tests {
     )
     .unwrap();
 
-    let snapshot =
-      build_snapshot(&root, &MinimizeOrder::new(), &enabled_config());
+    let snapshot = snapshot_of(&root, &MinimizeOrder::new());
 
     assert_eq!(card_front_titles(&snapshot.monitors[0]), vec!["first"]);
     assert_eq!(card_front_titles(&snapshot.monitors[1]), vec!["second"]);
@@ -749,18 +878,18 @@ mod tests {
     let monitor = Monitor::mock().workspaces(vec![displayed]).call();
     let root = root_with_monitor(&monitor);
 
-    let snapshot =
-      build_snapshot(&root, &MinimizeOrder::new(), &enabled_config());
+    let snapshot = snapshot_of(&root, &MinimizeOrder::new());
 
     let strip = &snapshot.monitors[0];
 
     let card = strip.cards.first().expect("expected a card");
-    assert_eq!(card.app_key, "notepad");
+    assert_eq!(card.app_keys, vec!["notepad".to_string()]);
 
     let window = card.windows.first().expect("expected a card window");
     assert_eq!(window.window_id, minimized.id());
     assert_eq!(window.native_window_id, minimized_native_id);
     assert_eq!(window.title, "Notepad");
+    assert_eq!(window.app_key, "notepad");
 
     let live_snapshot =
       strip.live_windows.first().expect("expected a live window");

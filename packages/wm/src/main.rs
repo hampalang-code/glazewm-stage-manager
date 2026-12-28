@@ -30,8 +30,11 @@ use wm_platform::{
 };
 
 use crate::{
-  ipc_server::IpcServer, stage_manager::intent::StageIntent,
-  sys_tray::SystemTray, user_config::UserConfig, wm::WindowManager,
+  ipc_server::IpcServer,
+  stage_manager::intent::{apply_intent, StageIntent},
+  sys_tray::SystemTray,
+  user_config::UserConfig,
+  wm::WindowManager,
 };
 
 mod commands;
@@ -302,16 +305,7 @@ async fn start_wm(
       Some(intent) = recv_stage_intent(&mut stage_intent_rx) => {
         tracing::debug!("Received stage manager intent: {:?}", intent);
 
-        intent.to_commands().into_iter().try_for_each(
-          |(command, subject_container_id)| {
-            wm.process_commands(
-              &vec![command],
-              subject_container_id,
-              &mut config,
-            )
-            .map(|_| ())
-          },
-        )
+        apply_intent(&intent, &mut wm, &mut config)
       },
     };
 
