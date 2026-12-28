@@ -168,8 +168,10 @@ A spring's duration is its 2 % settling time.
 - A click is a press and release on the same card. On the close button it closes every
   window of the card (`CloseWindows`); elsewhere on the card it restores (unminimizes)
   every window and focuses the card's front window (`RestoreWindows`, which runs
-  `ToggleMinimized` on each window in snapshot order and then `Focus` with the front
-  window's container ID). Windows beyond the three drawn layers are included.
+  `ToggleMinimized` on each window back to front — least recently minimized first — and
+  then `Focus` with the front window's container ID; restoring a window activates it, so
+  restoring the front window last makes its foreground grab the final one). Windows beyond
+  the three drawn layers are included.
 - The wheel scrolls by one card per 120 units of delta, accumulating touchpad deltas and
   wrapping around; it is a no-op while every card fits. It never produces an intent.
 
@@ -235,8 +237,9 @@ StageIntent  ◄─────────────────────�
 Intents travel over an unbounded tokio channel into the main `tokio::select!` loop, the
 same way system-tray actions do, and are turned into commands with
 `StageIntent::to_commands`; each command pair is processed in order (`RestoreWindows`
-runs `ToggleMinimized` on every window of the card in order, then `Focus` on the front
-window's container ID; `CloseWindows` runs `Close` on every window of the card in order).
+runs `ToggleMinimized` on every window of the card back to front, then `Focus` on the
+front window's container ID; `CloseWindows` runs `Close` on every window of the card in
+order).
 
 **Failure containment.** A strip thread runs its loop under `catch_unwind`, with all
 platform objects owned outside the loop so they are still released in the verified order

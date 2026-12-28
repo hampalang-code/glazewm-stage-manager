@@ -24,14 +24,22 @@ impl StageIntent {
   /// `WindowManager::process_commands` takes: each command to run and
   /// the subject container ID it applies to (if any).
   ///
-  /// `RestoreWindows` unminimizes every window in order and then focuses
-  /// the front window; an intent without windows yields no commands.
+  /// `RestoreWindows` unminimizes every window and then focuses the front
+  /// window; an intent without windows yields no commands.
   /// `CloseWindows` closes every window in order.
+  ///
+  /// Windows are unminimized back to front so that the front window's
+  /// native restore is the last foreground change (restoring a window
+  /// activates it, and the OS focus events from the restores arrive
+  /// after the commands have been queued). The explicit focus of the
+  /// front window then matches the last restore, so the front window
+  /// ends up focused.
   pub fn to_commands(&self) -> Vec<(InvokeCommand, Option<Uuid>)> {
     match self {
       StageIntent::RestoreWindows { window_ids } => {
         let mut commands: Vec<(InvokeCommand, Option<Uuid>)> = window_ids
           .iter()
+          .rev()
           .map(|window_id| {
             (InvokeCommand::ToggleMinimized, Some(*window_id))
           })
@@ -77,9 +85,9 @@ mod tests {
     assert_eq!(
       intent.to_commands(),
       vec![
-        (InvokeCommand::ToggleMinimized, Some(front)),
-        (InvokeCommand::ToggleMinimized, Some(middle)),
         (InvokeCommand::ToggleMinimized, Some(back)),
+        (InvokeCommand::ToggleMinimized, Some(middle)),
+        (InvokeCommand::ToggleMinimized, Some(front)),
         (
           InvokeCommand::Focus(InvokeFocusCommand {
             container_id: Some(front),
