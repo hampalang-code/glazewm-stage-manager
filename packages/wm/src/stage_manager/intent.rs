@@ -341,8 +341,11 @@ pub fn switch_stage_to_entering(
 
 /// Records a window that was restored from `Minimized` on the WM thread.
 ///
-/// - The window enters the stage when it qualifies ([`is_entering`]): its
-///   next focus event switches the stage to it.
+/// - The window enters the stage when it qualifies ([`is_entering`]). An
+///   OS-initiated restore (taskbar, Alt+Tab) activates the window before
+///   its `MinimizeEnded` event arrives, so its accepted focus event has
+///   already run by now: when the window already is the focused container
+///   the stage switches here, otherwise its next focus event switches it.
 /// - On a displayed workspace its picture flies out of its card
 ///   ([`StageManager::fly_from_card`]). A WM-initiated restore (the window
 ///   is still natively minimized) additionally defers the native restore
@@ -355,7 +358,17 @@ pub fn window_restored(
   config: &UserConfig,
 ) {
   if is_entering(state, window, &config.value.stage_manager) {
-    state.stage_manager.note_entering(window.id());
+    let is_focused = state
+      .focused_container()
+      .is_some_and(|focused| focused.id() == window.id());
+
+    if is_focused {
+      if let Err(err) = switch_stage_to_entering(state, window, config) {
+        warn!("Could not switch the stage to {window}: {err}");
+      }
+    } else {
+      state.stage_manager.note_entering(window.id());
+    }
   }
 
   let Some(workspace) = window.workspace() else {
@@ -501,15 +514,16 @@ mod tests {
   use wm_platform::Dispatcher;
 
   use crate::{
-    commands::container::attach_container,
+    commands::container::{attach_container, set_focused_descendant},
     models::{
       Monitor, NonTilingWindow, RootContainer, TilingWindow, Workspace,
     },
     stage_manager::intent::{
-      commands_for, is_entering, stage_group_keys,
+      commands_for, is_entering, stage_group_keys, window_restored,
       windows_to_minimize_for, StageIntent,
     },
     traits::{CommonGetters, WindowGetters},
+    user_config::UserConfig,
     wm_state::WmState,
   };
 
@@ -1200,5 +1214,93 @@ mod tests {
       "the entering app's windows and the window of its group's other \
        application (delta) stay; beta2 is beta's own application"
     );
+  }
+
+  /// Builds a displayed workspace with `alpha` (visible tiling, the
+  /// restored window), `beta` (visible tiling, other application) and
+  /// `gamma` (visible floating, other application).
+  #[allow(clippy::type_complexity)]
+  fn restored_tree() -> (
+    WmState,
+    TilingWindow,
+    TilingWindow,
+    NonTilingWindow,
+    UserConfig,
+  ) {
+    let alpha = TilingWindow::mock()
+      .title("alpha".to_string())
+      .process_name("alpha".to_string())
+      .call();
+    let beta = TilingWindow::mock()
+      .title("beta".to_string())
+      .process_name("beta".to_string())
+      .call();
+    let gamma = NonTilingWindow::mock()
+      .title("gamma".to_string())
+      .process_name("gamma".to_string())
+      .call();
+
+    let displayed = Workspace::mock()
+      .name("1".to_string())
+      .tiling_containers(vec![alpha.clone().into(), beta.clone().into()])
+      .non_tiling_windows(vec![gamma.clone()])
+      .call();
+    let monitor = Monitor::mock().workspaces(vec![displayed]).call();
+    let root = RootContainer::new();
+    attach_container(&monitor.clone().into(), &root.clone().into(), None)
+      .unwrap();
+
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    let mut state = WmState::new(Dispatcher::mock(), event_tx, exit_tx);
+    state.root_container = root;
+    state.set_has_initialized(true);
+
+    let config_path = std::env::temp_dir()
+      .join(format!("glazewm-stage-intent-test-{}.yaml", Uuid::new_v4()));
+    std::fs::write(&config_path, "stage_manager:\n  enabled: true\n")
+      .unwrap();
+    let config = UserConfig::new(Some(config_path.clone())).unwrap();
+    let _ = std::fs::remove_file(&config_path);
+
+    (state, alpha, beta, gamma, config)
+  }
+
+  /// An OS-initiated restore (Alt+Tab, taskbar) activates the window
+  /// before its `MinimizeEnded` event arrives, so its accepted focus event
+  /// has already run when `window_restored` sees the window: the stage
+  /// switch happens right there (the focus override is restarted, as after
+  /// any switch) instead of waiting for a later focus event.
+  #[test]
+  fn focused_restored_window_switches_the_stage_at_once() {
+    let (mut state, alpha, _beta, _gamma, config) = restored_tree();
+    set_focused_descendant(&alpha.clone().into(), None);
+
+    window_restored(&alpha.clone().into(), &mut state, &config);
+
+    assert!(
+      state.unmanaged_or_minimized_timestamp.is_some(),
+      "the switch ran at once and restarted the focus override"
+    );
+    assert!(
+      !state.stage_manager.take_entering(alpha.id()),
+      "the switch happened right away, no mark is left for a later focus"
+    );
+  }
+
+  /// When the restored window is not focused yet, nothing is minimized
+  /// until its focus event; the entering mark waits for it.
+  #[test]
+  fn unfocused_restored_window_switches_on_its_next_focus() {
+    let (mut state, alpha, beta, _gamma, config) = restored_tree();
+    set_focused_descendant(&beta.clone().into(), None);
+
+    window_restored(&alpha.clone().into(), &mut state, &config);
+
+    assert!(
+      state.unmanaged_or_minimized_timestamp.is_none(),
+      "no switch before the restored window is focused"
+    );
+    assert!(state.stage_manager.take_entering(alpha.id()));
   }
 }

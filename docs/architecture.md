@@ -290,7 +290,12 @@ A spring's duration is its 2 % settling time.
   so their minimize keeps the groups), windows whose minimize is already
   pending, minimized and hidden windows are skipped, and the focus override
   is restarted like for a card click (`intent::windows_to_minimize_for`
-  plans it). Focus stays on the entering window. A mark is dropped by
+  plans it). Focus stays on the entering window. An OS-initiated restore
+  (taskbar, Alt+Tab) activates the window before its `MinimizeEnded` event
+  arrives, so its accepted focus event has already run when
+  `intent::window_restored` marks it: a restored window that already is the
+  focused container switches the stage right there instead of waiting for a
+  later focus event. A mark is dropped by
   `StageManager::sync` once its window is not a visible tiling or fullscreen
   window of a displayed workspace anymore (minimized, hidden, unmanaged, on
   another workspace, or the stage manager disabled), so a stale mark can
