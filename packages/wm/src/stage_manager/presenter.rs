@@ -49,6 +49,8 @@ fn translate_ops(ops: &mut [DrawOp], dx: i32, dy: i32) {
       | DrawOp::AppIcon { rect, .. }
       | DrawOp::Label { rect, .. }
       | DrawOp::CloseButton { rect, .. } => translate(rect),
+      // The stage outline is never part of a card's ops.
+      DrawOp::StageHighlight { .. } => {}
     }
   }
 }
@@ -224,20 +226,27 @@ enum Pose {
   Dragged,
 }
 
-/// Physical pixel geometry of a monitor's stage manager overlay window.
+/// Physical pixel geometry of a monitor's strip.
 ///
 /// All coordinates emitted by [`Presenter`] are strip-local physical
-/// pixels with the origin at the top-left of this overlay window.
-#[derive(Clone, Copy, Debug)]
+/// pixels: the origin is the top-left corner of the strip rect (the
+/// reserved strip at the screen edge), whatever the overlay window's own
+/// rect is. The working area is given in the same coordinates, so it
+/// extends to negative x for right-docked strips.
+#[derive(Clone, Debug)]
 pub struct StripGeometry {
-  /// Width of the overlay window in physical pixels.
+  /// Width of the strip (the reserved width) in physical pixels.
   pub width: i32,
 
-  /// Height of the overlay window in physical pixels.
+  /// Height of the strip in physical pixels.
   pub height: i32,
 
   /// DPI scale factor of the monitor.
   pub scale_factor: f32,
+
+  /// Monitor working area (the stage plus the strip) in strip-local
+  /// physical pixels.
+  pub working_area: Rect,
 }
 
 /// Draw instructions for one frame of a monitor's stage manager strip.
@@ -285,11 +294,16 @@ pub enum DrawOp {
     /// minimized window). Only the front layer draws a placeholder's
     /// centered icon.
     is_front: bool,
+  },
 
-    /// Whether the card is the current drop target of a drag. Every
-    /// layer of the target card carries the flag; the renderer draws the
-    /// highlight behind the card's layers.
-    drop_target: bool,
+  /// The outline around the stage (the monitor's working area minus the
+  /// strip) while a dragged card's cursor is over it. Drawn first, behind
+  /// every card.
+  StageHighlight {
+    /// Center path of the 2 px outline, in strip-local physical pixels:
+    /// the stage rect inset by half the outline width, so the outline
+    /// lies inside the stage.
+    rect: Rect,
   },
 
   /// The app icon overlay at the bottom-left corner of a card's front
@@ -397,6 +411,11 @@ impl Presenter {
   /// changed.
   pub fn apply_snapshot(&mut self, strip: MonitorStrip) {
     self.visible = strip.is_visible;
+
+    // A hidden strip cannot be interacted with; a press or drag ends.
+    if !self.visible {
+      self.cancel_drag();
+    }
 
     let mut previous = std::mem::take(&mut self.cards);
     let mut next = Vec::with_capacity(strip.cards.len());
@@ -524,9 +543,10 @@ impl Presenter {
   /// While the left button is held down on a card, moving the cursor by
   /// at least [`visuals::DRAG_THRESHOLD`] logical pixels starts dragging
   /// that card; from then on the cursor position only drives the dragged
-  /// card and the drop target, and no card is hovered. Coordinates
-  /// outside the overlay window are accepted, since the runtime polls
-  /// the cursor while a drag is in progress.
+  /// card and the stage outline, and no card is hovered. Coordinates
+  /// anywhere on the monitor (including negative x for right-docked
+  /// strips) are accepted, since the runtime enlarges the overlay window
+  /// to the working area and polls the cursor while a drag is in progress.
   pub fn on_cursor_move(&mut self, x: i32, y: i32) {
     self.cursor = Some((x, y));
 
@@ -630,12 +650,21 @@ impl Presenter {
 
   /// Whether a card is currently dragged with the left button.
   ///
-  /// While dragging, the runtime polls the cursor position and the left
-  /// button state instead of relying on input events, since the overlay
-  /// window never activates and receives no input once the cursor leaves
-  /// it.
+  /// While dragging, the runtime enlarges the overlay window to the
+  /// monitor's working area and polls the cursor position and the left
+  /// button state.
   pub fn is_dragging(&self) -> bool {
     self.dragging.is_some()
+  }
+
+  /// Ends a press or drag in progress without producing an intent, so a
+  /// later release yields none.
+  ///
+  /// Used when the strip is hidden: the strip is paused or its workspace
+  /// shows a fullscreen window.
+  pub fn cancel_drag(&mut self) {
+    self.dragging = None;
+    self.pressed = None;
   }
 
   /// Records a left button press on the hovered card, at the current
@@ -650,9 +679,11 @@ impl Presenter {
 
   /// Ends a left button press, returning the intent it produced.
   ///
-  /// Releasing a dragged card drops it: dropped on another card, the two
-  /// cards' applications are grouped (`GroupCards`); dropped on itself
-  /// or outside every other card, nothing happens.
+  /// Releasing a dragged card drops it: dropped over the stage (outside
+  /// the strip rect but inside the working area), the card is added to
+  /// the stage (`AddToStage` with the card's stage applications and all
+  /// of its windows, front window first); dropped inside the strip rect
+  /// or outside the working area, nothing happens.
   ///
   /// Otherwise the release is a click, i.e. a press and release on the
   /// same card: releasing on the close button of the hovered card closes
@@ -768,37 +799,71 @@ impl Presenter {
   }
 
   /// Intent of dropping a dragged card at the current cursor position:
-  /// `GroupCards` when the cursor is over another card, otherwise
-  /// `None`.
+  /// `AddToStage` when the cursor is over the stage (outside the strip
+  /// rect but inside the working area), otherwise `None`.
   fn drop_intent(&self, drag: &Drag) -> Option<StageIntent> {
-    let target = self.card_under_cursor_except(&drag.card)?;
+    if !self.cursor_is_over_stage() {
+      return None;
+    }
 
-    Some(StageIntent::GroupCards {
-      source: drag.card.clone(),
-      target: target.data.app_keys.clone(),
+    let card = self
+      .cards
+      .iter()
+      .find(|state| state.data.app_keys == drag.card)?;
+
+    let window_ids: Vec<Uuid> = card
+      .data
+      .windows
+      .iter()
+      .map(|window| window.window_id)
+      .collect();
+
+    Some(StageIntent::AddToStage {
+      app_keys: card.data.stage_app_keys.clone(),
+      window_ids,
     })
   }
 
-  /// The card under the cursor while dragging, other than the dragged
-  /// card itself.
-  fn drop_target(&self) -> Option<&CardState> {
-    let drag = self.dragging.as_ref()?;
-    self.card_under_cursor_except(&drag.card)
+  /// Whether the cursor is over the stage: outside the strip rect (a
+  /// half-open rect, so the strip's inner edge already belongs to the
+  /// stage) and inside the monitor's working area.
+  fn cursor_is_over_stage(&self) -> bool {
+    let Some((x, y)) = self.cursor else {
+      return false;
+    };
+
+    let inside_strip = x >= 0
+      && x < self.geometry.width
+      && y >= 0
+      && y < self.geometry.height;
+
+    !inside_strip
+      && self.geometry.working_area.contains_point(&Point { x, y })
   }
 
-  /// The visible card under the cursor, unless it is the card `excluded`.
-  fn card_under_cursor_except(
-    &self,
-    excluded: &CardKey,
-  ) -> Option<&CardState> {
-    let (x, y) = self.cursor?;
-    let (x, y) = self.local_point(x, y);
+  /// Center path of the stage outline in strip-local coordinates: the
+  /// working area minus the strip rect, inset by half the outline width
+  /// so the outline lies inside the stage.
+  fn stage_highlight_rect(&self) -> Rect {
+    let inset = scaled(visuals::STAGE_HIGHLIGHT_WIDTH, self.unit()) / 2;
+    let area = &self.geometry.working_area;
+    let stage = if self.is_right_docked() {
+      Rect::from_xy(area.left, area.top, -area.left, area.height())
+    } else {
+      Rect::from_xy(
+        self.geometry.width,
+        area.top,
+        area.right - self.geometry.width,
+        area.height(),
+      )
+    };
 
-    self
-      .layout
-      .card_at(x, y)
-      .and_then(|index| self.cards.get(index))
-      .filter(|card| &card.data.app_keys != excluded)
+    Rect::from_xy(
+      stage.left + inset,
+      stage.top + inset,
+      stage.width() - 2 * inset,
+      stage.height() - 2 * inset,
+    )
   }
 
   /// Translation of the dragged card in strip-local space, so that its
@@ -972,14 +1037,13 @@ impl Presenter {
 
   /// Collects the ops of one frame in draw order.
   ///
-  /// Leaving cards are drawn first (underneath the remaining content),
-  /// cards are drawn from the bottom slot up, the hovered card is drawn
-  /// last, and a dragged card on top of everything, translated so that it
-  /// follows the cursor. Every layer of the card under the cursor during
-  /// a drag (other than the dragged one) is flagged as the drop target.
+  /// While a dragged card's cursor is over the stage, the stage outline is
+  /// drawn first, behind everything. Leaving cards are drawn next
+  /// (underneath the remaining content), then cards from the bottom slot
+  /// up, the hovered card last, and a dragged card on top of everything,
+  /// translated so that it follows the cursor.
   fn build_ops(&self) -> Vec<DrawOp> {
     let dragged_key = self.dragging.as_ref().map(|drag| &drag.card);
-    let drop_target = self.drop_target().map(|card| &card.data.app_keys);
 
     let mut order: Vec<&CardState> =
       self.cards.iter().filter(|card| card.visible).collect();
@@ -1001,11 +1065,20 @@ impl Presenter {
       order.push(dragged);
     }
 
-    let mut ops: Vec<DrawOp> = self
-      .leaving
-      .iter()
-      .flat_map(|card| self.card_ops(card, Pose::Rest, false))
-      .collect();
+    let mut ops: Vec<DrawOp> = Vec::new();
+
+    if self.dragging.is_some() && self.cursor_is_over_stage() {
+      ops.push(DrawOp::StageHighlight {
+        rect: self.stage_highlight_rect(),
+      });
+    }
+
+    ops.extend(
+      self
+        .leaving
+        .iter()
+        .flat_map(|card| self.card_ops(card, Pose::Rest)),
+    );
 
     // The dragged card (moved to the end above) is drawn separately,
     // translated to the cursor.
@@ -1019,12 +1092,11 @@ impl Presenter {
     };
 
     for card in rest {
-      let is_target = drop_target == Some(&card.data.app_keys);
-      ops.extend(self.card_ops(card, Pose::Rest, is_target));
+      ops.extend(self.card_ops(card, Pose::Rest));
     }
 
     if let Some(card) = dragged {
-      let mut dragged_ops = self.card_ops(card, Pose::Dragged, false);
+      let mut dragged_ops = self.card_ops(card, Pose::Dragged);
 
       if let Some((dx, dy)) = self.drag_delta() {
         translate_ops(&mut dragged_ops, dx, dy);
@@ -1040,20 +1112,13 @@ impl Presenter {
   ///
   /// Emits the card's layers from the back layer to the front layer,
   /// then the app icon overlays (one per application, the first one on
-  /// top), the label, and (while hovered) the close button. Every layer
-  /// of a drop target card is flagged, so the renderer draws the
-  /// highlight behind the card's layers. Cards at a clipped edge of the
-  /// strip are blurred and dimmed, except the hovered card and the drop
-  /// target; the app icons follow the opacity but are never blurred.
+  /// top), the label, and (while hovered) the close button. Cards at a
+  /// clipped edge of the strip are blurred and dimmed, except the hovered
+  /// card; the app icons follow the opacity but are never blurred.
   ///
   /// A dragged card is drawn in the drag pose: upright and scaled by
   /// [`visuals::DRAG_SCALE`], without a close button.
-  fn card_ops(
-    &self,
-    card: &CardState,
-    pose: Pose,
-    is_drop_target: bool,
-  ) -> Vec<DrawOp> {
+  fn card_ops(&self, card: &CardState, pose: Pose) -> Vec<DrawOp> {
     let Some(front_window) = card.data.windows.first() else {
       return Vec::new();
     };
@@ -1063,10 +1128,7 @@ impl Presenter {
     // LINT: `edge_fade` is exactly 0 or 1 from the layout, so an exact
     // comparison is intentional.
     #[allow(clippy::float_cmp)]
-    let faded = card.edge_fade == 1.0
-      && !is_hovered
-      && !is_drop_target
-      && pose == Pose::Rest;
+    let faded = card.edge_fade == 1.0 && !is_hovered && pose == Pose::Rest;
     let opacity = if faded {
       card.appear.value * visuals::EDGE_FADE_OPACITY
     } else {
@@ -1094,7 +1156,6 @@ impl Presenter {
         has_picture: self.pictures.contains(&window.window_id),
         blur: faded,
         is_front: depth == 0,
-        drop_target: is_drop_target,
       });
     }
 
@@ -1308,6 +1369,7 @@ mod tests {
       width: 235,
       height: 1030,
       scale_factor: 1.0,
+      working_area: Rect::from_xy(0, 0, 1920, 1030),
     }
   }
 
@@ -1836,6 +1898,7 @@ mod tests {
         width: 470,
         height: 1050,
         scale_factor: 1.0,
+        working_area: Rect::from_xy(0, 0, 1920, 1050),
       },
     );
     presenter.apply_snapshot(strip(cards));
@@ -2167,21 +2230,24 @@ mod tests {
       .collect()
   }
 
-  /// Whether the card layer op showing the given window is flagged as
-  /// the drop target.
-  fn is_drop_target(frame: &Frame, window_id: Uuid) -> bool {
+  /// Whether the frame outlines the stage.
+  fn stage_highlighted(frame: &Frame) -> bool {
+    frame
+      .ops
+      .iter()
+      .any(|op| matches!(op, DrawOp::StageHighlight { .. }))
+  }
+
+  /// Bounds of the stage outline of the frame.
+  fn stage_highlight_rect(frame: &Frame) -> Rect {
     frame
       .ops
       .iter()
       .find_map(|op| match op {
-        DrawOp::Card {
-          window_id: id,
-          drop_target,
-          ..
-        } if *id == window_id => Some(*drop_target),
+        DrawOp::StageHighlight { rect } => Some(rect.clone()),
         _ => None,
       })
-      .unwrap_or_else(|| panic!("expected a card op"))
+      .unwrap_or_else(|| panic!("expected a stage highlight op"))
   }
 
   /// Presses on the card under the given point, moves the cursor by
@@ -2252,12 +2318,10 @@ mod tests {
     assert_eq!(dragged.rect, Rect::from_xy(32, 53, 176, 112));
     assert_eq!(dragged.tilt_deg, 0.0);
     assert_eq!(dragged.scale, 1.08);
-    assert!(!is_drop_target(&frame, ids[0]));
 
-    // No other card is hovered or flagged.
+    // No other card is hovered.
     let (tilt, scale) = tilt_scale(&frame, ids[1]);
     assert_eq!((tilt, scale), (32.0, 1.0));
-    assert!(!is_drop_target(&frame, ids[1]));
     assert!(
       !frame
         .ops
@@ -2287,51 +2351,155 @@ mod tests {
     assert_eq!(icon_rect, Rect::from_xy(-44, 329, 41, 41));
   }
 
-  /// Dropping a dragged card on another card groups the two cards;
-  /// dropping it on itself or outside every other card does nothing. A
-  /// drag ends on the first release, whatever it dropped on.
+  /// The dragged card follows the cursor wherever it goes on the monitor:
+  /// beyond the strip's width the card keeps its grab offset under the
+  /// cursor, keeps its label and icon, and the frame outlines the stage
+  /// (the working area minus the strip rect) behind everything; back over
+  /// the strip the outline disappears.
+  ///
+  /// Worked example (6 cards, slot 0 at y 35, front card (24, 53), grab
+  /// point (112, 112)): moving to (700, 300) puts the card at (700 - 88,
+  /// 300 - 59) = (612, 241), its label at (58 + 588, 165 + 188) and its
+  /// icon at (8 + 588, 141 + 188). The stage is the 1920 x 1030 working
+  /// area minus the 235 px strip, inset by half the 2 px outline: (236, 1,
+  /// 1683 x 1028).
   #[test]
-  fn dropping_on_another_card_groups_them_and_otherwise_cancels() {
+  fn dragging_beyond_the_strip_follows_the_cursor_and_highlights_the_stage(
+  ) {
     let (cards, ids) = cards_with_titles(6);
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
 
-    // Card 0 to card 1 (slot 1 at y 201..355).
-    assert_eq!(
-      press_move_release(&mut presenter, 112, 112, 10, 0),
-      None,
-      "a drag that ends on the dragged card itself cancels"
-    );
-    assert!(!presenter.is_dragging());
-
     presenter.on_cursor_move(112, 112);
     presenter.on_button_down();
-    presenter.on_cursor_move(122, 112);
-    presenter.on_cursor_move(112, 278);
+    presenter.on_cursor_move(120, 112);
+    assert!(
+      !stage_highlighted(&presenter.frame(0.0)),
+      "no outline while the cursor is over the strip"
+    );
 
-    // While over card 1, every layer of card 1 is flagged as the drop
-    // target and nothing else is.
+    presenter.on_cursor_move(700, 300);
     let frame = presenter.frame(0.0);
-    assert!(is_drop_target(&frame, ids[1]));
-    assert!(!is_drop_target(&frame, ids[0]));
-    assert!(!is_drop_target(&frame, ids[2]));
 
     assert_eq!(
-      presenter.on_button_up(),
-      Some(StageIntent::GroupCards {
-        source: vec!["app-1".to_string()],
-        target: vec!["app-2".to_string()],
-      })
+      card_rect(&frame, ids[0]),
+      Rect::from_xy(612, 241, 176, 112)
     );
-    assert_eq!(presenter.on_button_up(), None, "no second intent");
+    let (label_rect, _, _) = label(&frame, "1");
+    assert_eq!(label_rect, Rect::from_xy(646, 353, 142, 24));
+    let (icon_rect, _) = app_icon(&frame, ids[0]);
+    assert_eq!(icon_rect, Rect::from_xy(596, 329, 41, 41));
+    assert!(stage_highlighted(&frame));
+    assert_eq!(
+      stage_highlight_rect(&frame),
+      Rect::from_xy(236, 1, 1683, 1028)
+    );
+    assert!(
+      matches!(frame.ops.first(), Some(DrawOp::StageHighlight { .. })),
+      "the outline is drawn first, behind every card"
+    );
+    assert_eq!(layer_order(&frame).last(), Some(&ids[0]));
 
-    // Outside every card (left of the 24 px edge margin).
+    // Back over the strip the outline disappears and the card follows.
+    presenter.on_cursor_move(100, 300);
+    let frame = presenter.frame(0.0);
+
+    assert!(!stage_highlighted(&frame));
+    assert_eq!(
+      card_rect(&frame, ids[0]),
+      Rect::from_xy(12, 241, 176, 112)
+    );
+  }
+
+  /// Releasing a dragged card over the stage adds it to the stage with its
+  /// stage applications and all of its windows, front window first.
+  /// Releasing it inside the strip rect — on empty strip area or on
+  /// another card — and releasing it outside the working area cancel. The
+  /// outline ends with the drag, and a second release yields no second
+  /// intent.
+  ///
+  /// With 6 cards, card 0's center is (112, 112) and card 1 spans
+  /// (24, 201, 176 x 154); the working area is (0, 0, 1920 x 1030).
+  #[test]
+  fn releasing_over_the_stage_adds_the_card_and_inside_the_strip_cancels()
+  {
+    let (cards, ids) = cards_with_titles(6);
+    let mut presenter = Presenter::new(config(), geometry());
+    presenter.apply_snapshot(strip(cards));
+    settle(&mut presenter);
+
+    // On another card (112, 278): cancelled.
+    assert_eq!(press_move_release(&mut presenter, 112, 112, 0, 166), None);
+    assert!(!presenter.is_dragging());
+
+    // On empty strip area, left of the 24 px edge margin: cancelled.
     assert_eq!(
       press_move_release(&mut presenter, 112, 112, -102, 388),
       None
     );
-    assert!(!presenter.is_dragging());
+
+    // Outside the working area: below it, right of it, and above it.
+    for (dx, dy) in [(0, 1000), (1900, 0), (0, -112)] {
+      assert_eq!(
+        press_move_release(&mut presenter, 112, 112, dx, dy),
+        None,
+        "a release at ({dx}, {dy}) from the card center is outside the \
+         working area"
+      );
+    }
+
+    // On the strip's inner edge (x = 235 is already outside the strip):
+    // adds the card to the stage.
+    assert_eq!(
+      press_move_release(&mut presenter, 112, 112, 123, 0),
+      Some(StageIntent::AddToStage {
+        app_keys: vec!["app-1".to_string()],
+        window_ids: vec![ids[0]],
+      })
+    );
+    assert!(!stage_highlighted(&presenter.frame(0.0)));
+    assert_eq!(presenter.on_button_up(), None, "no second intent");
+
+    // Well over the stage: adds the card to the stage.
+    assert_eq!(
+      press_move_release(&mut presenter, 112, 112, 500, 0),
+      Some(StageIntent::AddToStage {
+        app_keys: vec!["app-1".to_string()],
+        window_ids: vec![ids[0]],
+      })
+    );
+  }
+
+  /// A group card dragged onto the stage carries the whole group: its
+  /// stage applications (including an application whose windows are all
+  /// visible) and every window of the card, front window first.
+  #[test]
+  fn dragging_a_group_card_to_the_stage_carries_the_whole_group() {
+    let front = Uuid::new_v4();
+    let back = Uuid::new_v4();
+    let mut front_window = window(front, "front");
+    front_window.app_key = "beta".to_string();
+    let mut back_window = window(back, "back");
+    back_window.app_key = "beta".to_string();
+    let grouped = CardSnapshot {
+      app_keys: vec!["beta".to_string()],
+      stage_app_keys: vec!["alpha".to_string(), "beta".to_string()],
+      windows: vec![front_window, back_window],
+    };
+
+    let mut presenter = Presenter::new(config(), geometry());
+    presenter.apply_snapshot(strip(vec![grouped]));
+    settle(&mut presenter);
+
+    // The single card is centered: slot rect (24, 450, 176 x 154).
+    assert_eq!(
+      press_move_release(&mut presenter, 112, 527, 500, 0),
+      Some(StageIntent::AddToStage {
+        app_keys: vec!["alpha".to_string(), "beta".to_string()],
+        window_ids: vec![front, back],
+      })
+    );
   }
 
   /// While dragging, the cursor leaving the window is ignored and wheel
@@ -2513,21 +2681,34 @@ mod tests {
     );
   }
 
-  /// A right-docked strip drags correctly too: the card follows the
-  /// mirrored cursor and the drop on another card groups them.
+  /// A right-docked strip drags into the stage on its left: the
+  /// strip-local cursor turns negative, the stage outline covers the
+  /// negative-x stage, the dragged card is drawn under the cursor beyond
+  /// the strip's width, and releasing there adds the card to the stage.
   ///
-  /// Worked example (235 px strip): card 0's hit rect spans x 35..211.
-  /// Pressing at strip x 123 (local 112) and moving to strip x 113
-  /// (local 122) drags the card 10 px towards the screen edge: its front
-  /// rect mirrors from local (34, 53) to (25, 53).
+  /// Worked example (235 px strip on a 1920 px working area, card 0's
+  /// front rect mirrored to (35, 53, 176 x 112)): pressing at strip x 123
+  /// (left-docked local 112) and moving to strip x 113 (local 122) drags
+  /// the card 10 px towards the screen edge: its front rect is (25, 53).
+  /// Moving on to strip x -600 (local 235 + 600 = 835) translates the card
+  /// by -(835 - 88 - 24) = -723: (35 - 723, 53) = (-688, 53). The stage is
+  /// the 1685 px left of the strip, in strip-local coordinates
+  /// (-1685, 0, 1685 x 1030), inset by half the 2 px outline: (-1684, 1,
+  /// 1683 x 1028).
   #[test]
-  fn right_docked_strip_drags_with_mirrored_coordinates() {
+  fn right_docked_strip_drags_into_the_stage_with_negative_x() {
     let config = StageManagerConfig {
       side: StripSide::Right,
       ..config()
     };
+    let geometry = StripGeometry {
+      width: 235,
+      height: 1030,
+      scale_factor: 1.0,
+      working_area: Rect::from_xy(-1685, 0, 1920, 1030),
+    };
     let (cards, ids) = cards_with_titles(6);
-    let mut presenter = Presenter::new(config, geometry());
+    let mut presenter = Presenter::new(config, geometry);
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
 
@@ -2538,18 +2719,34 @@ mod tests {
     assert!(presenter.is_dragging());
 
     let frame = presenter.frame(0.0);
-    let dragged = layer(&frame, ids[0]);
-    assert_eq!(dragged.rect, Rect::from_xy(25, 53, 176, 112));
-    assert_eq!(dragged.tilt_deg, 0.0);
+    assert_eq!(card_rect(&frame, ids[0]), Rect::from_xy(25, 53, 176, 112));
+    assert_eq!(tilt_scale(&frame, ids[0]).0, 0.0);
+    assert!(
+      !stage_highlighted(&frame),
+      "strip x 113 is still inside the strip"
+    );
 
-    presenter.on_cursor_move(123, 278);
+    presenter.on_cursor_move(-600, 112);
+    let frame = presenter.frame(0.0);
+
+    assert_eq!(
+      card_rect(&frame, ids[0]),
+      Rect::from_xy(-688, 53, 176, 112)
+    );
+    assert!(stage_highlighted(&frame));
+    assert_eq!(
+      stage_highlight_rect(&frame),
+      Rect::from_xy(-1684, 1, 1683, 1028)
+    );
+
     assert_eq!(
       presenter.on_button_up(),
-      Some(StageIntent::GroupCards {
-        source: vec!["app-1".to_string()],
-        target: vec!["app-2".to_string()],
+      Some(StageIntent::AddToStage {
+        app_keys: vec!["app-1".to_string()],
+        window_ids: vec![ids[0]],
       })
     );
+    assert!(!stage_highlighted(&presenter.frame(0.0)));
   }
 
   /// A hidden strip produces an empty, non-animating frame.
@@ -2769,6 +2966,7 @@ mod tests {
       width: 235,
       height: 1230,
       scale_factor: 1.0,
+      working_area: Rect::from_xy(0, 0, 1920, 1230),
     });
     let sliding = presenter.frame(0.05);
 

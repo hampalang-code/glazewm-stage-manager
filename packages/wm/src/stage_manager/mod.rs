@@ -478,16 +478,10 @@ mod visuals {
   /// Scale of a card while dragged (upright, like a hovered card).
   pub const DRAG_SCALE: f32 = 1.08;
 
-  /// Width of the light-blue surface visible around a drag's drop target
-  /// card, in logical pixels at the default `card_width`.
-  pub const DROP_TARGET_RIM: f32 = 2.0;
-
-  /// Scale of the highlight drawn behind a drag's drop target card: the
-  /// front layer is enlarged by the highlight rim on both sides.
-  // LINT: The card width is a small constant.
-  #[allow(clippy::cast_precision_loss)]
-  pub const DROP_TARGET_SCALE: f32 =
-    1.0 + 2.0 * DROP_TARGET_RIM / CARD_WIDTH as f32;
+  /// Width of the light-blue outline drawn around the stage while a
+  /// dragged card's cursor is over it, in logical pixels at the default
+  /// `card_width`.
+  pub const STAGE_HIGHLIGHT_WIDTH: f32 = 2.0;
 
   /// Additional margin kept between the enlarged (hovered) card and
   /// tiled windows.

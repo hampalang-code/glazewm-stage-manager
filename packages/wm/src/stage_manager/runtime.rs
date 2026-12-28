@@ -680,10 +680,6 @@ struct StripState {
   /// size; `None` until a card needs it.
   placeholder_card: Option<CardSurface>,
 
-  /// Cached light-blue surface of the drop target highlight, for the
-  /// current still size; `None` until a drag highlights a card.
-  drop_highlight: Option<CardSurface>,
-
   /// Icon pictures per window, for app icon overlays and placeholder
   /// fronts; `None` when the icon could not be resolved (not retried).
   icons: HashMap<Uuid, Option<PictureBitmap>>,
@@ -709,6 +705,11 @@ struct StripState {
 
   /// Size of still pictures, in physical pixels.
   still_size: (u32, u32),
+
+  /// Whether the overlay window and canvas currently cover the monitor's
+  /// whole working area (while a card is dragged) instead of the strip
+  /// rect.
+  enlarged: bool,
 
   /// Whether the WM is paused.
   paused: bool,
@@ -746,7 +747,6 @@ impl StripState {
       captures: HashMap::new(),
       stills: HashMap::new(),
       placeholder_card: None,
-      drop_highlight: None,
       icons: HashMap::new(),
       backoff: HashMap::new(),
       surface,
@@ -755,6 +755,7 @@ impl StripState {
       strip: strip.clone(),
       waker,
       still_size,
+      enlarged: false,
       paused: false,
       render: RenderState {
         dirty: false,
@@ -786,6 +787,7 @@ impl StripState {
 
     self.drain_input(intent_tx);
     self.poll_drag(intent_tx);
+    self.sync_drag_window()?;
     self.poll_frames()?;
     self.reconcile_captures()?;
     self.render_frame()?;
@@ -807,6 +809,13 @@ impl StripState {
         StripCommand::Snapshot(strip) => self.apply_snapshot(strip)?,
         StripCommand::SetPaused(paused) => {
           self.paused = paused;
+
+          if paused {
+            // A hidden strip cannot be dragged; end the drag so the
+            // overlay window shrinks back to the strip rect.
+            self.presenter.cancel_drag();
+          }
+
           self.render.dirty = true;
         }
         StripCommand::Wheel {
@@ -875,34 +884,99 @@ impl StripState {
       u32::try_from(geometry.height)?,
     )?;
     self.presenter.set_geometry(geometry);
+    self.enlarged = false;
+    self.render.dirty = true;
+
+    Ok(())
+  }
+
+  /// Origin of the strip rect minus the origin of the overlay window's
+  /// current rect, in physical pixels: the offset subtracted from a
+  /// window-local point to get a strip-local one.
+  ///
+  /// It is `(0, 0)` while the window covers the strip rect, and the
+  /// strip's distance from the working area's top-left corner while the
+  /// window is enlarged to the working area (non-zero for right-docked
+  /// strips only).
+  fn strip_offset(&self) -> (i32, i32) {
+    let strip = window_rect(&self.config, &self.strip);
+    let origin = if self.enlarged {
+      &self.strip.working_area
+    } else {
+      &strip
+    };
+
+    (strip.x() - origin.x(), strip.y() - origin.y())
+  }
+
+  /// Matches the overlay window and canvas to the drag state: while a
+  /// card is dragged they cover the monitor's whole working area, so the
+  /// card can follow the cursor anywhere on it; otherwise they cover the
+  /// strip rect.
+  ///
+  /// The presenter's coordinates stay strip-local: the frame is drawn
+  /// translated by [`StripState::strip_offset`], and window-local input
+  /// and polled cursor positions are converted to strip-local by
+  /// subtracting it.
+  fn sync_drag_window(&mut self) -> Result<(), Error> {
+    let enlarged = self.presenter.is_dragging();
+
+    if enlarged == self.enlarged {
+      return Ok(());
+    }
+
+    let rect = if enlarged {
+      self.strip.working_area.clone()
+    } else {
+      window_rect(&self.config, &self.strip)
+    };
+
+    self.surface.window.set_window_rect(
+      rect.x(),
+      rect.y(),
+      rect.width(),
+      rect.height(),
+    )?;
+    self.surface.canvas.resize(
+      u32::try_from(rect.width())?,
+      u32::try_from(rect.height())?,
+    )?;
+    self.enlarged = enlarged;
+    self.render.dirty = true;
 
     Ok(())
   }
 
   /// Applies buffered overlay input to the presenter and reports the
   /// resulting intent, if any.
+  ///
+  /// Input coordinates are window-local; they are converted to strip-local
+  /// coordinates by subtracting the window's offset from the strip rect
+  /// (zero unless the window is enlarged to the working area).
   fn drain_input(&mut self, intent_tx: &UnboundedSender<StageIntent>) {
+    let (offset_x, offset_y) = self.strip_offset();
+
     for input in self.surface.window.take_input() {
       match input {
         StripInput::CursorMove { x, y } => {
-          self.presenter.on_cursor_move(x, y);
+          self.presenter.on_cursor_move(x - offset_x, y - offset_y);
         }
         StripInput::CursorLeave => {
           self.presenter.on_cursor_leave();
         }
         StripInput::LeftButtonDown { x, y } => {
-          self.presenter.on_cursor_move(x, y);
+          self.presenter.on_cursor_move(x - offset_x, y - offset_y);
           self.presenter.on_button_down();
         }
         StripInput::LeftButtonUp { x, y } => {
-          self.presenter.on_cursor_move(x, y);
+          self.presenter.on_cursor_move(x - offset_x, y - offset_y);
 
           if let Some(intent) = self.presenter.on_button_up() {
             self.send_intent(intent, intent_tx);
           }
         }
         StripInput::RightButtonUp { x, y } => {
-          self.show_context_menu(x, y, intent_tx);
+          self.show_context_menu(x, y, (offset_x, offset_y), intent_tx);
         }
       }
 
@@ -939,10 +1013,12 @@ impl StripState {
     &mut self,
     x: i32,
     y: i32,
+    offset: (i32, i32),
     intent_tx: &UnboundedSender<StageIntent>,
   ) {
-    let Some((app_keys, window_ids)) =
-      self.presenter.context_menu_target(x, y)
+    let Some((app_keys, window_ids)) = self
+      .presenter
+      .context_menu_target(x - offset.0, y - offset.1)
     else {
       return;
     };
@@ -976,24 +1052,27 @@ impl StripState {
 
   /// Follows the cursor while a card is dragged.
   ///
-  /// The overlay window never activates, so it receives no mouse input
-  /// once the cursor leaves it; the cursor position and the left button
-  /// state are polled instead. A release ends the drag and reports the
-  /// drop; a release that happened inside the window was already
-  /// delivered as input and ended the drag there, so the poll finds no
-  /// drag and does nothing.
+  /// The cursor position and the left button state are polled, so the
+  /// drag works wherever the cursor goes: the overlay window covers the
+  /// working area during a drag, so a release inside the working area
+  /// usually arrives as `LeftButtonUp` input first and ends the drag
+  /// there, while a release outside the window (the taskbar or another
+  /// monitor) only ends the drag here. Either way the presenter's
+  /// `on_button_up` yields the intent at most once. A polled release that
+  /// happens inside the window was already delivered as input, so the
+  /// drag is gone and the poll does nothing.
   fn poll_drag(&mut self, intent_tx: &UnboundedSender<StageIntent>) {
     if !self.presenter.is_dragging() {
       return;
     }
 
-    let origin = window_rect(&self.config, &self.strip);
+    let (offset_x, offset_y) = self.strip_offset();
 
     match cursor_position() {
       Ok(cursor) => {
         self
           .presenter
-          .on_cursor_move(cursor.x - origin.x(), cursor.y - origin.y());
+          .on_cursor_move(cursor.x - offset_x, cursor.y - offset_y);
       }
       Err(err) => debug!(
         "Stage strip for monitor {}: cursor position unavailable: {err}",
@@ -1144,37 +1223,6 @@ impl StripState {
     )?;
 
     self.placeholder_card = Some(CardSurface {
-      size: self.still_size,
-      picture,
-    });
-
-    Ok(())
-  }
-
-  /// Creates the cached drop target highlight surface for the current
-  /// still size, unless a surface of that size is already cached.
-  ///
-  /// Like the placeholder surface, it is created outside any open frame
-  /// and drawn like a card layer.
-  fn ensure_drop_highlight(&mut self) -> Result<(), Error> {
-    let is_current = self
-      .drop_highlight
-      .as_ref()
-      .is_some_and(|surface| surface.size == self.still_size);
-
-    if is_current {
-      return Ok(());
-    }
-
-    let unit = design_unit(&self.config, self.strip.scale_factor);
-    let picture = self.surface.canvas.create_card_surface(
-      self.still_size.0,
-      self.still_size.1,
-      visuals::CORNER_RADIUS * unit,
-      drop_highlight_color(),
-    )?;
-
-    self.drop_highlight = Some(CardSurface {
       size: self.still_size,
       picture,
     });
@@ -1426,32 +1474,17 @@ impl StripState {
     let frame = self.presenter.frame(dt);
     self.render.animating = frame.is_animating;
 
-    // The highlight surface is created lazily, outside the open frame.
-    if frame.ops.iter().any(|op| {
-      matches!(
-        op,
-        DrawOp::Card {
-          drop_target: true,
-          ..
-        }
-      )
-    }) {
-      self.ensure_drop_highlight()?;
-    }
-
+    let (offset_x, offset_y) = self.strip_offset();
     let painter = FramePainter {
       stills: &self.stills,
       placeholder: self
         .placeholder_card
         .as_ref()
         .map(|surface| &surface.picture),
-      drop_highlight: self
-        .drop_highlight
-        .as_ref()
-        .map(|surface| &surface.picture),
       icons: &self.icons,
       is_right_docked: self.config.side == StripSide::Right,
       unit: design_unit(&self.config, self.strip.scale_factor),
+      offset: (offset_x, offset_y),
     };
 
     let mut canvas = self.surface.canvas.begin()?;
@@ -1620,7 +1653,6 @@ fn rebuild_after_device_loss(
     captures: HashMap::new(),
     stills: HashMap::new(),
     placeholder_card: None,
-    drop_highlight: None,
     icons: HashMap::new(),
     backoff: HashMap::new(),
     surface,
@@ -1629,6 +1661,8 @@ fn rebuild_after_device_loss(
     config,
     strip,
     waker,
+    // The rebuilt canvas covers the strip rect again.
+    enlarged: false,
     paused,
     render: RenderState {
       dirty: true,
@@ -1639,8 +1673,11 @@ fn rebuild_after_device_loss(
   })
 }
 
-/// Screen rect of the overlay window of a monitor's strip, docked to the
-/// configured side of the monitor's working area.
+/// Screen rect of the strip (the reserved strip at the screen edge).
+///
+/// The overlay window covers this rect, except while a card is dragged:
+/// then it is enlarged to the monitor's working area (see
+/// `StripState::sync_drag_window`).
 fn window_rect(config: &StageManagerConfig, strip: &MonitorStrip) -> Rect {
   let width = reserved_width(config, strip.scale_factor);
   let working_area = &strip.working_area;
@@ -1653,7 +1690,8 @@ fn window_rect(config: &StageManagerConfig, strip: &MonitorStrip) -> Rect {
   Rect::from_xy(x, working_area.top, width, working_area.height())
 }
 
-/// Geometry of the overlay window of a monitor's strip.
+/// Geometry of the strip: its reserved size and the monitor's working
+/// area, both in strip-local physical pixels.
 fn strip_geometry(
   config: &StageManagerConfig,
   strip: &MonitorStrip,
@@ -1664,6 +1702,12 @@ fn strip_geometry(
     width: rect.width(),
     height: rect.height(),
     scale_factor: strip.scale_factor,
+    working_area: Rect::from_xy(
+      strip.working_area.left - rect.left,
+      strip.working_area.top - rect.top,
+      strip.working_area.width(),
+      strip.working_area.height(),
+    ),
   }
 }
 
@@ -1694,10 +1738,6 @@ struct FramePainter<'a> {
   /// Cached dark surface of placeholder card layers, if one exists.
   placeholder: Option<&'a PictureBitmap>,
 
-  /// Cached light-blue surface of the drop target highlight, if one
-  /// exists.
-  drop_highlight: Option<&'a PictureBitmap>,
-
   /// Icon pictures by window ID, for placeholders.
   icons: &'a HashMap<Uuid, Option<PictureBitmap>>,
 
@@ -1708,6 +1748,12 @@ struct FramePainter<'a> {
   /// Design unit of the strip: the monitor's scale factor multiplied by
   /// the `card_width` ratio (see [`design_unit`]).
   unit: f32,
+
+  /// Translation from strip-local coordinates to overlay window
+  /// coordinates, in physical pixels: `(0, 0)` while the window covers
+  /// the strip rect, the strip's offset inside the working area while the
+  /// window is enlarged to the working area during a drag.
+  offset: (i32, i32),
 }
 
 /// Unpacked style of a `DrawOp::Card`, minus its rectangle and window ID.
@@ -1735,9 +1781,8 @@ struct CardStyle {
 impl FramePainter<'_> {
   /// Draws the ops of one frame, in order, onto a cleared canvas.
   ///
-  /// A card's layers are contiguous in `ops` and the front layer is their
-  /// last; when the first layer of a drop target card is reached, the
-  /// highlight is drawn behind the whole stack, before that layer.
+  /// Every op is in strip-local coordinates and is translated into the
+  /// overlay window by the frame's [`FramePainter::offset`].
   fn draw_frame(
     &self,
     canvas: &mut Canvas<'_>,
@@ -1745,27 +1790,7 @@ impl FramePainter<'_> {
   ) -> Result<(), Error> {
     canvas.clear();
 
-    for (index, op) in ops.iter().enumerate() {
-      let is_target_layer = matches!(
-        op,
-        DrawOp::Card {
-          drop_target: true,
-          ..
-        }
-      );
-      let was_target_layer = index > 0
-        && matches!(
-          ops[index - 1],
-          DrawOp::Card {
-            drop_target: true,
-            ..
-          }
-        );
-
-      if is_target_layer && !was_target_layer {
-        self.draw_drop_highlight(canvas, &ops[index..])?;
-      }
-
+    for op in ops {
       match op {
         DrawOp::Card {
           window_id,
@@ -1776,7 +1801,6 @@ impl FramePainter<'_> {
           has_picture,
           blur,
           is_front,
-          drop_target: _,
         } => {
           self.draw_card(
             canvas,
@@ -1802,7 +1826,7 @@ impl FramePainter<'_> {
           {
             canvas.draw_picture(
               icon,
-              &canvas_rect(rect),
+              &self.canvas_rect(rect),
               None,
               *opacity,
               None,
@@ -1819,12 +1843,34 @@ impl FramePainter<'_> {
           self.draw_label(canvas, text, rect, *opacity, *align_right)?;
         }
         DrawOp::CloseButton { rect, opacity } => {
-          draw_close_button(canvas, rect, *opacity)?;
+          draw_close_button(canvas, self.canvas_rect(rect), *opacity)?;
+        }
+        DrawOp::StageHighlight { rect } => {
+          canvas.stroke_rounded_rect(
+            &CanvasRoundedRect::new(
+              self.canvas_rect(rect),
+              visuals::CORNER_RADIUS * self.unit,
+            ),
+            visuals::STAGE_HIGHLIGHT_WIDTH * self.unit,
+            highlight_color(),
+          )?;
         }
       }
     }
 
     Ok(())
+  }
+
+  /// Converts a strip-local rectangle to a canvas rectangle, translated
+  /// into the overlay window's coordinates.
+  fn canvas_rect(&self, rect: &Rect) -> CanvasRect {
+    translate_canvas_rect(canvas_rect(rect), self.offset)
+  }
+
+  /// Scales a strip-local rectangle about its center and converts it to a
+  /// canvas rectangle, translated into the overlay window's coordinates.
+  fn scaled_rect(&self, rect: &Rect, scale: f32) -> CanvasRect {
+    translate_canvas_rect(scaled_rect(rect, scale), self.offset)
   }
 
   /// Draws one card layer: its still, or the cached dark placeholder
@@ -1852,7 +1898,7 @@ impl FramePainter<'_> {
       is_front,
     } = style;
 
-    let dest = scaled_rect(rect, scale);
+    let dest = self.scaled_rect(rect, scale);
     let pivot_x = if self.is_right_docked {
       dest.right
     } else {
@@ -1922,68 +1968,6 @@ impl FramePainter<'_> {
     Ok(())
   }
 
-  /// Draws the highlight behind a drag's drop target card, whose flagged
-  /// layers start at the front of `ops`: the cached light-blue card
-  /// surface, scaled up slightly about the front layer's center and
-  /// tilted about the card's outer edge like the layers, so a rim of the
-  /// highlight shows around the card.
-  fn draw_drop_highlight(
-    &self,
-    canvas: &mut Canvas<'_>,
-    ops: &[DrawOp],
-  ) -> Result<(), Error> {
-    let Some(highlight) = self.drop_highlight else {
-      return Ok(());
-    };
-
-    let Some((rect, tilt_deg, opacity)) = ops
-      .iter()
-      .take_while(|op| {
-        matches!(
-          op,
-          DrawOp::Card {
-            drop_target: true,
-            ..
-          }
-        )
-      })
-      .find_map(|op| match op {
-        DrawOp::Card {
-          rect,
-          tilt_deg,
-          opacity,
-          is_front: true,
-          ..
-        } => Some((rect, *tilt_deg, *opacity)),
-        _ => None,
-      })
-    else {
-      return Ok(());
-    };
-
-    let dest = scaled_rect(rect, visuals::DROP_TARGET_SCALE);
-    let pivot_x = if self.is_right_docked {
-      dest.right
-    } else {
-      dest.left
-    };
-    let transform = CanvasTransform::y_rotation(
-      tilt_deg,
-      pivot_x,
-      f32::midpoint(dest.top, dest.bottom),
-      visuals::PERSPECTIVE_DISTANCE * self.unit,
-    );
-
-    canvas.draw_picture(
-      highlight,
-      &dest,
-      Some(&transform),
-      opacity,
-      None,
-      None,
-    )
-  }
-
   /// Draws a card label.
   fn draw_label(
     &self,
@@ -2002,7 +1986,7 @@ impl FramePainter<'_> {
 
     canvas.draw_text(
       text,
-      &text_rect(canvas_rect(rect), font_size),
+      &text_rect(self.canvas_rect(rect), font_size),
       font_size,
       white(opacity),
       alignment,
@@ -2013,10 +1997,9 @@ impl FramePainter<'_> {
 /// Draws a close button: a filled circle with a centered `×`.
 fn draw_close_button(
   canvas: &mut Canvas<'_>,
-  rect: &Rect,
+  bounds: CanvasRect,
   opacity: f32,
 ) -> Result<(), Error> {
-  let bounds = canvas_rect(rect);
   let radius = bounds.width().min(bounds.height()) / 2.0;
   canvas.fill_rounded_rect(
     &CanvasRoundedRect::new(bounds, radius),
@@ -2030,6 +2013,23 @@ fn draw_close_button(
     font_size,
     white(opacity),
     CanvasTextAlign::Center,
+  )
+}
+
+/// Translates a canvas rectangle by an integer offset.
+// LINT: Pixel coordinates fit `f32` precision.
+#[allow(clippy::cast_precision_loss)]
+fn translate_canvas_rect(
+  rect: CanvasRect,
+  offset: (i32, i32),
+) -> CanvasRect {
+  let (dx, dy) = (offset.0 as f32, offset.1 as f32);
+
+  CanvasRect::new(
+    rect.left + dx,
+    rect.top + dy,
+    rect.right + dx,
+    rect.bottom + dy,
   )
 }
 
@@ -2082,8 +2082,8 @@ fn dark_surface_color() -> CanvasColor {
   CanvasColor::new(0.08, 0.08, 0.10, 0.85)
 }
 
-/// Light-blue color of the drop target highlight surface.
-fn drop_highlight_color() -> CanvasColor {
+/// Light-blue color of the stage outline (and of the stage highlight).
+fn highlight_color() -> CanvasColor {
   CanvasColor::new(0.40, 0.64, 1.0, 0.95)
 }
 
@@ -2116,12 +2116,12 @@ mod tests {
     models::{Monitor, RootContainer, TilingWindow, Workspace},
     stage_manager::{
       design_unit,
-      intent::StageIntent,
+      intent::{self, StageIntent},
       layout::{Scroll, StripLayout},
       reserved_width, scaled,
       visuals::{
         CARD_HEIGHT, CLOSE_BUTTON_INSET, CLOSE_BUTTON_SIZE,
-        STACK_STEP_RATIO,
+        STACK_STEP_RATIO, STAGE_HIGHLIGHT_WIDTH,
       },
       StageManager,
     },
@@ -2148,6 +2148,10 @@ mod tests {
 
     /// Handle of the second window (stays blue).
     hwnd_b: isize,
+
+    /// Handle of the third window (stays black; a visible window of the
+    /// placeholder card's application).
+    hwnd_c: isize,
 
     /// Physical bounds of the primary monitor.
     bounds: Rect,
@@ -2197,6 +2201,10 @@ mod tests {
     /// never live, own application).
     window_c: TilingWindow,
 
+    /// Container of the visible window of the placeholder card's
+    /// application.
+    window_d: TilingWindow,
+
     /// Screen rect of the strip.
     strip_rect: Rect,
 
@@ -2225,9 +2233,10 @@ mod tests {
     }
   }
 
-  /// Creates two small, non-activating `WinForms` windows (red and blue)
-  /// parked next to the strip, cycling the first window's color to green
-  /// while a `toggle` file exists, until a `stop` file is written.
+  /// Creates three small, non-activating `WinForms` windows (red, blue,
+  /// and black) parked next to the strip, cycling the first window's
+  /// color to green while a `toggle` file exists, until a `stop` file is
+  /// written.
   const WINDOWS_SCRIPT: &str = r#"param([string]$dir)
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -2273,15 +2282,17 @@ function New-Form($title, $color, $x, $y) {
 $fgBefore = [Native]::GetForegroundWindow()
 $a = New-Form 'stage-smoke-A' ([System.Drawing.Color]::Red) 260 120
 $b = New-Form 'stage-smoke-B' ([System.Drawing.Color]::Blue) 260 300
+$c = New-Form 'stage-smoke-C' ([System.Drawing.Color]::Black) 260 480
 [System.Windows.Forms.Application]::DoEvents()
 $a.SetNoActivate($false)
 $b.SetNoActivate($false)
+$c.SetNoActivate($false)
 [System.Windows.Forms.Application]::DoEvents()
 $fgAfter = [Native]::GetForegroundWindow()
 $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 $dpi = [Native]::GetDpiForWindow($a.Handle)
-"HWND_A=$($a.Handle) HWND_B=$($b.Handle) WA=$($wa.X),$($wa.Y),$($wa.Width),$($wa.Height) BOUNDS=$($bounds.X),$($bounds.Y),$($bounds.Width),$($bounds.Height) DPI=$dpi FG=$fgAfter FG_SAME=$($fgBefore -eq $fgAfter) FG_OURS=$($fgAfter.ToInt64() -eq $a.Handle.ToInt64() -or $fgAfter.ToInt64() -eq $b.Handle.ToInt64())" | Out-File -Encoding ascii "$dir\windows.txt"
+"HWND_A=$($a.Handle) HWND_B=$($b.Handle) HWND_C=$($c.Handle) WA=$($wa.X),$($wa.Y),$($wa.Width),$($wa.Height) BOUNDS=$($bounds.X),$($bounds.Y),$($bounds.Width),$($bounds.Height) DPI=$dpi FG=$fgAfter FG_SAME=$($fgBefore -eq $fgAfter) FG_OURS=$($fgAfter.ToInt64() -eq $a.Handle.ToInt64() -or $fgAfter.ToInt64() -eq $b.Handle.ToInt64() -or $fgAfter.ToInt64() -eq $c.Handle.ToInt64())" | Out-File -Encoding ascii "$dir\windows.txt"
 while (-not (Test-Path "$dir\stop")) {
   if (Test-Path "$dir\toggle") { $a.BackColor = [System.Drawing.Color]::Lime } else { $a.BackColor = [System.Drawing.Color]::Red }
   [System.Windows.Forms.Application]::DoEvents()
@@ -2289,11 +2300,12 @@ while (-not (Test-Path "$dir\stop")) {
 }
 $a.Close()
 $b.Close()
+$c.Close()
 "#;
 
   /// Waits up to a timeout for the strip window (class
   /// `GlazeWMStageStrip`) of the given process to be visible, hidden, or
-  /// gone, and reports its state along with the current foreground
+  /// gone, and reports its state, its rect, and the current foreground
   /// window.
   const PROBE_SCRIPT: &str = r#"param([int]$targetPid, [int]$timeoutSec, [int]$wantVisible)
 $src = @"
@@ -2302,15 +2314,22 @@ using System.Text;
 using System.Runtime.InteropServices;
 public static class Probe {
   public delegate bool EnumProc(IntPtr hwnd, IntPtr lparam);
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lparam);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd, StringBuilder sb, int n);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   public static uint ForegroundPid() {
     uint pid;
     GetWindowThreadProcessId(GetForegroundWindow(), out pid);
     return pid;
+  }
+  public static string RectStr(IntPtr hwnd) {
+    RECT r;
+    GetWindowRect(hwnd, out r);
+    return r.Left + "," + r.Top + "," + (r.Right - r.Left) + "," + (r.Bottom - r.Top);
   }
   public static IntPtr Find(uint pid) {
     IntPtr found = IntPtr.Zero;
@@ -2333,7 +2352,7 @@ while ($sw.Elapsed.TotalSeconds -lt $timeoutSec) {
   if ($h -ne [IntPtr]::Zero) {
     $visible = [Probe]::IsWindowVisible($h)
     if (($wantVisible -eq 1 -and $visible) -or ($wantVisible -eq 0 -and -not $visible)) {
-      "OK HWND=$h VISIBLE=$visible FG=$([Probe]::GetForegroundWindow()) FG_OURS=$([Probe]::ForegroundPid() -eq [uint32]$targetPid)"
+      "OK HWND=$h VISIBLE=$visible RECT=$([Probe]::RectStr($h)) FG=$([Probe]::GetForegroundWindow()) FG_OURS=$([Probe]::ForegroundPid() -eq [uint32]$targetPid)"
       exit 0
     }
   }
@@ -2341,7 +2360,7 @@ while ($sw.Elapsed.TotalSeconds -lt $timeoutSec) {
   Start-Sleep -Milliseconds 50
 }
 $h = [Probe]::Find([uint32]$targetPid)
-if ($h -eq [IntPtr]::Zero) { "TIMEOUT HWND=0 FG=$([Probe]::GetForegroundWindow())" } else { "TIMEOUT HWND=$h VISIBLE=$([Probe]::IsWindowVisible($h)) FG=$([Probe]::GetForegroundWindow())" }
+if ($h -eq [IntPtr]::Zero) { "TIMEOUT HWND=0 FG=$([Probe]::GetForegroundWindow())" } else { "TIMEOUT HWND=$h VISIBLE=$([Probe]::IsWindowVisible($h)) RECT=$([Probe]::RectStr($h)) FG=$([Probe]::GetForegroundWindow())" }
 "#;
 
   /// Saves a screenshot of a screen region (physical pixels) as PNG.
@@ -2431,6 +2450,47 @@ for ($i = 1; $i -le 10; $i++) {
   Start-Sleep -Milliseconds 60
 }
 Start-Sleep -Milliseconds 250
+[Input]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+Start-Sleep -Milliseconds 150
+[void][Input]::SetCursorPos($orig.X, $orig.Y)
+"OK"
+"#;
+
+  /// Presses the left button at one point, moves the cursor in ten steps
+  /// to another point, and holds the button there until a `release` file
+  /// appears in `dir` (at most 15 s); writes a `drag_ready` file once the
+  /// cursor arrived. Releases the button and restores the cursor
+  /// afterwards.
+  const DRAG_HOLD_SCRIPT: &str = r#"param([int]$x1, [int]$y1, [int]$x2, [int]$y2, [string]$dir)
+$src = @"
+using System;
+using System.Runtime.InteropServices;
+public static class Input {
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+  [DllImport("user32.dll")] public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr ctx);
+}
+"@
+Add-Type -TypeDefinition $src
+[void][Input]::SetProcessDpiAwarenessContext([IntPtr](-4))
+$orig = New-Object Input+POINT
+[void][Input]::GetCursorPos([ref]$orig)
+[void][Input]::SetCursorPos($x1, $y1)
+Start-Sleep -Milliseconds 250
+[Input]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+Start-Sleep -Milliseconds 100
+for ($i = 1; $i -le 10; $i++) {
+  $x = [int]($x1 + ($x2 - $x1) * $i / 10)
+  $y = [int]($y1 + ($y2 - $y1) * $i / 10)
+  [void][Input]::SetCursorPos($x, $y)
+  Start-Sleep -Milliseconds 60
+}
+Start-Sleep -Milliseconds 200
+Set-Content -Path "$dir\drag_ready" -Value "ready"
+$sw = [Diagnostics.Stopwatch]::StartNew()
+while (-not (Test-Path "$dir\release") -and $sw.Elapsed.TotalSeconds -lt 15) { Start-Sleep -Milliseconds 25 }
 [Input]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
 Start-Sleep -Milliseconds 150
 [void][Input]::SetCursorPos($orig.X, $orig.Y)
@@ -2547,6 +2607,7 @@ $fgAfter = [Menu]::GetForegroundWindow()
       ("shot.ps1", SHOT_SCRIPT),
       ("click.ps1", CLICK_SCRIPT),
       ("drag.ps1", DRAG_SCRIPT),
+      ("drag_hold.ps1", DRAG_HOLD_SCRIPT),
       ("menu.ps1", MENU_SCRIPT),
     ] {
       fs::write(dir.join(name), script).unwrap();
@@ -2654,6 +2715,7 @@ $fgAfter = [Menu]::GetForegroundWindow()
       let windows = TestWindows {
         hwnd_a: hwnd("HWND_A"),
         hwnd_b: hwnd("HWND_B"),
+        hwnd_c: hwnd("HWND_C"),
         bounds: parse_rect(value_of(&report, "BOUNDS")),
         working_area: parse_rect(value_of(&report, "WA")),
         scale_factor: value_of(&report, "DPI").parse::<f32>().unwrap()
@@ -2712,6 +2774,97 @@ $fgAfter = [Menu]::GetForegroundWindow()
     );
 
     output
+  }
+
+  /// Current screen rect of the visible strip window, as reported by the
+  /// probe.
+  fn probe_rect(dir: &Path) -> Rect {
+    let output = probe(dir, Some(true));
+    parse_rect(value_of(&output, "RECT"))
+  }
+
+  /// A drag whose helper process keeps the left button down until
+  /// [`HeldDrag::release`], so the test can inspect the screen while the
+  /// card is being dragged.
+  struct HeldDrag {
+    /// The helper process, until it exited or was killed.
+    child: Option<Child>,
+
+    /// Scratch directory holding the helper's trigger files.
+    dir: PathBuf,
+  }
+
+  impl HeldDrag {
+    /// Starts the helper and waits until the cursor reached `to` with the
+    /// button still down.
+    fn start(dir: &Path, from: &Point, to: &Point) -> Self {
+      let _ = fs::remove_file(dir.join("release"));
+      let _ = fs::remove_file(dir.join("drag_ready"));
+
+      let child = Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(dir.join("drag_hold.ps1"))
+        .args([
+          from.x.to_string(),
+          from.y.to_string(),
+          to.x.to_string(),
+          to.y.to_string(),
+          dir.to_string_lossy().to_string(),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+      let held = Self {
+        child: Some(child),
+        dir: dir.to_path_buf(),
+      };
+
+      wait_until("the held drag to reach its destination", || {
+        dir.join("drag_ready").exists()
+      });
+
+      held
+    }
+
+    /// Releases the button and waits for the helper to exit.
+    fn release(mut self) {
+      let _ = fs::write(self.dir.join("release"), b"");
+
+      let Some(mut child) = self.child.take() else {
+        return;
+      };
+
+      wait_until("the held drag helper to exit", || {
+        child.try_wait().unwrap().is_some()
+      });
+    }
+  }
+
+  impl Drop for HeldDrag {
+    fn drop(&mut self) {
+      // End the drag first so a panicking assertion never leaves the left
+      // mouse button down; only kill a helper that does not react.
+      let _ = fs::write(self.dir.join("release"), b"");
+
+      if let Some(mut child) = self.child.take() {
+        let deadline = Instant::now() + Duration::from_secs(3);
+
+        while Instant::now() < deadline {
+          if child.try_wait().unwrap().is_some() {
+            return;
+          }
+
+          thread::sleep(Duration::from_millis(25));
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+      }
+    }
   }
 
   /// Takes a screenshot of a physical screen region.
@@ -2992,22 +3145,25 @@ $fgAfter = [Menu]::GetForegroundWindow()
   }
 
   /// Builds the mock tree: a monitor with a displayed workspace holding
-  /// the two test windows as live windows. Both test windows are
-  /// PowerShell processes, so they share the process name `powershell`
-  /// and later group into one app card.
+  /// the two test windows as live windows of the PowerShell application,
+  /// a third window that starts minimized and is never live (its own
+  /// application, so it is a card of its own that always draws a
+  /// placeholder), and a fourth, visible window of that same
+  /// placeholder application (so adding the PowerShell card to the stage
+  /// has a visible application to group it with).
   ///
-  /// A third window starts minimized and is never live: it has its own
-  /// process name, so it is a card of its own, and since no capture
-  /// session ever runs for it, its card always draws a placeholder. It
-  /// reuses window B's native handle, so its centered app icon resolves to
-  /// a real icon (handles are only read for icons of card windows).
+  /// The third window reuses window B's native handle, so its centered
+  /// app icon resolves to a real icon (handles are only read for icons of
+  /// card windows).
   fn tree(
     windows: &TestWindows,
     window_a: &NativeWindow,
     window_b: &NativeWindow,
+    window_c: &NativeWindow,
   ) -> (
     RootContainer,
     Workspace,
+    TilingWindow,
     TilingWindow,
     TilingWindow,
     TilingWindow,
@@ -3028,6 +3184,11 @@ $fgAfter = [Menu]::GetForegroundWindow()
       .native(window_b.clone())
       .call();
     container_c.set_state(WindowState::Minimized);
+    let container_d = TilingWindow::mock()
+      .title("smoke-d".to_string())
+      .process_name("placeholder-app".to_string())
+      .native(window_c.clone())
+      .call();
 
     let displayed = Workspace::mock()
       .name("1".to_string())
@@ -3035,6 +3196,7 @@ $fgAfter = [Menu]::GetForegroundWindow()
         container_a.clone().into(),
         container_b.clone().into(),
         container_c.clone().into(),
+        container_d.clone().into(),
       ])
       .call();
 
@@ -3050,7 +3212,14 @@ $fgAfter = [Menu]::GetForegroundWindow()
     attach_container(&monitor.clone().into(), &root.clone().into(), None)
       .unwrap();
 
-    (root, displayed, container_a, container_b, container_c)
+    (
+      root,
+      displayed,
+      container_a,
+      container_b,
+      container_c,
+      container_d,
+    )
   }
 
   /// Physical height of a card and of a slot box, in pixels, at the given
@@ -3064,17 +3233,18 @@ $fgAfter = [Menu]::GetForegroundWindow()
     (card_height, slot_box)
   }
 
-  /// Starts the helper, builds the mock tree with both test windows as
-  /// live windows of the displayed workspace plus the placeholder window
-  /// (minimized from the start), and starts the strips; verifies the
-  /// reservation and that the strip window appeared without taking the
-  /// foreground.
+  /// Starts the helper, builds the mock tree (the two PowerShell test
+  /// windows, the placeholder window minimized from the start, and the
+  /// visible window of the placeholder's application), and starts the
+  /// strips; verifies the reservation and that the strip window appeared
+  /// without taking the foreground.
   fn start_fixture() -> Fixture {
     let dir = prepare_dir();
     let (helper, windows) = WindowHelper::spawn(&dir);
 
     let window_a = NativeWindow::from_handle(windows.hwnd_a);
     let window_b = NativeWindow::from_handle(windows.hwnd_b);
+    let window_c = NativeWindow::from_handle(windows.hwnd_c);
 
     let stage_config = StageManagerConfig {
       enabled: true,
@@ -3085,8 +3255,14 @@ $fgAfter = [Menu]::GetForegroundWindow()
       ..ParsedConfig::default()
     };
 
-    let (root, displayed, container_a, container_b, container_c) =
-      tree(&windows, &window_a, &window_b);
+    let (
+      root,
+      displayed,
+      container_a,
+      container_b,
+      container_c,
+      container_d,
+    ) = tree(&windows, &window_a, &window_b, &window_c);
     let working_area = windows.working_area.clone();
     let strip_width = reserved_width(&stage_config, windows.scale_factor);
 
@@ -3158,6 +3334,7 @@ $fgAfter = [Menu]::GetForegroundWindow()
       window_a: container_a,
       window_b: container_b,
       window_c: container_c,
+      window_d: container_d,
       strip_rect: Rect::from_xy(
         working_area.left,
         working_area.top,
@@ -3377,34 +3554,138 @@ $fgAfter = [Menu]::GetForegroundWindow()
     );
   }
 
-  /// Verifies that dragging the PowerShell card onto the placeholder card
-  /// emits `GroupCards`, and that applying the group (as the WM thread
-  /// does) shows one card on the strip whose front layer is still window
-  /// A's lime still, now on the centered one-card page.
-  fn verify_drag_to_group(fixture: &mut Fixture) {
+  /// Verifies drag to stage: a drag released inside the strip emits
+  /// nothing and leaves the overlay window at the strip rect; a drag
+  /// released outside the working area (on the taskbar, so only the cursor
+  /// poll sees the release) emits nothing either; while a card is dragged
+  /// out of the strip the overlay window covers the whole working area and
+  /// the stage outline is drawn at the stage's inner edge, and the release
+  /// emits `AddToStage` with the card's applications and all of its
+  /// windows, after which the window shrinks back to the strip.
+  fn verify_drag_to_stage(fixture: &mut Fixture) {
     let dir = fixture.helper.dir.clone();
+    let working_area = fixture.windows.working_area.clone();
+    let bounds = fixture.windows.bounds.clone();
+    let scale = fixture.windows.scale_factor;
+    let strip_rect = fixture.strip_rect.clone();
+    let body = card_body_point(fixture, &fixture.card_rect);
 
-    let from = card_body_point(fixture, &fixture.card_rect);
-    let to = card_body_point(fixture, &fixture.placeholder_card_rect);
-    drag(&dir, &from, &to);
+    // The placeholder application has a visible window next to the two
+    // minimized PowerShell windows.
+    assert_eq!(fixture.window_d.state(), WindowState::Tiling);
+
+    // A drag released inside the strip (the empty area above the page) is
+    // cancelled.
+    let inside = Point {
+      x: working_area.left + strip_rect.width() / 2,
+      y: working_area.top + 8,
+    };
+    drag(&dir, &body, &inside);
+    thread::sleep(Duration::from_millis(400));
+    assert!(
+      fixture.intent_rx.try_recv().is_err(),
+      "a drag released inside the strip must emit no intent"
+    );
+    assert_eq!(
+      probe_rect(&dir),
+      strip_rect,
+      "the strip window must keep the strip rect"
+    );
+
+    // A drag released on the taskbar below the working area is outside the
+    // enlarged window, so only the cursor poll sees the release: also
+    // cancelled. Skipped when no taskbar lies below the working area.
+    if bounds.bottom > working_area.bottom {
+      let taskbar = Point {
+        x: working_area.left + working_area.width() / 2,
+        y: working_area.bottom + (bounds.bottom - working_area.bottom) / 2,
+      };
+      drag(&dir, &body, &taskbar);
+      thread::sleep(Duration::from_millis(400));
+      assert!(
+        fixture.intent_rx.try_recv().is_err(),
+        "a drag released on the taskbar must emit no intent"
+      );
+      assert_eq!(probe_rect(&dir), strip_rect);
+    }
+
+    // Drag the PowerShell card out of the strip and hold it over the
+    // stage.
+    let stage_point = Point {
+      x: working_area.left + working_area.width() / 2,
+      y: body.y,
+    };
+    let held = HeldDrag::start(&dir, &body, &stage_point);
+
+    let rect_during = probe_rect(&dir);
+    println!("strip window during drag: {rect_during:?}");
+    assert_eq!(
+      rect_during, working_area,
+      "the overlay window must cover the working area while a card is \
+       dragged"
+    );
+
+    // The stage outline runs along the stage's inner edge: the strip ends
+    // at the working area's left plus the strip width, and the outline
+    // covers its 2 px there.
+    let stroke =
+      scaled(STAGE_HIGHLIGHT_WIDTH, design_unit(&fixture.config, scale));
+    let sample = Rect::from_xy(
+      working_area.left + strip_rect.width(),
+      working_area.top + working_area.height() / 2 - 20,
+      stroke,
+      40,
+    );
+    let shot = screenshot(&dir, &sample);
+    let highlight = highlight_fraction(&shot);
+    println!("stage outline fraction: {highlight:.2}");
+    assert!(
+      highlight > 0.6,
+      "the stage outline should be drawn at the stage's inner edge, got \
+       {highlight:.2}"
+    );
+
+    held.release();
 
     let intent = recv_intent(&mut fixture.intent_rx);
-    println!("intent after drag: {intent:?}");
-    let expected = StageIntent::GroupCards {
-      source: vec!["powershell".to_string()],
-      target: vec!["placeholder-app".to_string()],
+    println!("intent after drag to stage: {intent:?}");
+    let expected = StageIntent::AddToStage {
+      app_keys: vec!["powershell".to_string()],
+      window_ids: vec![fixture.window_a.id(), fixture.window_b.id()],
     };
     assert_eq!(intent, expected);
+    assert!(fixture.intent_rx.try_recv().is_err(), "one intent per drag");
 
-    // Nothing else was reported for the same drag.
-    assert!(fixture.intent_rx.try_recv().is_err());
+    let rect_after = probe_rect(&dir);
+    println!("strip window after drop: {rect_after:?}");
+    assert_eq!(
+      rect_after, strip_rect,
+      "the strip window must shrink back to the strip rect after the drop"
+    );
+  }
 
-    // Apply the group like `apply_intent` does on the WM thread.
-    let StageIntent::GroupCards { source, target } = expected else {
-      unreachable!("checked above");
-    };
+  /// Verifies the effect of an `AddToStage` intent applied like
+  /// `apply_intent` does on the WM thread: the PowerShell card is grouped
+  /// with the visible placeholder application and its windows are
+  /// restored; minimizing a PowerShell window again merges it with the
+  /// placeholder window into one group card on the one-card page, and
+  /// clicking that card switches to the whole group.
+  fn verify_add_to_stage_keeps_the_group(fixture: &mut Fixture) {
+    let dir = fixture.helper.dir.clone();
+    let window_ids = vec![fixture.window_a.id(), fixture.window_b.id()];
 
-    fixture.stage_manager.group(&source, &target);
+    // The visible application of the card's workspace is the placeholder
+    // application; group with it, then restore the card's windows.
+    let visible_apps =
+      intent::stage_group_keys(&fixture.root, &window_ids);
+    println!("applications grouped with the card: {visible_apps:?}");
+    assert_eq!(visible_apps, vec!["placeholder-app".to_string()]);
+
+    fixture
+      .stage_manager
+      .group(&["powershell".to_string()], &visible_apps);
+    fixture.window_a.set_state(WindowState::Tiling);
+    fixture.window_b.set_state(WindowState::Tiling);
     fixture.sync();
     assert_eq!(
       fixture.stage_manager.groups().groups(),
@@ -3414,35 +3695,71 @@ $fgAfter = [Menu]::GetForegroundWindow()
       ]]
     );
 
-    thread::sleep(Duration::from_millis(1200));
+    // Minimizing the PowerShell window again puts it on one group card
+    // with the placeholder window (the only card, on the centered
+    // one-card page); clicking it switches to the whole group: the group
+    // survived being added to the stage.
+    fixture.window_a.set_state(WindowState::Minimized);
+    fixture
+      .stage_manager
+      .record_minimized(fixture.window_a.id());
+    fixture.sync();
+    thread::sleep(Duration::from_millis(800));
 
-    let shot = screenshot(&dir, &fixture.strip_rect);
-    let green =
-      color_fraction(&shot, &fixture.group_card_rect, Color::Green);
-    println!("grouped card front color: green={green:.2}");
-    assert!(
-      green > 0.5,
-      "the grouped card should show window A's lime still on the \
-       one-card page"
+    let body = card_body_point(fixture, &fixture.group_card_rect);
+    assert!(click(&dir, &body));
+    let intent = recv_intent(&mut fixture.intent_rx);
+    println!("intent after grouped card click: {intent:?}");
+    let (grouped_apps, grouped_windows) = grouped_card(fixture);
+    assert_eq!(
+      intent,
+      StageIntent::SwitchToCard {
+        app_keys: grouped_apps,
+        window_ids: grouped_windows,
+      }
     );
+    assert_eq!(
+      fixture.stage_manager.groups().groups(),
+      &[vec![
+        "placeholder-app".to_string(),
+        "powershell".to_string()
+      ]],
+      "the switch keeps the group"
+    );
+  }
 
-    // The old two-card slots are empty again: the desktop shows through
-    // where the placeholder card used to be.
-    let old =
-      color_fraction(&shot, &fixture.placeholder_card_rect, Color::Blue);
-    println!("old placeholder slot color: blue={old:.2}");
+  /// Whether a pixel matches the light-blue stage outline
+  /// (`rgba(0.40, 0.64, 1.0, 0.95)`) composited over any background.
+  fn is_highlight(pixel: [u8; 3]) -> bool {
+    let [r, g, b] = pixel;
+
+    b > 200 && b > r + 60 && g > r
+  }
+
+  /// Fraction of pixels of a screenshot that match the stage outline
+  /// color.
+  fn highlight_fraction(shot: &RgbImage) -> f64 {
+    let mut matching = 0_u32;
+    let mut total = 0_u32;
+
+    for pixel in shot.pixels() {
+      total += 1;
+
+      if is_highlight(pixel.0) {
+        matching += 1;
+      }
+    }
+
+    f64::from(matching) / f64::from(total)
   }
 
   /// Applications and windows of the grouped card: both applications
-  /// sorted, and all three windows front window first.
+  /// sorted, and both minimized windows front window first (window B is
+  /// visible and stays out of the card).
   fn grouped_card(fixture: &Fixture) -> (Vec<String>, Vec<uuid::Uuid>) {
     (
       vec!["placeholder-app".to_string(), "powershell".to_string()],
-      vec![
-        fixture.window_a.id(),
-        fixture.window_b.id(),
-        fixture.window_c.id(),
-      ],
+      vec![fixture.window_a.id(), fixture.window_c.id()],
     )
   }
 
@@ -3597,20 +3914,10 @@ $fgAfter = [Menu]::GetForegroundWindow()
        brightness {placeholder:.1}"
     );
 
-    // Group the two cards again by dragging the PowerShell card onto the
-    // placeholder card.
-    let from = card_body_point(fixture, &fixture.card_rect);
-    let to = card_body_point(fixture, &fixture.placeholder_card_rect);
-    drag(&dir, &from, &to);
-    let intent = recv_intent(&mut fixture.intent_rx);
-    println!("intent after regroup drag: {intent:?}");
-    assert_eq!(
-      intent,
-      StageIntent::GroupCards {
-        source: vec!["powershell".to_string()],
-        target: vec!["placeholder-app".to_string()],
-      }
-    );
+    // Group the two cards again, as the later phases expect one group
+    // card. Dragging a card to the stage only groups it with visible
+    // applications, so the group is set like `apply_intent` does for an
+    // `AddToStage` whose workspace shows the placeholder application.
     fixture.stage_manager.group(
       &["powershell".to_string()],
       &["placeholder-app".to_string()],
@@ -3754,23 +4061,27 @@ $fgAfter = [Menu]::GetForegroundWindow()
   }
 
   /// End-to-end smoke test of the stage strip runtime on the primary
-  /// monitor (ignored: it shows two small test windows on the desktop).
+  /// monitor (ignored: it shows three small test windows on the desktop).
   ///
   /// Drives the real `StageManager` with a mock tree whose displayed
-  /// workspace holds the two test windows as live windows plus a third
+  /// workspace holds the two PowerShell test windows and a visible window
+  /// of the placeholder application as live windows, plus a minimized
   /// window that starts minimized and is never live, and verifies that
   /// the strip appears without taking the foreground, captures the live
   /// windows into stills that minimized windows show on their cards,
-  /// groups both minimized windows into one two-layer app card, draws the
-  /// never-live window as a dark placeholder card, emits `SwitchToCard` /
-  /// `CloseWindows` with a card's applications and windows on a card /
-  /// close-button click, groups the two cards on a drag (`GroupCards`)
-  /// and shows the grouped card, opens the context menu of the grouped
-  /// card on a right click, dismisses it with Escape (foreground restored,
-  /// no swallowed click), reports `UngroupCard` and `CloseWindows` from
-  /// its items, splits the grouped card on ungroup and groups it again on
-  /// a drag, hides while paused, and shuts down within budget leaving no
-  /// helper process or screenshots behind.
+  /// groups both minimized PowerShell windows into one two-layer app card,
+  /// draws the never-live window as a dark placeholder card, emits
+  /// `SwitchToCard` / `CloseWindows` with a card's applications and
+  /// windows on a card / close-button click, cancels a drag released
+  /// inside the strip or on the taskbar, enlarges the overlay window to
+  /// the working area and draws the stage outline while the PowerShell
+  /// card is dragged out of the strip (`AddToStage`), shows the group card
+  /// after applying it, opens the context menu of the grouped card on a
+  /// right click, dismisses it with Escape (foreground restored, no
+  /// swallowed click), reports `UngroupCard` and `CloseWindows` from its
+  /// items, splits the grouped card on ungroup and groups it again, hides
+  /// while paused, and shuts down within budget leaving no helper process
+  /// or screenshots behind.
   #[test]
   #[ignore = "shows test windows on the desktop; run explicitly with --ignored"]
   fn stage_runtime_smoke() {
@@ -3784,7 +4095,8 @@ $fgAfter = [Menu]::GetForegroundWindow()
     verify_pictures(&mut fixture);
     verify_card_intents(&mut fixture);
     verify_placeholder_card(&mut fixture);
-    verify_drag_to_group(&mut fixture);
+    verify_drag_to_stage(&mut fixture);
+    verify_add_to_stage_keeps_the_group(&mut fixture);
     verify_context_menu(&mut fixture);
     verify_capture_plan_follows_snapshot(&mut fixture);
     verify_pause(&mut fixture);

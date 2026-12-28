@@ -6,7 +6,7 @@ use wm_common::{InvokeCommand, InvokeFocusCommand, WindowState};
 
 use crate::{
   commands::general::platform_sync,
-  models::WindowContainer,
+  models::{RootContainer, WindowContainer},
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
   wm::WindowManager,
@@ -34,13 +34,17 @@ pub enum StageIntent {
     window_ids: Vec<Uuid>,
   },
 
-  /// Group the applications of two cards into one card.
-  GroupCards {
-    /// Applications of the dragged card.
-    source: Vec<String>,
+  /// Add a card to the stage: restore all windows of the card, focus its
+  /// front window, minimize nothing, and group the card's stage
+  /// applications with every application that has a visible window in
+  /// the card's workspace.
+  AddToStage {
+    /// Applications of the card's stage (the whole group of a group
+    /// card, or the single application of any other card).
+    app_keys: Vec<String>,
 
-    /// Applications of the card it was dropped on.
-    target: Vec<String>,
+    /// IDs of the card's windows, front window first.
+    window_ids: Vec<Uuid>,
   },
 
   /// Ungroup the applications of a card, giving each its own card again.
@@ -53,7 +57,7 @@ pub enum StageIntent {
 /// Plans the commands an intent runs on the WM thread, in order: each
 /// command paired with the subject container ID it applies to (if any).
 ///
-/// `SwitchToCard` unminimizes the card's windows back to front
+/// `SwitchToCard` restores the card's windows back to front
 /// (`ToggleMinimized`), so that the front window's native restore is the
 /// last foreground grab, focuses the front window, and finally minimizes
 /// every visible window of the card's workspace that belongs to another
@@ -61,12 +65,12 @@ pub enum StageIntent {
 /// minimize is asynchronous: the window's WM state only becomes
 /// `Minimized` when its OS event arrives, and any redraw of the
 /// workspace before that (the restores queue one) would see the window
-/// as visible and restore it again. The card's workspace is the workspace
-/// of its first window that is still in the tree; windows that are gone
-/// are skipped, and an intent whose windows are all gone yields no
-/// commands. `CloseWindows` closes every window that is still in the
-/// tree, in order. Grouping intents change no window and yield no
-/// commands.
+/// as visible and restore it again. `AddToStage` runs the same restores
+/// and focus, without the minimizes. `CloseWindows` closes every window
+/// that is still in the tree, in order. The card's workspace is the
+/// workspace of its first window that is still in the tree; windows that
+/// are gone are skipped, and an intent whose windows are all gone yields
+/// no commands. Ungrouping changes no window and yields no commands.
 pub fn commands_for(
   state: &WmState,
   intent: &StageIntent,
@@ -81,37 +85,78 @@ pub fn commands_for(
       .filter(|window_id| state.container_by_id(**window_id).is_some())
       .map(|window_id| (InvokeCommand::Close, Some(*window_id)))
       .collect(),
-    StageIntent::GroupCards { .. } | StageIntent::UngroupCard { .. } => {
-      Vec::new()
+    StageIntent::AddToStage { window_ids, .. } => {
+      restore_commands(&card_windows_in_tree(state, window_ids))
     }
+    StageIntent::UngroupCard { .. } => Vec::new(),
   }
 }
 
-/// Plans a stage switch to the card with the given applications and
-/// windows (front window first).
+/// Applications a card is grouped with when it is added to the stage: the
+/// sorted, deduplicated `process_name`s of every window of the card's
+/// workspace whose state is not `Minimized`.
 ///
 /// The card's workspace is the workspace of its first window that is
-/// still in the tree; without such a window nothing happens. The card's
-/// windows are unminimized back to front, the first window still in the
-/// tree (the front window, normally) is focused, and last every other
-/// visible window of the workspace whose application is not one of the
-/// card's is minimized.
-fn switch_commands(
-  state: &WmState,
-  app_keys: &[String],
+/// still in the tree (`window_ids` order, so the front window when it
+/// exists). A card without such a window has no workspace and yields no
+/// applications.
+pub fn stage_group_keys(
+  root: &RootContainer,
   window_ids: &[Uuid],
-) -> Vec<(InvokeCommand, Option<Uuid>)> {
-  let card_windows: Vec<WindowContainer> = window_ids
-    .iter()
-    .filter_map(|window_id| state.container_by_id(*window_id))
-    .filter_map(|container| container.as_window_container().ok())
-    .collect();
-
-  let Some(front) = card_windows.first() else {
+) -> Vec<String> {
+  let Some(workspace) =
+    front_window(root, window_ids).and_then(|window| window.workspace())
+  else {
     return Vec::new();
   };
 
-  let Some(workspace) = front.workspace() else {
+  let mut keys: Vec<String> = workspace
+    .descendant_focus_order()
+    .filter_map(|container| container.as_window_container().ok())
+    .filter(|window| window.state() != WindowState::Minimized)
+    .map(|window| window.native_properties().process_name)
+    .collect();
+
+  keys.sort();
+  keys.dedup();
+  keys
+}
+
+/// The first window of `window_ids` (front window order) that is still in
+/// the container tree under `root`.
+fn front_window(
+  root: &RootContainer,
+  window_ids: &[Uuid],
+) -> Option<WindowContainer> {
+  window_ids.iter().find_map(|window_id| {
+    root
+      .self_and_descendants()
+      .find(|container| container.id() == *window_id)
+      .and_then(|container| container.as_window_container().ok())
+  })
+}
+
+/// Windows of the card that are still in the container tree, front window
+/// first.
+fn card_windows_in_tree(
+  state: &WmState,
+  window_ids: &[Uuid],
+) -> Vec<WindowContainer> {
+  window_ids
+    .iter()
+    .filter_map(|window_id| state.container_by_id(*window_id))
+    .filter_map(|container| container.as_window_container().ok())
+    .collect()
+}
+
+/// Plans the restore half of a stage switch: the card's windows are
+/// unminimized back to front (`ToggleMinimized`), so that the front
+/// window's native restore is the last foreground grab, and the first
+/// (front) window is focused. Yields no command without a window.
+fn restore_commands(
+  card_windows: &[WindowContainer],
+) -> Vec<(InvokeCommand, Option<Uuid>)> {
+  let Some(front) = card_windows.first() else {
     return Vec::new();
   };
 
@@ -128,6 +173,35 @@ fn switch_commands(
     }),
     None,
   ));
+
+  commands
+}
+
+/// Plans a stage switch to the card with the given applications and
+/// windows (front window first).
+///
+/// The card's workspace is the workspace of its first window that is
+/// still in the tree; without such a window nothing happens. The card's
+/// windows are unminimized back to front, the first window still in the
+/// tree (the front window, normally) is focused, and last every other
+/// visible window of the workspace whose application is not one of the
+/// card's is minimized.
+fn switch_commands(
+  state: &WmState,
+  app_keys: &[String],
+  window_ids: &[Uuid],
+) -> Vec<(InvokeCommand, Option<Uuid>)> {
+  let card_windows = card_windows_in_tree(state, window_ids);
+
+  let Some(front) = card_windows.first() else {
+    return Vec::new();
+  };
+
+  let Some(workspace) = front.workspace() else {
+    return Vec::new();
+  };
+
+  let mut commands = restore_commands(&card_windows);
 
   commands.extend(
     workspace
@@ -146,27 +220,36 @@ fn switch_commands(
 /// Runs a strip intent on the WM thread.
 ///
 /// Switching and closing run the commands planned by [`commands_for`]
-/// one after another; a switch first records the windows it minimizes, so
-/// their minimize keeps their applications in their groups. Grouping
-/// changes the stage manager's groups and syncs the strips with the new
-/// snapshot.
+/// one after another. Adding a card to the stage groups its applications
+/// with the applications that have a visible window in the card's
+/// workspace (taken from the tree before the restores run), runs the
+/// restores and the focus, and syncs the strips. Ungrouping changes the
+/// stage manager's groups and syncs the strips with the new snapshot.
 ///
 /// After a stage switch, the focus override window is restarted: the
 /// minimizes change the OS focus asynchronously, and within the next
 /// 100 ms those focus events are reassigned to the WM's focus container
-/// (see `handle_window_focused::should_override_focus`).
+/// (see `handle_window_focused::should_override_focus`). The windows the
+/// switch minimizes are recorded beforehand, so that their minimize does
+/// not detach their applications from their groups.
 pub fn apply_intent(
   intent: &StageIntent,
   wm: &mut WindowManager,
   config: &mut UserConfig,
 ) -> Result<()> {
   match intent {
-    StageIntent::GroupCards { source, target } => {
-      wm.state.stage_manager.group(source, target);
-      sync_strips(wm, config)
-    }
     StageIntent::UngroupCard { app_keys } => {
       wm.state.stage_manager.ungroup(app_keys);
+      sync_strips(wm, config)
+    }
+    StageIntent::AddToStage {
+      app_keys,
+      window_ids,
+    } => {
+      let visible_apps =
+        stage_group_keys(&wm.state.root_container, window_ids);
+      wm.state.stage_manager.group(app_keys, &visible_apps);
+      run_commands(intent, wm, config)?;
       sync_strips(wm, config)
     }
     StageIntent::SwitchToCard { .. }
@@ -178,8 +261,8 @@ pub fn apply_intent(
 /// another.
 ///
 /// A switch first records the windows its planned `SetMinimized`
-/// commands will minimize, so their minimize events do not detach their
-/// applications from their groups (see
+/// commands will minimize, so their minimize events keep their
+/// applications in their groups (see
 /// `StageManager::window_minimized`), and afterwards restarts the focus
 /// override.
 fn run_commands(
@@ -233,7 +316,7 @@ mod tests {
     models::{
       Monitor, NonTilingWindow, RootContainer, TilingWindow, Workspace,
     },
-    stage_manager::intent::{commands_for, StageIntent},
+    stage_manager::intent::{commands_for, stage_group_keys, StageIntent},
     traits::{CommonGetters, WindowGetters},
     wm_state::WmState,
   };
@@ -512,21 +595,123 @@ mod tests {
     );
   }
 
-  /// Grouping intents change no window and run no command.
+  /// Adding a card to the stage restores the card's windows back to front
+  /// and focuses the front window, and minimizes nothing: the visible
+  /// windows of the other applications (b1, c1) stay as they are.
   #[test]
-  fn group_intents_yield_no_commands() {
+  fn add_to_stage_restores_and_focuses_without_minimizing() {
     let tree = tree();
 
-    assert_eq!(
-      commands_for(
-        &tree.state,
-        &StageIntent::GroupCards {
-          source: keys(&["alpha"]),
-          target: keys(&["beta"]),
-        }
-      ),
-      Vec::new()
+    let commands = commands_for(
+      &tree.state,
+      &StageIntent::AddToStage {
+        app_keys: keys(&["alpha"]),
+        window_ids: vec![tree.a2, tree.a1],
+      },
     );
+
+    assert_eq!(
+      commands,
+      vec![
+        (InvokeCommand::ToggleMinimized, Some(tree.a1)),
+        (InvokeCommand::ToggleMinimized, Some(tree.a2)),
+        (
+          InvokeCommand::Focus(InvokeFocusCommand {
+            container_id: Some(tree.a2),
+            ..InvokeFocusCommand::default()
+          }),
+          None,
+        ),
+      ]
+    );
+  }
+
+  /// Windows gone from the tree are skipped; a card without any window
+  /// left in the tree, or without windows at all, yields no command.
+  #[test]
+  fn add_to_stage_skips_missing_windows_and_yields_nothing_alone() {
+    let tree = tree();
+    let gone = Uuid::new_v4();
+
+    let commands = commands_for(
+      &tree.state,
+      &StageIntent::AddToStage {
+        app_keys: keys(&["alpha"]),
+        window_ids: vec![gone, tree.a1],
+      },
+    );
+
+    assert_eq!(
+      commands,
+      vec![
+        (InvokeCommand::ToggleMinimized, Some(tree.a1)),
+        (
+          InvokeCommand::Focus(InvokeFocusCommand {
+            container_id: Some(tree.a1),
+            ..InvokeFocusCommand::default()
+          }),
+          None,
+        ),
+      ]
+    );
+
+    for window_ids in [vec![gone], Vec::new()] {
+      assert_eq!(
+        commands_for(
+          &tree.state,
+          &StageIntent::AddToStage {
+            app_keys: keys(&["alpha"]),
+            window_ids,
+          }
+        ),
+        Vec::new()
+      );
+    }
+  }
+
+  /// A card added to the stage is grouped with every application that has
+  /// a visible window in the card's workspace: minimized windows and
+  /// windows on other workspaces do not count, and the applications are
+  /// sorted. A card without a window in the tree has no workspace and is
+  /// grouped with nothing.
+  #[test]
+  fn stage_group_keys_are_the_visible_apps_of_the_card_workspace() {
+    let tree = tree();
+
+    // Workspace 1 shows b1 (`beta`) and c1 (`gamma`); a1 and a2 are
+    // minimized, and b2 (`beta`) is visible but on the stowed workspace 2.
+    assert_eq!(
+      stage_group_keys(&tree.state.root_container, &[tree.a2, tree.a1]),
+      keys(&["beta", "gamma"])
+    );
+
+    // Minimizing b1 and c1 leaves no visible application.
+    for id in [tree.b1, tree.c1] {
+      tree
+        .state
+        .container_by_id(id)
+        .unwrap()
+        .as_window_container()
+        .unwrap()
+        .set_state(WindowState::Minimized);
+    }
+
+    assert_eq!(
+      stage_group_keys(&tree.state.root_container, &[tree.a2, tree.a1]),
+      Vec::<String>::new()
+    );
+
+    assert_eq!(
+      stage_group_keys(&tree.state.root_container, &[Uuid::new_v4()]),
+      Vec::<String>::new()
+    );
+  }
+
+  /// The ungroup intent changes no window and runs no command.
+  #[test]
+  fn ungroup_intent_yields_no_commands() {
+    let tree = tree();
+
     assert_eq!(
       commands_for(
         &tree.state,
