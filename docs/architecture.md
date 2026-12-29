@@ -15,9 +15,9 @@ The Stage Manager shows the *minimized* windows of the workspace currently displ
 each monitor as a strip of app cards at a screen edge. A card groups all minimized windows
 of one application — or of several applications the user grouped by dragging a card onto
 the stage — shows up to three of them as stacked layers with the application icon at its
-bottom-left corner, and carries the front window's title. Each window has a still picture
-captured while it was displayed, so the user can see and restore a minimized window (or all
-windows of a card) without leaving the keyboard-driven tiling model.
+bottom-left corner. Each window has a still picture captured while it was displayed, so
+the user can see and restore a minimized window (or all windows of a card) without
+leaving the keyboard-driven tiling model.
 
 - **Stage**: the workspace currently displayed on a monitor.
 - **Card**: the minimized windows of one application, or of a **group** of applications, in
@@ -153,9 +153,9 @@ each carrying its own window's `has_picture` and a `is_front` flag (true only fo
 fans out towards the stage.
 
 **Group cards.** A group card is drawn like any other card from its windows: up to three
-stacked layers in minimize order (whatever application they belong to), the title of the
-front window as label, and one app icon per application of the card that has minimized
-windows — at most three, at the front window of each application, the front window's
+stacked layers in minimize order (whatever application they belong to), and one app icon
+per application of the card that has minimized windows — at most three, at the front
+window of each application, the front window's
 application at the corner and every following one 62 % of an icon width further towards
 the stage, drawn back to front so the first application's icon is on top. Its close
 button and `Close all windows` close every window of every application of the card; a
@@ -199,7 +199,7 @@ any rect is computed, and reports whether a reservation changed; in that case
 | --- | --- |
 | Card | 176 × 112, tilted 32° about the vertical axis through its outer edge (the screen-edge side; the inner edge recedes to 112 / (1 + 176 · sin 32° / 640) ≈ 98 px at rest, centred on the card), perspective distance 640, corner radius 8 |
 | Stack layers | at most 3; each layer behind the front shrinks 10%, shifts up 8% of the card height (8.96 px) and towards the stage 1.4 × that step |
-| Strip layout | slot box 130 px tall (112 + 2 × 8.96 = 129.92 → 130, room for the three-layer stack), 36 px gap whose first 24 px hold the label |
+| Strip layout | slot box 130 px tall (112 + 2 × 8.96 = 129.92 → 130, room for the three-layer stack), 36 px gap; a card's rest/hit rect is its slot box plus a 24 px `HIT_MARGIN` of blank space into that gap below it (clicking the blank margin selects the card above), leaving 12 px clear between adjacent hit rects; the strip draws no text |
 | Margins | 24 px from the screen edge, 24 px to tiled windows |
 | Hover | upright (tilt 0°), scale 1.06 |
 | Drag | starts after 8 logical px of movement with the left button down; dragged card upright at scale 1.08, drawn last under the cursor, anywhere on the monitor (§5) |
@@ -207,17 +207,17 @@ any rect is computed, and reports whether a reservation changed; in that case
 | Motion | shift spring 0.42 s with damping ratio 0.86; appear/leave 0.30 s critically damped, opacity 0 → 1, scale 0.9 → 1 |
 | Edge fade | first and last visible card are blurred (sigma 6 px) at 0.6 opacity while more cards exist beyond them; the hovered card is never faded |
 | App icon | 38 px at the bottom-left corner of the front layer; 22% of its size overhangs the card's left edge, 30% hangs below its bottom edge; never tilted, scales with the card's appear/hover/drag scale; opacity follows the card (appear/leave and edge fade 0.6), never blurred. A group card draws one per application with minimized windows (at most 3), each following one overlapped by 62 % of the icon width towards the stage, the first application's on top |
-| Label | 24 px tall below the stack; text is the front window's title, indented `(1 − 0.22) × 38 + 4 = 33.64 px` from the card's left edge plus `0.38 × 38 = 14.44 px` per further app icon, so it starts right of the icons; single line, truncated with `…` |
 | Placeholder | a layer without a still draws the strip's cached dark card surface (a still-sized picture with baked 8 px rounded corners, one per strip) with the same tilt about its outer edge; the front layer additionally shows the window icon centered at 48 px, tilted with the card |
 
 With the default constants at scale factor 1.0, the slot box is 130 px and the slot
 period is 166 px (130 + 36). On a 1050 px strip six cards fit: (1050 − 48 + 36) / 166 =
 6.25 → 6; the centered page is 6 × 130 + 5 × 36 = 960 px tall, so the first slot starts
-at y = 45 px and slot ys are 45, 211, 377, 543, 709, 875. Each slot rect is 176 × 154 px
-(130 px slot box plus 24 px label zone); the front card of the first slot is 176 × 112 at
-(24, 63), its label zone starts at y = 175 and its resting app icon is (16, 148, 38 × 38).
+at y = 45 px and slot ys are 45, 211, 377, 543, 709, 875. Each card's hit rect (slot
+rect) is 176 × 154 px (130 px slot box plus the 24 px hit margin below it, which is
+drawn blank); the front card of the first slot is 176 × 112 at (24, 63) and its resting
+app icon is (16, 148, 38 × 38).
 
-Every constant in the table (including margins, pitch, label zone, fonts, close button,
+Every constant in the table (including margins, pitch, hit margin, close button,
 corner radius, blur sigma, icon sizes, stack geometry, and perspective distance) is
 multiplied by the design unit `scale_factor * card_width / 176`, so the whole strip scales
 proportionally with `card_width` and the monitor's scale factor. Rects are rounded to
@@ -453,11 +453,10 @@ entering window focused
   inside `platform_sync`, which only runs while `PendingSync` has changes. Events that
   change the snapshot without a redraw or focus change therefore request one explicitly
   (`PendingSync::queue_stage_sync`): a window leaving the tree (`unmanage_window`, e.g. a
-  minimized window closed from its card) and a title change (`handle_window_title_changed`,
-  the card's label). `sync` prunes the minimize order and the app groups, expires
-  switch-minimize recordings older than 10 s, drops entering marks whose window stopped
-  qualifying, builds one snapshot of the whole tree, forwards the snapshots, then the
-  flights into cards that were reported since the last sync, and
+  minimized window closed from its card). `sync` prunes the minimize order and the app
+  groups, expires switch-minimize recordings older than 10 s, drops entering marks whose
+  window stopped qualifying, builds one snapshot of the whole tree, forwards the
+  snapshots, then the flights into cards that were reported since the last sync, and
   applies the reservations; it forwards to each strip thread only the monitors whose
   `MonitorStrip` changed (`PartialEq`), so an idle window manager produces no work on the
   strip threads.
@@ -609,7 +608,7 @@ frames, so nothing holds one.
   shows the window's icon centered (48 px) with the card's transform and no clip. This
   covers windows that cannot be captured (elevated, startup-minimized, or rejected by
   `CreateForWindow` because of their window styles) and windows whose capture has not
-  produced a frame yet. Every card still gets the corner app icon overlay and its label.
+  produced a frame yet. Every card still gets the corner app icon overlay.
 - **Drawing ops**: while a dragged card's cursor is over the stage, the presenter emits
   the stage outline first (`DrawOp::StageHighlight`: the stage rect inset by half the
   outline width, stroked by the renderer with `Canvas::stroke_rounded_rect` in the
@@ -618,7 +617,7 @@ frames, so nothing holds one.
   icons (`DrawOp::AppIcon`, one per application of the card with minimized windows, front
   window ID, final axis-aligned strip-local physical-pixel rect, card opacity, no
   tilt/clip/blur, drawn back to front so the first application's is on top), then the
-  label (`DrawOp::Label`, front window title), then the close button while hovered. Layer
+  close button while hovered. Layer
   ops share the card's tilt, scale, opacity and blur; edge-faded cards dim and blur all
   layers and dim the app icons, which stay sharp. The renderer scales each layer about
   its center, then draws its picture with the 4×4 perspective transform
@@ -627,16 +626,16 @@ frames, so nothing holds one.
   left-docked strip, the right edge of a right-docked one, where the presenter mirrors
   rects and negates the tilt) and **no clip** — the rounded corners are part of the
   pictures, and an axis-aligned clip would truncate the perspective quad (§8). A dragged
-  card's ops are translated by the drag delta after they are built, so layers, icons and
-  label follow the cursor together; the whole frame is then translated into the overlay
+  card's ops are translated by the drag delta after they are built, so layers and icons
+  follow the cursor together; the whole frame is then translated into the overlay
   window by the drag offset of §5. Window flights are appended after these ops as
   further `DrawOp::Card` ops (§5, *Flights on the strip thread*): the window's still or
   the placeholder surface — with its centered icon, since a flight is drawn like a front
   layer — into the interpolated rectangle with the interpolated tilt and the flight's
   opacity, drawn last, above everything.
-- **Labels** are drawn single-line: line breaks are flattened to spaces, word wrapping
-  is disabled, and text wider than the indented label rect is trimmed at the character
-  level with an ellipsis (`…`).
+- **No strip text**: the strip draws no text of its own; the 24 px hit margin below a
+  card is blank (it only extends the card's hit rect). The only glyph the renderer draws
+  is the hovered card's close button `×` (`Canvas::draw_text`).
 - When the GPU device is lost (`Error::DeviceLost`), the strip closes its sessions,
   releases the canvas, creates a new one for the same window, and lets the capture plan
   rebuild every picture.
@@ -687,11 +686,12 @@ These were established by hands-on probes on Windows 11 and are load-bearing:
 - A panic or a forced exit while Direct3D/WinRT capture objects are alive can hang process
   teardown. Platform wrappers return `Result` instead of panicking, and teardown follows
   the order sessions → canvas → window → COM.
-- DirectWrite renders text on this machine with the `FontCache` service disabled; there is
-  no GDI fallback. The bindings expose no `SetMaxLines`, so a single-line label is
-  enforced with `DWRITE_WORD_WRAPPING_NO_WRAP`, character-level ellipsis trimming
-  (`CreateEllipsisTrimmingSign` + `SetTrimming`) and a one-line-tall layout rect; line
-  breaks are flattened to spaces.
+- DirectWrite renders the close button's `×` on this machine with the `FontCache` service
+  disabled; there is no GDI fallback. `Canvas::draw_text` keeps its text single-line
+  (`DWRITE_WORD_WRAPPING_NO_WRAP`, character-level ellipsis trimming via
+  `CreateEllipsisTrimmingSign` + `SetTrimming`, a one-line-tall layout rect, line breaks
+  flattened to spaces) because the bindings expose no `SetMaxLines`; the `×` never needs
+  the trimming.
 - The corner app icon overlay is drawn in strip space, not in a card's 3D transform: it is
   never tilted, perspective-transformed, clipped or blurred; only its position and size
   follow the card's appear/hover scale.
@@ -807,7 +807,8 @@ application's card first (a captured still, brightness 214, ahead of the group c
 The menu owner pattern was first confirmed with a throwaway Win32 harness (hidden
 `WS_POPUP` owner: Escape returns 0, item clicks return the item ID, the foreground is
 restored, the next click is delivered). Hover, wheel paging, edge fade, stacking
-geometry, app icon placement (including group card icons), the drag state machine
+geometry, the hit rect (slot box plus the 24 px blank hit margin below it, which selects
+the card), app icon placement (including group card icons), the drag state machine
 (threshold, follow beyond the strip width, stage outline on/off, drop rules — stage,
 strip, outside the working area —, cancel cases, wheel ignored, right-docked mirroring
 with negative x), `commands_for` (switch, close, add to stage), the grouping rule
@@ -843,8 +844,10 @@ Windows 11 builds (including stable 24H2/25H2), multi-monitor behaviour (a relea
 another monitor), the GPU-device-loss recovery path, right-docked strips (the enlarged
 window's leftward growth and the negative-x translation are covered by unit tests only),
 the capture border being disabled on a non-borderless-capable machine, elevated windows
-(shown as placeholders), and the outline and menu item hit positions at scale factors
-other than 100 %. Missing frames degrade to placeholders.
+(shown as placeholders), the blank hit margin below a card and the absence of any card
+text on real hardware (no `DrawOp` exists for either; only the hit test is unit-tested),
+and the outline and menu item hit positions at scale factors other than 100 %. Missing
+frames degrade to placeholders.
 
 ### 10. Commands and paths
 
