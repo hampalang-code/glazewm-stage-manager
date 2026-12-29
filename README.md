@@ -33,6 +33,7 @@ GlazeWM lets you easily organize windows and adjust their layout on the fly by u
 - Customizable rules for specific windows
 - Easy one-click installation
 - Integration with [Zebar](https://github.com/glzr-io/zebar) as a status bar
+- Stage Manager: minimized windows as a strip of app cards with stage switching (Windows 11, opt-in)
 
 ## Installation
 
@@ -329,6 +330,34 @@ window_behavior:
       # maximize button, then it'll be made fullscreen normally instead.
       maximized: false
 ```
+
+### Config: Stage Manager
+
+The Stage Manager shows the minimized windows of the workspace currently displayed on each monitor as a strip of app cards at a screen edge. It is opt-in and exclusive to Windows 11 (build 22000 or newer); on other platforms the config is parsed but the feature stays off and a warning explains why.
+
+```yaml
+stage_manager:
+  # Whether to show the stage strip on each monitor.
+  enabled: false
+
+  # Screen edge the strip is docked to.
+  # Allowed values: 'left', 'right'.
+  side: "left"
+
+  # Width of a card in logical pixels (between 64 and 1024). All other
+  # strip dimensions scale with this value.
+  card_width: 176
+
+  # Maximum number of cards shown in the strip at once (between 1 and 20).
+  # Defaults to as many cards as fit on the monitor, at most 6.
+  max_cards: 6
+```
+
+- **Cards.** Minimized windows of the displayed workspace are grouped by application into one card per application, most recently minimized first. A card shows up to three stacked window layers, each with a still picture captured while its window was displayed (or a dark placeholder; the front layer also shows the window icon), plus the application icon.
+- **Switching stages.** Clicking a card restores its windows and minimizes every visible window of the other applications in the workspace, so the clicked card's applications become the stage. Windows of the card's own applications stay visible.
+- **Automatic stage switch.** A tiling or fullscreen window that enters the displayed workspace — a newly opened window, a restore from minimized, or an Alt+Tab/taskbar restore — switches the stage to it, minimizing the other applications' windows into their cards (the entering window's own application and group stay visible). Windows fly between the stage and their cards (220 ms) in both directions instead of playing the OS minimize/restore animation.
+- **Groups.** Dragging a card out of the strip and dropping it on the stage restores the card's windows and groups its applications with every application that has a visible window in the workspace, so their minimized windows share one card. A right click on a card opens a menu with `Ungroup` (only for a grouped card) and `Close all windows`; the hover close button also closes every window of the card.
+- **Strip visibility.** The strip is hidden while any window of the displayed workspace is fullscreen or maximized, and while the window manager is paused. It reserves a fixed width on the monitor so the tiling layout never shifts, regardless of how many cards are shown. The mouse wheel scrolls the cards, wrapping around, and does nothing when every card fits.
 
 ### Config: Binding modes
 
