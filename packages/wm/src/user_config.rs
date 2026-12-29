@@ -393,12 +393,14 @@ mod tests {
     assert_eq!(stage_manager.side, StripSide::Left);
     assert_eq!(stage_manager.card_width, 176);
     assert_eq!(stage_manager.max_cards, None);
+    assert!(stage_manager.live_cards, "cards are live by default");
   }
 
   #[test]
   fn stage_manager_section_parses_explicit_values() {
     let config = serde_yaml::from_str::<ParsedConfig>(
-      "stage_manager: { enabled: true, side: right, card_width: 300, max_cards: 4 }",
+      "stage_manager: { enabled: true, side: right, card_width: 300, \
+       max_cards: 4, live_cards: false }",
     )
     .unwrap();
 
@@ -407,6 +409,21 @@ mod tests {
     assert_eq!(stage_manager.side, StripSide::Right);
     assert_eq!(stage_manager.card_width, 300);
     assert_eq!(stage_manager.max_cards, Some(4));
+    assert!(!stage_manager.live_cards);
+  }
+
+  #[test]
+  fn stage_manager_live_cards_must_be_a_bool() {
+    let error = serde_yaml::from_str::<ParsedConfig>(
+      "stage_manager: { live_cards: 'yes' }",
+    )
+    .unwrap_err()
+    .to_string();
+
+    assert!(
+      error.contains("live_cards"),
+      "the error names the key: {error}"
+    );
   }
 
   #[test]

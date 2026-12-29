@@ -58,6 +58,12 @@ general:
 #   # Maximum number of cards shown in the strip at once (between 1 and
 #   # 20). Defaults to as many cards as fit on the monitor.
 #   # max_cards: 6
+#
+#   # Whether minimized windows are shown as live cards: they are cloaked
+#   # (hidden by the shell) instead of being minimized, so they keep
+#   # rendering and their card shows what they display right now. Apps that
+#   # stop rendering while cloaked simply keep their last picture.
+#   # live_cards: true
 
 gaps:
   # Whether to scale the gaps with the DPI of the monitor.

@@ -40,6 +40,11 @@ pub struct StageManagerConfig {
   /// to as many cards as fit on the monitor.
   #[serde(deserialize_with = "deserialize_max_cards")]
   pub max_cards: Option<u32>,
+
+  /// Whether minimized windows are shown as *live cards*: cloaked (hidden
+  /// by the shell) instead of natively minimized, so they keep rendering
+  /// and their cards update live.
+  pub live_cards: bool,
 }
 
 impl Default for StageManagerConfig {
@@ -49,6 +54,7 @@ impl Default for StageManagerConfig {
       side: StripSide::default(),
       card_width: 176,
       max_cards: None,
+      live_cards: true,
     }
   }
 }
