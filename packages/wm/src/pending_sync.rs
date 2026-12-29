@@ -33,7 +33,7 @@ pub struct PendingSync {
 
   /// Whether the stage manager's snapshot has to be rebuilt even though
   /// no window needs a redraw or focus change: a window left the tree
-  /// (its card must go) or a title changed (a card's label follows it).
+  /// (its card must go).
   needs_stage_sync: bool,
 }
 

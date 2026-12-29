@@ -886,9 +886,9 @@ mod tests {
     }
   }
 
-  /// Front-window titles of the cards of the first monitor's strip in a
-  /// snapshot.
-  fn card_titles(
+  /// Application keys of the front windows of the cards of the first
+  /// monitor's strip in a snapshot.
+  fn card_front_apps(
     root: &RootContainer,
     state: &StageManager,
   ) -> Vec<String> {
@@ -903,7 +903,7 @@ mod tests {
       .cards
       .iter()
       .filter_map(|card| card.windows.first())
-      .map(|window| window.title.clone())
+      .map(|window| window.app_key.clone())
       .collect()
   }
 
@@ -976,7 +976,7 @@ mod tests {
     state.record_minimized(w1.id());
     state.record_minimized(w2.id());
     state.sync(&root, &config);
-    assert_eq!(card_titles(&root, &state), vec!["w2", "w1"]);
+    assert_eq!(card_front_apps(&root, &state), vec!["app-w2", "app-w1"]);
 
     // w2 is restored; `sync` prunes it from the minimize order.
     w2.set_state(WindowState::Tiling);
@@ -985,11 +985,11 @@ mod tests {
     // w2 is minimized again without being recorded: being unrecorded, it
     // follows the still-recorded w1 in focus order.
     w2.set_state(WindowState::Minimized);
-    assert_eq!(card_titles(&root, &state), vec!["w1", "w2"]);
+    assert_eq!(card_front_apps(&root, &state), vec!["app-w1", "app-w2"]);
 
     // Recording w2 again moves it back to the front.
     state.record_minimized(w2.id());
-    assert_eq!(card_titles(&root, &state), vec!["w2", "w1"]);
+    assert_eq!(card_front_apps(&root, &state), vec!["app-w2", "app-w1"]);
   }
 
   /// A recorded minimize is reflected in the next snapshot's cards with
@@ -1037,7 +1037,6 @@ mod tests {
           windows: vec![CardWindowSnapshot {
             window_id: w2.id(),
             native_window_id: w2.native().id(),
-            title: "second".to_string(),
             app_key: "app-second".to_string(),
           }],
         },
@@ -1047,7 +1046,6 @@ mod tests {
           windows: vec![CardWindowSnapshot {
             window_id: w1.id(),
             native_window_id: w1.native().id(),
-            title: "first".to_string(),
             app_key: "app-first".to_string(),
           }],
         },

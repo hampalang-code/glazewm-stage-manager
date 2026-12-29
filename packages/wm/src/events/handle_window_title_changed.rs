@@ -23,10 +23,6 @@ pub fn handle_window_title_changed(
       properties.title = title;
     });
 
-    // A card's label is the title of its front window, which can be a
-    // minimized window whose title changed without any redraw.
-    state.pending_sync.queue_stage_sync();
-
     // Run window rules for title change events.
     run_window_rules(
       window,

@@ -116,7 +116,7 @@ pub struct CardSnapshot {
 
   /// Minimized windows of the card in the displayed workspace, most
   /// recently minimized first, regardless of their application. The first
-  /// window is the card's front layer and its title is the card's label.
+  /// window is the card's front layer.
   pub windows: Vec<CardWindowSnapshot>,
 }
 
@@ -129,9 +129,6 @@ pub struct CardWindowSnapshot {
 
   /// Native window handle ID.
   pub native_window_id: WindowId,
-
-  /// Cached title of the window.
-  pub title: String,
 
   /// Process name of the window's application (e.g. `chrome`).
   pub app_key: String,
@@ -249,7 +246,6 @@ fn cards_of(
     let window_snapshot = CardWindowSnapshot {
       window_id: window.id(),
       native_window_id: window.native().id(),
-      title: properties.title,
       app_key,
     };
 
@@ -356,23 +352,19 @@ mod tests {
       .collect()
   }
 
-  /// Titles of the windows of a card, front window first.
-  fn window_titles(card: &super::CardSnapshot) -> Vec<String> {
-    card
-      .windows
-      .iter()
-      .map(|window| window.title.clone())
-      .collect()
+  /// IDs of the windows of a card, front window first.
+  fn window_ids(card: &super::CardSnapshot) -> Vec<uuid::Uuid> {
+    card.windows.iter().map(|window| window.window_id).collect()
   }
 
-  /// Front-window titles of the cards of a monitor strip, in snapshot
-  /// order.
-  fn card_front_titles(strip: &super::MonitorStrip) -> Vec<String> {
+  /// IDs of the front windows of the cards of a monitor strip, in
+  /// snapshot order.
+  fn front_window_ids(strip: &super::MonitorStrip) -> Vec<uuid::Uuid> {
     strip
       .cards
       .iter()
       .filter_map(|card| card.windows.first())
-      .map(|window| window.title.clone())
+      .map(|window| window.window_id)
       .collect()
   }
 
@@ -392,11 +384,11 @@ mod tests {
   }
 
   /// Snapshots of an unchanged tree are equal, so the strip thread can
-  /// use snapshot equality to skip redraws. Changing a card window's title
-  /// makes the next snapshot differ.
+  /// use snapshot equality to skip redraws. Changing a card window's
+  /// application makes the next snapshot differ.
   #[test]
-  fn snapshots_are_equal_until_a_card_window_title_changes() {
-    let window = minimized_window("w1");
+  fn snapshots_are_equal_until_a_card_window_app_changes() {
+    let window = minimized_window_with_app("w1", "app");
     let window_handle = window.clone();
 
     let displayed = Workspace::mock()
@@ -414,7 +406,7 @@ mod tests {
     assert_eq!(first, second);
 
     window_handle.update_native_properties(|properties| {
-      properties.title = "Changed".to_string();
+      properties.process_name = "changed".to_string();
     });
 
     let third = snapshot_of(&root, &order);
@@ -489,7 +481,10 @@ mod tests {
     // The minimized tiling window's process name is empty, so its card
     // comes first (focus order), followed by the floating window's card.
     assert_eq!(card_apps(strip), vec!["", "chat"]);
-    assert_eq!(card_front_titles(strip), vec!["tiling", "floating"]);
+    assert_eq!(
+      front_window_ids(strip),
+      vec![minimized_tiling.id(), minimized_floating.id()]
+    );
 
     let card_ids: Vec<uuid::Uuid> = strip
       .cards
@@ -546,16 +541,9 @@ mod tests {
     let strip = &snapshot.monitors[0];
 
     assert_eq!(card_apps(strip), vec!["alpha", "beta", "gamma"]);
-    assert_eq!(window_titles(&strip.cards[0]), vec!["a2", "a1"]);
-    assert_eq!(window_titles(&strip.cards[1]), vec!["b1"]);
-    assert_eq!(window_titles(&strip.cards[2]), vec!["c1"]);
-
-    let alpha_ids: Vec<uuid::Uuid> = strip.cards[0]
-      .windows
-      .iter()
-      .map(|window| window.window_id)
-      .collect();
-    assert_eq!(alpha_ids, vec![a2.id(), a1.id()]);
+    assert_eq!(window_ids(&strip.cards[0]), vec![a2.id(), a1.id()]);
+    assert_eq!(window_ids(&strip.cards[1]), vec![b1.id()]);
+    assert_eq!(window_ids(&strip.cards[2]), vec![c1.id()]);
   }
 
   /// Applications that share a group form one card: the card lists their
@@ -602,7 +590,10 @@ mod tests {
       strip.cards[0].app_keys,
       vec!["alpha".to_string(), "beta".to_string()]
     );
-    assert_eq!(window_titles(&strip.cards[0]), vec!["a2", "b1", "a1"]);
+    assert_eq!(
+      window_ids(&strip.cards[0]),
+      vec![a2.id(), b1.id(), a1.id()]
+    );
     let group_window_apps: Vec<String> = strip.cards[0]
       .windows
       .iter()
@@ -611,7 +602,7 @@ mod tests {
     assert_eq!(group_window_apps, vec!["alpha", "beta", "alpha"]);
 
     assert_eq!(strip.cards[1].app_keys, vec!["gamma".to_string()]);
-    assert_eq!(window_titles(&strip.cards[1]), vec!["c1"]);
+    assert_eq!(window_ids(&strip.cards[1]), vec![c1.id()]);
   }
 
   /// A group card lists only the applications of the group that currently
@@ -650,7 +641,7 @@ mod tests {
       strip.cards[0].stage_app_keys,
       vec!["alpha".to_string(), "beta".to_string()]
     );
-    assert_eq!(window_titles(&strip.cards[0]), vec!["a1"]);
+    assert_eq!(window_ids(&strip.cards[0]), vec![a1.id()]);
 
     // The group itself is untouched.
     assert_eq!(
@@ -688,8 +679,13 @@ mod tests {
     let strip = &snapshot.monitors[0];
     assert_eq!(card_apps(strip), vec!["editor"]);
     assert_eq!(
-      window_titles(&strip.cards[0]),
-      vec!["w3", "w2", "w1", "w4"]
+      window_ids(&strip.cards[0]),
+      vec![
+        windows[2].id(),
+        windows[1].id(),
+        windows[0].id(),
+        windows[3].id()
+      ]
     );
   }
 
@@ -717,8 +713,6 @@ mod tests {
     assert_eq!(card_apps(strip), vec!["chrome"]);
 
     let card = &strip.cards[0];
-    assert_eq!(window_titles(card), vec!["w1", "w2", "w3", "w4", "w5"]);
-
     let card_ids: Vec<uuid::Uuid> =
       card.windows.iter().map(|window| window.window_id).collect();
     assert_eq!(card_ids, window_ids);
@@ -747,7 +741,7 @@ mod tests {
     // w2 despite w2 having been recorded more recently.
     let strip = &snapshot.monitors[0];
     assert_eq!(card_apps(strip), vec![""]);
-    assert_eq!(window_titles(&strip.cards[0]), vec!["w1", "w2"]);
+    assert_eq!(window_ids(&strip.cards[0]), vec![w1.id(), w2.id()]);
   }
 
   /// Live windows are the non-minimized windows of the displayed
@@ -762,7 +756,7 @@ mod tests {
     let displayed = Workspace::mock()
       .name("1".to_string())
       .tiling_containers(vec![tiling.clone().into()])
-      .non_tiling_windows(vec![minimized, floating.clone()])
+      .non_tiling_windows(vec![minimized.clone(), floating.clone()])
       .call();
     let stowed_window =
       TilingWindow::mock().title("stowed".to_string()).call();
@@ -785,7 +779,7 @@ mod tests {
       .collect();
 
     assert_eq!(live_ids, vec![tiling.id(), floating.id()]);
-    assert_eq!(card_front_titles(strip), vec!["minimized"]);
+    assert_eq!(front_window_ids(strip), vec![minimized.id()]);
   }
 
   #[test]
@@ -841,13 +835,15 @@ mod tests {
   /// that monitor.
   #[test]
   fn each_monitor_shows_only_its_displayed_workspace() {
+    let first_window = minimized_window("first");
+    let second_window = minimized_window("second");
     let first_workspace = Workspace::mock()
       .name("1".to_string())
-      .non_tiling_windows(vec![minimized_window("first")])
+      .non_tiling_windows(vec![first_window.clone()])
       .call();
     let second_workspace = Workspace::mock()
       .name("2".to_string())
-      .non_tiling_windows(vec![minimized_window("second")])
+      .non_tiling_windows(vec![second_window.clone()])
       .call();
 
     let first_monitor =
@@ -871,8 +867,14 @@ mod tests {
 
     let snapshot = snapshot_of(&root, &MinimizeOrder::new());
 
-    assert_eq!(card_front_titles(&snapshot.monitors[0]), vec!["first"]);
-    assert_eq!(card_front_titles(&snapshot.monitors[1]), vec!["second"]);
+    assert_eq!(
+      front_window_ids(&snapshot.monitors[0]),
+      vec![first_window.id()]
+    );
+    assert_eq!(
+      front_window_ids(&snapshot.monitors[1]),
+      vec![second_window.id()]
+    );
   }
 
   #[test]
@@ -905,7 +907,6 @@ mod tests {
     let window = card.windows.first().expect("expected a card window");
     assert_eq!(window.window_id, minimized.id());
     assert_eq!(window.native_window_id, minimized_native_id);
-    assert_eq!(window.title, "Notepad");
     assert_eq!(window.app_key, "notepad");
 
     let live_snapshot =

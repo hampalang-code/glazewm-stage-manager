@@ -1367,11 +1367,10 @@ mod tests {
   }
 
   /// Creates a card window snapshot for the given window.
-  fn window(window_id: Uuid, title: &str) -> CardWindowSnapshot {
+  fn window(window_id: Uuid) -> CardWindowSnapshot {
     CardWindowSnapshot {
       window_id,
       native_window_id: wm_platform::WindowId(1),
-      title: title.to_string(),
       app_key: String::new(),
     }
   }
@@ -1408,13 +1407,9 @@ mod tests {
     }
   }
 
-  /// Creates a single-window app card titled `title`.
-  fn single_card(
-    app_key: &str,
-    window_id: Uuid,
-    title: &str,
-  ) -> CardSnapshot {
-    card(app_key, vec![window(window_id, title)])
+  /// Creates a single-window app card.
+  fn single_card(app_key: &str, window_id: Uuid) -> CardSnapshot {
+    card(app_key, vec![window(window_id)])
   }
 
   /// Creates a visible strip with the given cards.
@@ -1430,20 +1425,14 @@ mod tests {
     }
   }
 
-  /// Creates `count` single-window cards titled "1" to "n" in snapshot
-  /// order, along with their window IDs.
-  fn cards_with_titles(count: usize) -> (Vec<CardSnapshot>, Vec<Uuid>) {
+  /// Creates `count` single-window cards in snapshot order, along with
+  /// their window IDs.
+  fn single_window_cards(count: usize) -> (Vec<CardSnapshot>, Vec<Uuid>) {
     let ids: Vec<Uuid> = (0..count).map(|_| Uuid::new_v4()).collect();
     let cards = ids
       .iter()
       .enumerate()
-      .map(|(index, id)| {
-        single_card(
-          &format!("app-{}", index + 1),
-          *id,
-          &(index + 1).to_string(),
-        )
-      })
+      .map(|(index, id)| single_card(&format!("app-{}", index + 1), *id))
       .collect();
 
     (cards, ids)
@@ -1574,8 +1563,8 @@ mod tests {
     let w2 = Uuid::new_v4();
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(vec![
-      single_card("app-1", w1, "1"),
-      single_card("app-2", w2, "2"),
+      single_card("app-1", w1),
+      single_card("app-2", w2),
     ]));
 
     assert_eq!(
@@ -1626,9 +1615,7 @@ mod tests {
   fn appearing_card_fades_in_from_scaled_down_to_rest() {
     let window_id = Uuid::new_v4();
     let mut presenter = Presenter::new(config(), geometry());
-    presenter.apply_snapshot(strip(vec![single_card(
-      "app", window_id, "window",
-    )]));
+    presenter.apply_snapshot(strip(vec![single_card("app", window_id)]));
 
     let first = presenter.frame(0.0);
 
@@ -1654,14 +1641,13 @@ mod tests {
     let removed_id = Uuid::new_v4();
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(vec![
-      single_card("staying", staying_id, "1"),
-      single_card("removed", removed_id, "2"),
+      single_card("staying", staying_id),
+      single_card("removed", removed_id),
     ]));
     settle(&mut presenter);
 
-    presenter.apply_snapshot(strip(vec![single_card(
-      "staying", staying_id, "1",
-    )]));
+    presenter
+      .apply_snapshot(strip(vec![single_card("staying", staying_id)]));
     let fading = presenter.frame(0.016);
 
     let fading_layer = layer(&fading, removed_id);
@@ -1688,7 +1674,7 @@ mod tests {
   /// so the card tops are 53 and 219.
   #[test]
   fn reordered_card_slides_to_new_slot_and_settles_exactly() {
-    let (cards, ids) = cards_with_titles(6);
+    let (cards, ids) = single_window_cards(6);
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards.clone()));
     settle(&mut presenter);
@@ -1721,7 +1707,7 @@ mod tests {
   /// restores 32 deg and scale 1.0.
   #[test]
   fn hovering_straightens_card_and_leaving_restores_tilt() {
-    let (cards, ids) = cards_with_titles(6);
+    let (cards, ids) = single_window_cards(6);
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
@@ -1756,11 +1742,8 @@ mod tests {
   #[test]
   fn click_on_card_switches_to_the_card_with_all_windows() {
     let windows: Vec<Uuid> = (0..4).map(|_| Uuid::new_v4()).collect();
-    let card_windows: Vec<CardWindowSnapshot> = windows
-      .iter()
-      .enumerate()
-      .map(|(index, id)| window(*id, &format!("w{index}")))
-      .collect();
+    let card_windows: Vec<CardWindowSnapshot> =
+      windows.iter().copied().map(window).collect();
 
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(vec![card("chrome", card_windows)]));
@@ -1785,7 +1768,7 @@ mod tests {
   #[test]
   fn click_on_group_card_carries_the_whole_group_when_an_app_is_visible() {
     let front = Uuid::new_v4();
-    let mut window = window(front, "front");
+    let mut window = window(front);
     window.app_key = "beta".to_string();
     let grouped = CardSnapshot {
       app_keys: vec!["beta".to_string()],
@@ -1820,11 +1803,8 @@ mod tests {
   fn click_on_close_button_closes_all_windows_of_card() {
     let front = Uuid::new_v4();
     let back = Uuid::new_v4();
-    let (mut cards, _) = cards_with_titles(5);
-    cards.insert(
-      0,
-      card("chrome", vec![window(front, "front"), window(back, "back")]),
-    );
+    let (mut cards, _) = single_window_cards(5);
+    cards.insert(0, card("chrome", vec![window(front), window(back)]));
 
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
@@ -1845,7 +1825,7 @@ mod tests {
   /// (see the drag tests); releasing outside every card yields no intent.
   #[test]
   fn press_and_release_outside_every_card_yields_no_intent() {
-    let (cards, _) = cards_with_titles(6);
+    let (cards, _) = single_window_cards(6);
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
@@ -1868,7 +1848,7 @@ mod tests {
   /// down: card 0's front card slides from top y 53 to y 219.
   #[test]
   fn wheel_scrolls_only_when_cards_overflow_capacity() {
-    let (cards, ids) = cards_with_titles(2);
+    let (cards, ids) = single_window_cards(2);
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
@@ -1879,7 +1859,7 @@ mod tests {
     assert!(!unchanged.is_animating);
     assert_eq!(card_rect(&unchanged, ids[0]).y(), 385);
 
-    let (cards, ids) = cards_with_titles(7);
+    let (cards, ids) = single_window_cards(7);
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
@@ -1907,8 +1887,7 @@ mod tests {
   /// app icon is (20, 273, 81 x 81).
   #[test]
   fn card_width_scales_presenter_proportionally() {
-    let (mut cards, ids) = cards_with_titles(4);
-    cards[0] = single_card("work", ids[0], "Work");
+    let (cards, ids) = single_window_cards(4);
 
     let config = StageManagerConfig {
       card_width: 352,
@@ -1960,7 +1939,7 @@ mod tests {
   /// at y 53.
   #[test]
   fn wheel_while_all_cards_fit_does_not_leak_into_a_later_overflow() {
-    let (mut cards, ids) = cards_with_titles(5);
+    let (mut cards, ids) = single_window_cards(5);
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards.clone()));
     settle(&mut presenter);
@@ -1976,8 +1955,8 @@ mod tests {
 
     let extra_a = Uuid::new_v4();
     let extra_b = Uuid::new_v4();
-    cards.push(single_card("extra-a", extra_a, "6"));
-    cards.push(single_card("extra-b", extra_b, "7"));
+    cards.push(single_card("extra-a", extra_a));
+    cards.push(single_card("extra-b", extra_b));
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
 
@@ -1989,7 +1968,7 @@ mod tests {
   /// last.
   #[test]
   fn cards_are_emitted_with_bottom_slot_first() {
-    let (cards, ids) = cards_with_titles(3);
+    let (cards, ids) = single_window_cards(3);
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
@@ -2016,8 +1995,7 @@ mod tests {
   /// (16, 138, 38 x 38).
   #[test]
   fn card_rect_and_app_icon_match_worked_example() {
-    let (mut cards, ids) = cards_with_titles(6);
-    cards[0] = single_card("work", ids[0], "Work");
+    let (cards, ids) = single_window_cards(6);
 
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
@@ -2048,17 +2026,10 @@ mod tests {
     let front = Uuid::new_v4();
     let middle = Uuid::new_v4();
     let back = Uuid::new_v4();
-    let (mut cards, other_ids) = cards_with_titles(5);
+    let (mut cards, other_ids) = single_window_cards(5);
     cards.insert(
       0,
-      card(
-        "chrome",
-        vec![
-          window(front, "front-title"),
-          window(middle, "middle-title"),
-          window(back, "back-title"),
-        ],
-      ),
+      card("chrome", vec![window(front), window(middle), window(back)]),
     );
 
     let mut presenter = Presenter::new(config(), geometry());
@@ -2118,11 +2089,11 @@ mod tests {
     let a1 = Uuid::new_v4();
     let a2 = Uuid::new_v4();
     let b1 = Uuid::new_v4();
-    let mut alpha1 = window(a1, "a1");
+    let mut alpha1 = window(a1);
     alpha1.app_key = "alpha".to_string();
-    let mut alpha2 = window(a2, "a2");
+    let mut alpha2 = window(a2);
     alpha2.app_key = "alpha".to_string();
-    let mut beta1 = window(b1, "b1");
+    let mut beta1 = window(b1);
     beta1.app_key = "beta".to_string();
 
     let mut presenter = Presenter::new(config(), geometry());
@@ -2148,11 +2119,8 @@ mod tests {
   #[test]
   fn card_draws_at_most_three_layers() {
     let ids: Vec<Uuid> = (0..5).map(|_| Uuid::new_v4()).collect();
-    let windows: Vec<CardWindowSnapshot> = ids
-      .iter()
-      .enumerate()
-      .map(|(index, id)| window(*id, &format!("title-{index}")))
-      .collect();
+    let windows: Vec<CardWindowSnapshot> =
+      ids.iter().copied().map(window).collect();
 
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(vec![card("chrome", windows)]));
@@ -2181,7 +2149,7 @@ mod tests {
   ///   168.36 - 28.196 = 140.164 → 140 → (10, 140, 40 x 40).
   #[test]
   fn app_icon_rest_and_hover_rects_follow_card_scale() {
-    let (cards, ids) = cards_with_titles(6);
+    let (cards, ids) = single_window_cards(6);
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
@@ -2268,7 +2236,7 @@ mod tests {
   /// reports a drag.
   #[test]
   fn movement_below_threshold_stays_a_click() {
-    let (cards, ids) = cards_with_titles(6);
+    let (cards, ids) = single_window_cards(6);
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
@@ -2299,7 +2267,7 @@ mod tests {
   /// (-28, 241), its app icon moves by the same delta.
   #[test]
   fn dragging_moves_the_card_under_the_cursor_in_hover_pose() {
-    let (cards, ids) = cards_with_titles(6);
+    let (cards, ids) = single_window_cards(6);
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
@@ -2360,7 +2328,7 @@ mod tests {
   #[test]
   fn dragging_beyond_the_strip_follows_the_cursor_and_highlights_the_stage(
   ) {
-    let (cards, ids) = cards_with_titles(6);
+    let (cards, ids) = single_window_cards(6);
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
@@ -2416,7 +2384,7 @@ mod tests {
   #[test]
   fn releasing_over_the_stage_adds_the_card_and_inside_the_strip_cancels()
   {
-    let (cards, ids) = cards_with_titles(6);
+    let (cards, ids) = single_window_cards(6);
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
@@ -2470,9 +2438,9 @@ mod tests {
   fn dragging_a_group_card_to_the_stage_carries_the_whole_group() {
     let front = Uuid::new_v4();
     let back = Uuid::new_v4();
-    let mut front_window = window(front, "front");
+    let mut front_window = window(front);
     front_window.app_key = "beta".to_string();
-    let mut back_window = window(back, "back");
+    let mut back_window = window(back);
     back_window.app_key = "beta".to_string();
     let grouped = CardSnapshot {
       app_keys: vec!["beta".to_string()],
@@ -2498,7 +2466,7 @@ mod tests {
   /// input does not scroll the strip.
   #[test]
   fn cursor_leave_and_wheel_are_ignored_while_dragging() {
-    let (cards, ids) = cards_with_titles(7);
+    let (cards, ids) = single_window_cards(7);
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
@@ -2530,7 +2498,7 @@ mod tests {
   /// release afterwards yields no intent.
   #[test]
   fn dragged_card_leaving_the_snapshot_cancels_the_drag() {
-    let (cards, ids) = cards_with_titles(2);
+    let (cards, ids) = single_window_cards(2);
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
@@ -2540,8 +2508,7 @@ mod tests {
     presenter.on_cursor_move(140, 450);
     assert!(presenter.is_dragging());
 
-    presenter
-      .apply_snapshot(strip(vec![single_card("app-2", ids[1], "2")]));
+    presenter.apply_snapshot(strip(vec![single_card("app-2", ids[1])]));
 
     assert!(!presenter.is_dragging());
     assert_eq!(presenter.on_button_up(), None);
@@ -2565,7 +2532,7 @@ mod tests {
       .enumerate()
       .map(|(index, id)| CardWindowSnapshot {
         app_key: apps[index].to_string(),
-        ..window(*id, &format!("w{index}"))
+        ..window(*id)
       })
       .collect();
 
@@ -2598,9 +2565,9 @@ mod tests {
   fn group_card_draws_icons_in_front_window_order() {
     let a1 = Uuid::new_v4();
     let c1 = Uuid::new_v4();
-    let mut alpha = window(a1, "a1");
+    let mut alpha = window(a1);
     alpha.app_key = "alpha".to_string();
-    let mut gamma = window(c1, "c1");
+    let mut gamma = window(c1);
     gamma.app_key = "gamma".to_string();
 
     let mut presenter = Presenter::new(config(), geometry());
@@ -2627,7 +2594,7 @@ mod tests {
   /// as hovering), carrying its applications and all of its windows.
   #[test]
   fn context_menu_target_is_the_card_under_the_point() {
-    let (cards, ids) = cards_with_titles(6);
+    let (cards, ids) = single_window_cards(6);
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
@@ -2650,7 +2617,7 @@ mod tests {
   #[test]
   fn context_menu_target_of_group_card_returns_the_whole_group() {
     let front = Uuid::new_v4();
-    let mut window = window(front, "front");
+    let mut window = window(front);
     window.app_key = "beta".to_string();
     let grouped = CardSnapshot {
       app_keys: vec!["beta".to_string()],
@@ -2694,7 +2661,7 @@ mod tests {
       scale_factor: 1.0,
       working_area: Rect::from_xy(-1685, 0, 1920, 1030),
     };
-    let (cards, ids) = cards_with_titles(6);
+    let (cards, ids) = single_window_cards(6);
     let mut presenter = Presenter::new(config, geometry);
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
@@ -2739,7 +2706,7 @@ mod tests {
   /// A hidden strip produces an empty, non-animating frame.
   #[test]
   fn hidden_strip_emits_nothing() {
-    let (cards, _) = cards_with_titles(2);
+    let (cards, _) = single_window_cards(2);
     let mut presenter = Presenter::new(config(), geometry());
     let mut hidden = strip(cards);
     hidden.is_visible = false;
@@ -2755,7 +2722,7 @@ mod tests {
   /// runtime reports the window's picture as available.
   #[test]
   fn cards_start_without_picture_until_reported_available() {
-    let (cards, ids) = cards_with_titles(1);
+    let (cards, ids) = single_window_cards(1);
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
 
@@ -2778,7 +2745,7 @@ mod tests {
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(vec![card(
       "chrome",
-      vec![window(front, "front"), window(back, "back")],
+      vec![window(front), window(back)],
     )]));
 
     let initial = presenter.frame(0.0);
@@ -2809,7 +2776,7 @@ mod tests {
   /// are edge-faded.
   #[test]
   fn edge_faded_card_blurs_and_hovered_card_never_fades() {
-    let (cards, ids) = cards_with_titles(7);
+    let (cards, ids) = single_window_cards(7);
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
@@ -2846,7 +2813,7 @@ mod tests {
   /// 4 px at the top-right corner of the front card.
   #[test]
   fn close_button_is_emitted_only_while_hovered() {
-    let (cards, _) = cards_with_titles(6);
+    let (cards, _) = single_window_cards(6);
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
@@ -2890,7 +2857,7 @@ mod tests {
       side: StripSide::Right,
       ..config()
     };
-    let (cards, ids) = cards_with_titles(6);
+    let (cards, ids) = single_window_cards(6);
     let mut presenter = Presenter::new(config, geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
@@ -2913,8 +2880,7 @@ mod tests {
   fn availability_is_forgotten_when_window_leaves_all_cards() {
     let window_id = Uuid::new_v4();
     let mut presenter = Presenter::new(config(), geometry());
-    presenter
-      .apply_snapshot(strip(vec![single_card("app", window_id, "1")]));
+    presenter.apply_snapshot(strip(vec![single_card("app", window_id)]));
     presenter.set_picture_available(window_id, true);
     settle(&mut presenter);
 
@@ -2922,8 +2888,7 @@ mod tests {
     settle(&mut presenter);
 
     // The same window returns in a new card.
-    presenter
-      .apply_snapshot(strip(vec![single_card("app", window_id, "1")]));
+    presenter.apply_snapshot(strip(vec![single_card("app", window_id)]));
 
     let frame = presenter.frame(0.0);
 
@@ -2938,7 +2903,7 @@ mod tests {
   /// to y 467, so the front card moves from y 385 to y 485.
   #[test]
   fn set_geometry_relayouts_cards_to_new_slots() {
-    let (cards, ids) = cards_with_titles(2);
+    let (cards, ids) = single_window_cards(2);
     let mut presenter = Presenter::new(config(), geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
@@ -2976,16 +2941,14 @@ mod tests {
   fn returning_card_fades_back_in_and_settles() {
     let window_id = Uuid::new_v4();
     let mut presenter = Presenter::new(config(), geometry());
-    presenter
-      .apply_snapshot(strip(vec![single_card("app", window_id, "1")]));
+    presenter.apply_snapshot(strip(vec![single_card("app", window_id)]));
     settle(&mut presenter);
 
     presenter.apply_snapshot(strip(Vec::new()));
     presenter.frame(0.05);
 
     // The same app returns before its fade has settled.
-    presenter
-      .apply_snapshot(strip(vec![single_card("app", window_id, "1")]));
+    presenter.apply_snapshot(strip(vec![single_card("app", window_id)]));
 
     settle(&mut presenter);
     let settled = presenter.frame(0.0);
