@@ -3,9 +3,9 @@ use std::time::Duration;
 use tokio::task;
 use tracing::warn;
 use windows::{
-  core::PWSTR,
+  core::{w, PCWSTR, PWSTR},
   Win32::{
-    Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT},
+    Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, POINT, RECT},
     Graphics::Dwm::{
       DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
       DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -22,20 +22,21 @@ use windows::{
       },
       WindowsAndMessaging::{
         EnumWindows, GetAncestor, GetClassNameW, GetDesktopWindow,
-        GetForegroundWindow, GetLayeredWindowAttributes, GetShellWindow,
-        GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-        IsZoomed, SendNotifyMessageW, SetForegroundWindow,
-        SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPlacement,
-        SetWindowPos, ShowWindowAsync, WindowFromPoint, GA_ROOT,
-        GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_NOTOPMOST, HWND_TOP,
-        HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
-        LWA_COLORKEY, SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
-        SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
-        SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-        SW_SHOWNA, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_CLOSE, WPF_ASYNCWINDOWPLACEMENT, WS_DLGFRAME, WS_EX_LAYERED,
+        GetForegroundWindow, GetLayeredWindowAttributes, GetPropW,
+        GetShellWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+        IsWindowVisible, IsZoomed, RemovePropW, SendNotifyMessageW,
+        SetForegroundWindow, SetLayeredWindowAttributes, SetPropW,
+        SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
+        ShowWindowAsync, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE,
+        GW_OWNER, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+        LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY,
+        SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER,
+        SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA,
+        WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+        WPF_ASYNCWINDOWPLACEMENT, WS_DLGFRAME, WS_EX_LAYERED,
         WS_THICKFRAME,
       },
     },
@@ -51,6 +52,13 @@ use crate::{
 /// Magic number used to identify programmatic mouse inputs from our own
 /// process.
 pub(crate) const FOREGROUND_INPUT_IDENTIFIER: u32 = 6379;
+
+/// Name of the window property marking a Stage Manager live card.
+///
+/// A window property is readable by every process, so the watcher can
+/// tell live cards from other cloaked windows after the window manager
+/// crashed (`NativeWindowWindowsExt::is_live_card_marked`).
+const LIVE_CARD_MARKER: PCWSTR = w!("GlazeWM.StageLiveCard");
 
 /// Makes `hwnd` the foreground window.
 ///
@@ -505,6 +513,26 @@ impl NativeWindow {
     })
   }
 
+  /// Implements [`NativeWindowWindowsExt::set_live_card_marker`].
+  pub(crate) fn set_live_card_marker(&self, marked: bool) {
+    // SAFETY: `hwnd` is a valid window handle and the property name is a
+    // valid null-terminated string.
+    unsafe {
+      if marked {
+        let _ = SetPropW(self.hwnd(), LIVE_CARD_MARKER, HANDLE(1));
+      } else {
+        let _ = RemovePropW(self.hwnd(), LIVE_CARD_MARKER);
+      }
+    }
+  }
+
+  /// Implements [`NativeWindowWindowsExt::is_live_card_marked`].
+  pub(crate) fn is_live_card_marked(&self) -> bool {
+    // SAFETY: `hwnd` is a valid window handle and the property name is a
+    // valid null-terminated string.
+    unsafe { GetPropW(self.hwnd(), LIVE_CARD_MARKER) }.0 != 0
+  }
+
   /// Implements [`NativeWindowWindowsExt::mark_fullscreen`].
   pub(crate) fn mark_fullscreen(
     &self,
@@ -751,7 +779,9 @@ impl NativeWindow {
   /// be present even if the window isn't actually visible. The
   /// `DWMWA_CLOAKED` attribute is used to check whether these apps are
   /// visible.
-  fn is_cloaked(&self) -> crate::Result<bool> {
+  ///
+  /// Implements [`NativeWindowWindowsExt::is_cloaked`].
+  pub(crate) fn is_cloaked(&self) -> crate::Result<bool> {
     let mut cloaked = 0u32;
 
     unsafe {
@@ -866,4 +896,33 @@ fn desktop_window() -> NativeWindow {
   };
 
   NativeWindow::new(handle.0)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::NativeWindow;
+  use crate::platform_impl::StripWindow;
+
+  /// The live-card mark is a window property: set, reported, and removed
+  /// again; an unmarked window never reports one.
+  #[test]
+  fn live_card_marker_is_set_reported_and_removed() {
+    let window = StripWindow::new(0, 0, 10, 10).expect("strip window");
+    let native = NativeWindow::new(window.hwnd());
+
+    assert!(
+      !native.is_live_card_marked(),
+      "a fresh window is not a live card"
+    );
+
+    native.set_live_card_marker(true);
+    assert!(native.is_live_card_marked());
+
+    native.set_live_card_marker(false);
+    assert!(!native.is_live_card_marked());
+
+    // Removing an absent mark is harmless.
+    native.set_live_card_marker(false);
+    assert!(!native.is_live_card_marked());
+  }
 }

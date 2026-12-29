@@ -245,6 +245,33 @@ pub trait NativeWindowWindowsExt {
   /// This method is only available on Windows.
   fn set_cloaked(&self, cloaked: bool) -> crate::Result<()>;
 
+  /// Whether the window is cloaked (`DWMWA_CLOAKED`), by the window
+  /// manager or by the shell.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn is_cloaked(&self) -> crate::Result<bool>;
+
+  /// Marks or unmarks the window as a live card of the Stage Manager.
+  ///
+  /// The mark is a window property, so it outlives the window manager:
+  /// the watcher process reads it after a crash to minimize exactly the
+  /// windows that were live cards (`is_live_card_marked`).
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn set_live_card_marker(&self, marked: bool);
+
+  /// Whether the window is marked as a live card of the Stage Manager
+  /// (`set_live_card_marker`).
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn is_live_card_marked(&self) -> bool;
+
   /// Marks the window as fullscreen.
   ///
   /// Causes the native Windows taskbar to be moved to the bottom of the
@@ -393,6 +420,18 @@ impl NativeWindowWindowsExt for NativeWindow {
 
   fn set_cloaked(&self, cloaked: bool) -> crate::Result<()> {
     self.inner.set_cloaked(cloaked)
+  }
+
+  fn is_cloaked(&self) -> crate::Result<bool> {
+    self.inner.is_cloaked()
+  }
+
+  fn set_live_card_marker(&self, marked: bool) {
+    self.inner.set_live_card_marker(marked);
+  }
+
+  fn is_live_card_marked(&self) -> bool {
+    self.inner.is_live_card_marked()
   }
 
   fn mark_fullscreen(&self, fullscreen: bool) -> crate::Result<()> {
