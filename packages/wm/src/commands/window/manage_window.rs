@@ -55,12 +55,13 @@ pub fn manage_window(
   if let Some(window) = updated_window {
     info!("New window managed: {window}");
 
-    // A window that appears on the stage enters it: its focus switches
-    // the stage to it. Windows managed during startup, floats, minimized
-    // windows and windows on hidden workspaces never enter.
-    if intent::is_entering(state, &window, &config.value.stage_manager) {
-      state.stage_manager.note_entering(window.id());
-    }
+    // A window that appears on the stage enters it. When it already is
+    // the WM's focused container or holds the OS foreground, the stage
+    // switches right here, before the sync below lays it out, so its very
+    // first layout is the final one; otherwise its focus switches the
+    // stage. Windows managed during startup, floats, minimized windows
+    // and windows on hidden workspaces never enter.
+    intent::window_managed(&window, state, config);
 
     // The stage manager animates minimizes and restores with its own
     // flight pictures, so DWM plays no transition for the window.

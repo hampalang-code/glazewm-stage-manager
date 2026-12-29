@@ -4693,6 +4693,11 @@ Set-Content -Path "$dir\flight_done" -Value "done"
   /// Shows the fifth helper window (resizable, so the WM manages it as a
   /// tiling window) and manages it as a new window of the displayed
   /// workspace; returns it.
+  ///
+  /// The stage switches inside `manage_window`: the new window is the
+  /// WM's focused container, so no entering mark is left for a later focus
+  /// event — the switch already ran before the event's sync lays the
+  /// window out.
   fn manage_entering_window(fixture: &mut Fixture) -> WindowContainer {
     let dir = fixture.helper.dir.clone();
 
@@ -4703,6 +4708,9 @@ Set-Content -Path "$dir\flight_done" -Value "done"
     });
 
     fixture.state.set_has_initialized(true);
+    // Earlier phases' minimize events set this; the switch at manage time
+    // restarts the focus override afresh.
+    fixture.state.unmanaged_or_minimized_timestamp = None;
     crate::commands::window::manage_window(
       native_e.clone(),
       None,
@@ -4714,26 +4722,28 @@ Set-Content -Path "$dir\flight_done" -Value "done"
     let window_e = fixture.state.window_from_native(&native_e).unwrap();
     println!("new window managed: {window_e}");
     assert_eq!(window_e.state(), WindowState::Tiling);
-
-    // The new window entered the stage: its mark is consumed by its
-    // first focus event, and only once.
     assert!(
-      fixture.state.stage_manager.take_entering(window_e.id()),
-      "a new tiling window of the displayed workspace enters the stage"
+      fixture.state.unmanaged_or_minimized_timestamp.is_some(),
+      "the stage switched inside manage_window"
     );
-    assert!(!fixture.state.stage_manager.take_entering(window_e.id()));
+    assert!(
+      !fixture.state.stage_manager.take_entering(window_e.id()),
+      "a window that switched the stage at manage time keeps no entering \
+       mark"
+    );
 
     window_e
   }
 
-  /// Verifies the automatic stage switch: the focus event of the new
-  /// window switches the stage to it, every visible window of an
-  /// application outside its own application and group is minimized
-  /// natively (`SetMinimized`), and its minimize event makes its picture
-  /// fly into its card while the overlay window covers the working area;
-  /// the windows of the entering window's own application (window B) and
-  /// of its group (window D) stay visible, and the strip shows the new
-  /// card afterwards.
+  /// Verifies the automatic stage switch: a new window switches the stage
+  /// when it is managed, before its first layout — the other applications'
+  /// visible windows get a pending minimize at once (their WM state is
+  /// still visible, their recorded frame rect is the one they had on the
+  /// stage, and the windows of the entering window's own application and
+  /// group are untouched) — and the OS then minimizes them natively; the
+  /// minimize event makes the picture fly into its card from the recorded
+  /// rect while the overlay window covers the working area, and the strip
+  /// shows the new card afterwards.
   fn verify_automatic_switch(
     fixture: &mut Fixture,
     flight_window: &WindowContainer,
@@ -4744,32 +4754,71 @@ Set-Content -Path "$dir\flight_done" -Value "done"
     // The WM's sync spawns tasks on the runtime.
     let _runtime_guard = fixture.runtime_handle.clone().enter();
 
-    let window_e = manage_entering_window(fixture);
-
     let probe = FlightProbe::start(&dir, None);
-    intent::switch_stage_to_entering(
-      &mut fixture.state,
-      &window_e,
-      &fixture.user_config,
-    )
-    .unwrap();
+    let window_e = manage_entering_window(fixture);
 
     // The new window is a PowerShell window like window B (its own
     // application) and shares the placeholder application's group with
     // window D, so both stay visible; only the flight window (flight-app)
-    // is minimized. The minimize is asynchronous: the helper window
-    // becomes iconic, then its minimize event updates the WM state and
-    // reports the flight into the card.
+    // is minimized. The minimize is asynchronous: the WM requested it and
+    // the helper window becomes iconic, then its minimize event updates
+    // the WM state and reports the flight into the card.
+    let flight_window_id = flight_window.id();
+    assert!(
+      flight_window.is_minimize_pending(Instant::now()),
+      "the switch at manage time requested the flight window's minimize"
+    );
+    assert_eq!(flight_window.state(), WindowState::Tiling);
+    let recorded_rect =
+      flight_window.pending_minimize().unwrap().frame_rect;
+    println!(
+      "automatic switch: recorded frame rect of the flight window: \
+       {recorded_rect:?}"
+    );
+
+    for (window, what) in [
+      (&fixture.window_b, "own application"),
+      (&fixture.window_d, "group application"),
+    ] {
+      let window: WindowContainer = window.clone().into();
+      assert!(
+        !window.is_minimize_pending(Instant::now()),
+        "a window of the entering window's {what} is not minimized"
+      );
+    }
+
     let native_flight = NativeWindow::from_handle(fixture.windows.hwnd_d);
     wait_until("the flight window to minimize", || {
       native_flight.is_minimized().unwrap_or(false)
     });
+    assert!(
+      flight_window.is_minimize_pending(Instant::now()),
+      "the request stays pending until the WM's minimize event arrives"
+    );
     crate::events::handle_window_minimized(
       &native_flight,
       &mut fixture.state,
       &fixture.user_config,
     )
     .unwrap();
+    assert!(
+      !flight_window.is_minimize_pending(Instant::now()),
+      "the minimize event ends the request"
+    );
+
+    // The flight into the card starts from the frame rect the window had
+    // on the stage, recorded when its minimize was requested (its layout
+    // rect no longer is its own while pending).
+    assert!(
+      fixture
+        .state
+        .stage_manager
+        .pending_flights
+        .iter()
+        .any(|(_, flight)| flight.window_id == flight_window_id
+          && flight.window_rect == recorded_rect),
+      "the flight into the card must start from the recorded frame rect"
+    );
 
     fixture.sync();
     let report = probe.go();

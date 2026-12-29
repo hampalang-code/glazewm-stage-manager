@@ -65,15 +65,18 @@ pub enum StageIntent {
 /// Plans the commands an intent runs on the WM thread, in order: each
 /// command paired with the subject container ID it applies to (if any).
 ///
-/// `SwitchToCard` restores the card's windows back to front
-/// (`ToggleMinimized`), so that the front window's native restore is the
-/// last foreground grab, focuses the front window, and finally minimizes
-/// every visible window of the card's workspace that belongs to another
-/// application (`SetMinimized`). The minimizes come last because a
-/// minimize is asynchronous: the window's WM state only becomes
-/// `Minimized` when its OS event arrives, and any redraw of the
-/// workspace before that (the restores queue one) would see the window
-/// as visible and restore it again. `AddToStage` runs the same restores
+/// `SwitchToCard` first minimizes every visible window of the card's
+/// workspace that belongs to another application (`SetMinimized`), then
+/// restores the card's windows back to front (`ToggleMinimized`), so that
+/// the front window's native restore is the last foreground grab, and
+/// focuses the front window. The minimizes come first so that the stage
+/// switches without an intermediate layout in which the outgoing and the
+/// incoming windows share the screen: a minimize is asynchronous (the
+/// window's WM state only becomes `Minimized` when its OS event arrives),
+/// but while it is pending the window takes no part in the tiling layout
+/// and is never repositioned (`PendingMinimize`), and a redraw never
+/// restores it (`needs_native_restore`). The restored windows are laid
+/// out at their final rects at once. `AddToStage` runs the same restores
 /// and focus, without the minimizes. `CloseWindows` closes every window
 /// that is still in the tree, in order. The card's workspace is the
 /// workspace of its first window that is still in the tree; windows that
@@ -189,11 +192,11 @@ fn restore_commands(
 /// windows (front window first).
 ///
 /// The card's workspace is the workspace of its first window that is
-/// still in the tree; without such a window nothing happens. The card's
-/// windows are unminimized back to front, the first window still in the
-/// tree (the front window, normally) is focused, and last every other
-/// visible window of the workspace whose application is not one of the
-/// card's is minimized.
+/// still in the tree; without such a window nothing happens. First every
+/// other visible window of the workspace whose application is not one of
+/// the card's is minimized, then the card's windows are unminimized back
+/// to front and the first window still in the tree (the front window,
+/// normally) is focused (see [`commands_for`]).
 fn switch_commands(
   state: &WmState,
   app_keys: &[String],
@@ -209,18 +212,17 @@ fn switch_commands(
     return Vec::new();
   };
 
-  let mut commands = restore_commands(&card_windows);
+  let mut commands: Vec<(InvokeCommand, Option<Uuid>)> = workspace
+    .descendant_focus_order()
+    .filter_map(|container| container.as_window_container().ok())
+    .filter(|window| window.state() != WindowState::Minimized)
+    .filter(|window| {
+      !app_keys.contains(&window.native_properties().process_name)
+    })
+    .map(|window| (InvokeCommand::SetMinimized, Some(window.id())))
+    .collect();
 
-  commands.extend(
-    workspace
-      .descendant_focus_order()
-      .filter_map(|container| container.as_window_container().ok())
-      .filter(|window| window.state() != WindowState::Minimized)
-      .filter(|window| {
-        !app_keys.contains(&window.native_properties().process_name)
-      })
-      .map(|window| (InvokeCommand::SetMinimized, Some(window.id()))),
-  );
+  commands.extend(restore_commands(&card_windows));
 
   commands
 }
@@ -270,7 +272,7 @@ pub fn is_entering(
 /// Windows of the entering window's own application and of its
 /// [`StageManager::group_of`](crate::stage_manager::StageManager::group_of)
 /// group stay; minimized windows, hidden windows, windows whose minimize
-/// is already pending and windows on other workspaces are not included.
+/// is pending and windows on other workspaces are not included.
 /// Floating windows of other applications are included. The entering
 /// window itself is never included.
 pub fn windows_to_minimize_for(
@@ -282,6 +284,7 @@ pub fn windows_to_minimize_for(
   };
 
   let app_key = window.native_properties().process_name;
+  let now = Instant::now();
 
   let mut kept_app_keys: Vec<String> = state
     .stage_manager
@@ -300,7 +303,7 @@ pub fn windows_to_minimize_for(
         DisplayState::Hidden | DisplayState::Hiding
       )
     })
-    .filter(|other| !other.native_properties().is_minimized)
+    .filter(|other| !other.is_minimize_pending(now))
     .filter(|other| {
       !kept_app_keys.contains(&other.native_properties().process_name)
     })
@@ -340,6 +343,73 @@ pub fn switch_stage_to_entering(
   Ok(())
 }
 
+/// A newly managed window that enters the stage: when it already is the
+/// WM's focused container or holds the OS foreground, the stage switches
+/// to it right here — inside `manage_window`, before the event's
+/// `platform_sync` — so its very first layout is the final one (the other
+/// applications' windows are minimized at once and, pending, take no part
+/// in it, see [`enter_stage`]). Otherwise its mark is stored as for any
+/// entering window, and its focus event (or the foreground re-check)
+/// switches the stage.
+pub fn window_managed(
+  window: &WindowContainer,
+  state: &mut WmState,
+  config: &UserConfig,
+) {
+  #[cfg(target_os = "windows")]
+  let foreground = state.dispatcher.focused_window().ok();
+  #[cfg(not(target_os = "windows"))]
+  let foreground: Option<wm_platform::NativeWindow> = None;
+
+  enter_stage(window, state, config, foreground.as_ref());
+}
+
+/// Records a window that entered the stage ([`is_entering`]).
+///
+/// When the window already is the WM's focused container or holds the OS
+/// foreground (`foreground`), the stage switches to it right away — the
+/// window takes the WM focus first if needed — so no entering mark is
+/// left for a later focus event to switch a second time. Otherwise the
+/// mark is stored: the window's next accepted focus event
+/// (`handle_window_focused`) or the foreground re-check
+/// ([`recheck_entering_windows`]) switches the stage.
+///
+/// Note that `manage_window` makes a newly managed window the WM's
+/// focused container for its window rules, so in practice every new
+/// entering window switches at once; the mark remains for a window whose
+/// rules moved the focus elsewhere.
+fn enter_stage(
+  window: &WindowContainer,
+  state: &mut WmState,
+  config: &UserConfig,
+  foreground: Option<&wm_platform::NativeWindow>,
+) {
+  if !is_entering(state, window, &config.value.stage_manager) {
+    return;
+  }
+
+  let is_focused = state
+    .focused_container()
+    .is_some_and(|focused| focused.id() == window.id());
+  // `native()` lends a `Ref`; compare through a borrowed temporary so
+  // nothing below holds it.
+  let is_foreground =
+    foreground.is_some_and(|foreground| *foreground == *window.native());
+
+  if !(is_focused || is_foreground) {
+    state.stage_manager.note_entering(window.id());
+    return;
+  }
+
+  if !is_focused {
+    focus_activated_window(window, state);
+  }
+
+  if let Err(err) = switch_stage_to_entering(state, window, config) {
+    warn!("Could not switch the stage to {window}: {err}");
+  }
+}
+
 /// Records a window that was restored from `Minimized` on the WM thread.
 ///
 /// - The window enters the stage when it qualifies ([`is_entering`]). An
@@ -349,7 +419,7 @@ pub fn switch_stage_to_entering(
 ///   deliver only `MinimizeEnded`): when the window already is the focused
 ///   container or holds the OS foreground it takes the focus (if needed)
 ///   and the stage switches here, otherwise its next focus event switches
-///   it.
+///   it ([`enter_stage`]).
 /// - On a displayed workspace its picture flies out of its card
 ///   ([`StageManager::fly_from_card`]). A WM-initiated restore (the window
 ///   is still natively minimized) additionally defers the native restore
@@ -382,27 +452,7 @@ pub(crate) fn window_restored_with_foreground(
   config: &UserConfig,
   foreground: Option<&wm_platform::NativeWindow>,
 ) {
-  if is_entering(state, window, &config.value.stage_manager) {
-    let is_focused = state
-      .focused_container()
-      .is_some_and(|focused| focused.id() == window.id());
-    // `native()` lends a `Ref`; compare through a borrowed temporary so
-    // nothing below holds it.
-    let is_foreground =
-      foreground.is_some_and(|foreground| *foreground == *window.native());
-
-    if is_focused || is_foreground {
-      if !is_focused {
-        focus_restored_window(window, state);
-      }
-
-      if let Err(err) = switch_stage_to_entering(state, window, config) {
-        warn!("Could not switch the stage to {window}: {err}");
-      }
-    } else {
-      state.stage_manager.note_entering(window.id());
-    }
-  }
+  enter_stage(window, state, config, foreground);
 
   let Some(workspace) = window.workspace() else {
     return;
@@ -492,7 +542,7 @@ pub(crate) fn recheck_entering_windows_with_foreground(
     state.stage_manager.take_entering(window_id);
 
     if !is_focused {
-      focus_restored_window(&window, state);
+      focus_activated_window(&window, state);
     }
 
     if let Err(err) = switch_stage_to_entering(state, &window, config) {
@@ -503,11 +553,12 @@ pub(crate) fn recheck_entering_windows_with_foreground(
   state.stage_manager.drop_entering_recheck();
 }
 
-/// Makes a restored window the WM's focused container after the OS
-/// activated it without a foreground event reaching the WM: mirrors the
+/// Makes a window the WM's focused container after the OS activated it
+/// without a foreground event reaching the WM (a taskbar restore, a newly
+/// managed window that already holds the foreground): mirrors the
 /// manual-focus path of `handle_window_focused` (focus state and sync,
 /// focus effects, workspace z-order, `FocusChanged` event).
-fn focus_restored_window(window: &WindowContainer, state: &mut WmState) {
+fn focus_activated_window(window: &WindowContainer, state: &mut WmState) {
   set_focused_descendant(&window.clone().into(), None);
   state.is_focus_synced = true;
   state.pending_sync.queue_focused_effect_update();
@@ -524,7 +575,12 @@ fn focus_restored_window(window: &WindowContainer, state: &mut WmState) {
 /// Runs a strip intent on the WM thread.
 ///
 /// Switching and closing run the commands planned by [`commands_for`]
-/// one after another. Adding a card to the stage groups its applications
+/// one after another. A switch minimizes the other applications' windows
+/// first; each command is followed by a `platform_sync`, so the layout
+/// the restores produce already excludes the pending minimizes — the
+/// outgoing windows keep their rects until they vanish and the restored
+/// ones appear at their final rects, with no intermediate layout shared
+/// between them. Adding a card to the stage groups its applications
 /// with the applications that have a visible window in the card's
 /// workspace (taken from the tree before the restores run), runs the
 /// restores and the focus, and syncs the strips. Ungrouping changes the
@@ -620,6 +676,8 @@ fn sync_strips(
 
 #[cfg(test)]
 mod tests {
+  use std::time::Instant;
+
   use tokio::sync::mpsc;
   use uuid::Uuid;
   use wm_common::{
@@ -634,8 +692,9 @@ mod tests {
       Monitor, NonTilingWindow, RootContainer, TilingWindow, Workspace,
     },
     stage_manager::intent::{
-      commands_for, is_entering, recheck_entering_windows_with_foreground,
-      stage_group_keys, window_restored, window_restored_with_foreground,
+      commands_for, enter_stage, is_entering,
+      recheck_entering_windows_with_foreground, stage_group_keys,
+      window_restored, window_restored_with_foreground,
       windows_to_minimize_for, StageIntent,
     },
     traits::{CommonGetters, WindowGetters},
@@ -730,12 +789,12 @@ mod tests {
     values.iter().map(ToString::to_string).collect()
   }
 
-  /// Switching to the card restores the card's windows back to front,
-  /// focuses the front window, and then minimizes exactly the visible
-  /// windows of the other applications in the card's workspace (in focus
-  /// order). Windows of other applications elsewhere are untouched.
+  /// Switching to the card first minimizes exactly the visible windows of
+  /// the other applications in the card's workspace (in focus order), then
+  /// restores the card's windows back to front and focuses the front
+  /// window. Windows of other applications elsewhere are untouched.
   #[test]
-  fn switch_to_card_restores_and_focuses_then_minimizes_other_apps() {
+  fn switch_to_card_minimizes_other_apps_then_restores_and_focuses() {
     let tree = tree();
 
     let commands = commands_for(
@@ -749,6 +808,8 @@ mod tests {
     assert_eq!(
       commands,
       vec![
+        (InvokeCommand::SetMinimized, Some(tree.b1)),
+        (InvokeCommand::SetMinimized, Some(tree.c1)),
         (InvokeCommand::ToggleMinimized, Some(tree.a1)),
         (InvokeCommand::ToggleMinimized, Some(tree.a2)),
         (
@@ -758,14 +819,13 @@ mod tests {
           }),
           None,
         ),
-        (InvokeCommand::SetMinimized, Some(tree.b1)),
-        (InvokeCommand::SetMinimized, Some(tree.c1)),
       ]
     );
   }
 
   /// A grouped card keeps the visible windows of all its applications:
-  /// only the applications outside the card are minimized.
+  /// only the applications outside the card are minimized, before the
+  /// card's windows are restored.
   #[test]
   fn switch_to_group_card_keeps_visible_windows_of_its_apps() {
     let tree = tree();
@@ -802,6 +862,7 @@ mod tests {
     assert_eq!(
       commands,
       vec![
+        (InvokeCommand::SetMinimized, Some(tree.c1)),
         (InvokeCommand::ToggleMinimized, Some(tree.a1)),
         (InvokeCommand::ToggleMinimized, Some(tree.a2)),
         (
@@ -811,7 +872,6 @@ mod tests {
           }),
           None,
         ),
-        (InvokeCommand::SetMinimized, Some(tree.c1)),
       ]
     );
 
@@ -845,6 +905,8 @@ mod tests {
     assert_eq!(
       commands,
       vec![
+        (InvokeCommand::SetMinimized, Some(tree.b1)),
+        (InvokeCommand::SetMinimized, Some(tree.c1)),
         (InvokeCommand::ToggleMinimized, Some(tree.a2)),
         (
           InvokeCommand::Focus(InvokeFocusCommand {
@@ -853,8 +915,6 @@ mod tests {
           }),
           None,
         ),
-        (InvokeCommand::SetMinimized, Some(tree.b1)),
-        (InvokeCommand::SetMinimized, Some(tree.c1)),
       ]
     );
 
@@ -871,6 +931,8 @@ mod tests {
     assert_eq!(
       commands,
       vec![
+        (InvokeCommand::SetMinimized, Some(tree.b1)),
+        (InvokeCommand::SetMinimized, Some(tree.c1)),
         (InvokeCommand::ToggleMinimized, Some(tree.a1)),
         (
           InvokeCommand::Focus(InvokeFocusCommand {
@@ -879,8 +941,6 @@ mod tests {
           }),
           None,
         ),
-        (InvokeCommand::SetMinimized, Some(tree.b1)),
-        (InvokeCommand::SetMinimized, Some(tree.c1)),
       ]
     );
 
@@ -1183,7 +1243,10 @@ mod tests {
       .process_name("gamma".to_string())
       .call();
     gamma_pending.update_native_properties(|properties| {
-      properties.is_minimized = true;
+      properties.note_minimize_requested(
+        Instant::now(),
+        wm_platform::Rect::from_xy(0, 0, 0, 0),
+      );
     });
     let gamma_hidden = TilingWindow::mock()
       .title("gamma-hidden".to_string())
@@ -1469,6 +1532,65 @@ mod tests {
 
     assert_eq!(state.focused_container().unwrap().id(), beta.id());
     assert!(state.unmanaged_or_minimized_timestamp.is_none());
+    assert!(state.stage_manager.take_entering(alpha.id()));
+  }
+
+  /// A newly managed window that enters the stage switches the stage at
+  /// once when it already holds the OS foreground — it takes the WM focus
+  /// and no entering mark is left — and also when it already is the WM's
+  /// focused container, which `manage_window` makes of every new window
+  /// for its rules. Only a window that is neither keeps its mark, and
+  /// nothing is minimized until its focus event.
+  #[test]
+  fn managed_window_switches_at_once_when_foreground_or_focused() {
+    let config = restored_tree().4;
+
+    // The OS foreground, not yet the WM's focus: the switch runs at once.
+    let (mut state, alpha, beta, _gamma, _) = restored_tree();
+    set_focused_descendant(&beta.clone().into(), None);
+    enter_stage(
+      &alpha.clone().into(),
+      &mut state,
+      &config,
+      Some(&NativeWindow::from_handle(42)),
+    );
+    assert_eq!(state.focused_container().unwrap().id(), alpha.id());
+    assert!(
+      state.unmanaged_or_minimized_timestamp.is_some(),
+      "the stage switched at manage time"
+    );
+    assert!(
+      !state.stage_manager.take_entering(alpha.id()),
+      "no mark is left for a later focus"
+    );
+
+    // The WM's focused window (as `manage_window` leaves it), the OS
+    // foreground elsewhere: the switch runs at once as well.
+    let (mut state, alpha, _beta, _gamma, _) = restored_tree();
+    set_focused_descendant(&alpha.clone().into(), None);
+    enter_stage(
+      &alpha.clone().into(),
+      &mut state,
+      &config,
+      Some(&NativeWindow::from_handle(43)),
+    );
+    assert!(state.unmanaged_or_minimized_timestamp.is_some());
+    assert!(!state.stage_manager.take_entering(alpha.id()));
+
+    // Neither: the mark waits for the focus event.
+    let (mut state, alpha, beta, _gamma, _) = restored_tree();
+    set_focused_descendant(&beta.clone().into(), None);
+    enter_stage(
+      &alpha.clone().into(),
+      &mut state,
+      &config,
+      Some(&NativeWindow::from_handle(43)),
+    );
+    assert_eq!(state.focused_container().unwrap().id(), beta.id());
+    assert!(
+      state.unmanaged_or_minimized_timestamp.is_none(),
+      "nothing is minimized before the window is focused"
+    );
     assert!(state.stage_manager.take_entering(alpha.id()));
   }
 
