@@ -44,8 +44,14 @@ leaving the keyboard-driven tiling model.
 - **Still**: a card-sized GPU texture holding a window picture.
 - **Entering window**: a `Tiling` or `Fullscreen` window that becomes visible on its
   monitor's displayed workspace from outside the stage (newly managed, restored from
-  minimized, restored by a `focus`/`toggle-minimized` command). When it receives
-  focus, the stage switches to it (§3, *Automatic stage switch*).
+  minimized, restored by a `focus`/`toggle-minimized` command). When it is managed or
+  restored while already focused or in the OS foreground, the stage switches to it at
+  once; otherwise it switches when the window receives focus (§3, *Automatic stage
+  switch*).
+- **Pending minimize**: a minimize the WM requested from the OS whose event has not
+  arrived yet (at most 2 s). The window takes no part in the tiling layout and keeps
+  its rect until the OS minimizes it, so a stage switch never shows the outgoing and
+  the incoming windows sharing the screen (§3, *Stage switch*; §5).
 - **Flight**: the picture of a window travelling for 220 ms between the window's
   frame on the stage and its card: into the card when the window is minimized, out
   of the card when it is restored (§3, *Flights*).
@@ -233,29 +239,37 @@ A spring's duration is its 2 % settling time.
   px or more. On the close button it closes every window of the card (`CloseWindows`);
   elsewhere on the card it **switches stage** (`SwitchToCard`), see below. Windows beyond
   the three drawn layers are included.
-- **Stage switch.** `intent::commands_for` plans a `SwitchToCard` as: `ToggleMinimized` on
-  the card's windows back to front (least recently minimized first), so the front
-  window's native restore is the last foreground grab; then `Focus` on the front window;
-  then `SetMinimized` on every window of the card's workspace (the workspace of its front
-  window still in the tree) whose state is not `Minimized` and whose `process_name` is
-  none of the card's `stage_app_keys`, in focus order. The minimizes come last, and they
-  have to survive the asynchronous minimize: a window's WM state becomes `Minimized` only
-  when its OS event arrives (`handle_window_minimized`), and in the meantime the WM still
-  treats it as a visible window. `update_window_state` therefore records a requested
-  minimize in the window's cached `is_minimized` flag at once, and that flag guards every
-  path that would show the window again before its event arrives: `reposition_window`
-  does not restore it (`needs_native_restore` — the sibling redraw that another window's
-  minimize queues would otherwise restore it), and `windows_to_bring_to_front` skips it
-  (`set_z_order` shows the windows it reorders, `SWP_SHOWWINDOW`). The explicit restore
-  paths (`set_tiling`, `set_non_tiling` to a visible state) clear the flag again. Windows of the card's stage applications that are already visible stay
-  visible; windows of other applications on other workspaces are untouched; card windows
-  that left the tree are skipped, and a card whose windows are all gone yields no
-  command. Before running the commands, `apply_intent` records the subjects of the planned
-  `SetMinimized` commands (`StageManager::note_switch_minimized`), so their minimize
-  events do not detach their applications from the card's group (§3, *Groups*). It runs
-  the commands in order and then restarts the focus override
-  (`WmState::unmanaged_or_minimized_timestamp = now`), so that for 100 ms the OS focus
-  changes caused by the minimizes are reassigned to the WM's focus container
+- **Stage switch.** `intent::commands_for` plans a `SwitchToCard` as: `SetMinimized` on
+  every window of the card's workspace (the workspace of its front window still in the
+  tree) whose state is not `Minimized` and whose `process_name` is none of the card's
+  `stage_app_keys`, in focus order; then `ToggleMinimized` on the card's windows back to
+  front (least recently minimized first), so the front window's native restore is the last
+  foreground grab; then `Focus` on the front window. The minimizes come first so that the
+  switch never shows an intermediate layout in which the outgoing and the incoming windows
+  share the screen: a minimize is asynchronous — the window's WM state becomes `Minimized`
+  only when its OS event arrives (`handle_window_minimized`) — but from the moment the WM
+  requests it (`update_window_state`, after `ShowWindowAsync(SW_MINIMIZE)` succeeded) the
+  minimize is **pending** (`PendingMinimize` on the window's cached native properties:
+  the request time and the frame rect the window had then), and a pending window takes no
+  part in the tiling layout (its siblings take its space at once, see §5), is never
+  repositioned by a redraw and keeps its rect until the OS minimizes it. The pending
+  state also guards every path that would show the window again before its event arrives:
+  `reposition_window` does not restore it (`needs_native_restore` — the sibling redraw
+  that another window's minimize queues would otherwise restore it), and
+  `windows_to_bring_to_front` skips it (`set_z_order` shows the windows it reorders,
+  `SWP_SHOWWINDOW`). The explicit restore paths (`set_tiling`, `set_non_tiling` to a
+  visible state) clear the pending state again, and so do `handle_window_minimized` and
+  `handle_window_minimize_ended`, which refresh the cached flag from the OS. Windows of
+  the card's stage applications that are already visible stay visible; windows of other
+  applications on other workspaces are untouched; card windows that left the tree are
+  skipped, and a card whose windows are all gone yields no command. Before running the
+  commands, `apply_intent` records the subjects of the planned `SetMinimized` commands
+  (`StageManager::note_switch_minimized`), so their minimize events do not detach their
+  applications from the card's group (§3, *Groups*). It runs the commands in order — each
+  followed by a `platform_sync`, whose layout already excludes the pending windows, so
+  the restored windows are laid out at their final rects at once — and then restarts the
+  focus override (`WmState::unmanaged_or_minimized_timestamp = now`), so that for 100 ms
+  the OS focus changes caused by the minimizes are reassigned to the WM's focus container
   (`handle_window_focused::should_override_focus`). Foreground events are delivered
   asynchronously and can queue up behind the restores, so on Windows
   `handle_window_focused` also ignores an event whose window is no longer the foreground
@@ -263,7 +277,9 @@ A spring's duration is its 2 % settling time.
   must not be taken as a manual focus change. Card clicks and drag-to-stage
   restore the card's windows as the stage itself: `apply_intent` drops their
   entering marks (see *Automatic stage switch*), so their focus events never
-  switch stages a second time.
+  switch stages a second time. (The minimizes used to come last, to keep a
+  redraw from re-showing the windows about to be minimized; the pending state
+  closed that gap, so they can now come first.)
 - **Automatic stage switch.** A window **enters the stage** when it becomes
   visible on its monitor's displayed workspace from outside the stage:
   (a) it is newly managed (`manage_window`, after its window rules decided
@@ -279,35 +295,48 @@ A spring's duration is its 2 % settling time.
   between windows already on the stage, workspace switches (the activated
   workspace's windows are shown as they are) and windows moved between
   workspaces never enter, because none of them goes through those paths.
-  `StageManager` keeps the entering windows as marks; when such a window
-  **receives focus** — an OS focus event accepted by `handle_window_focused`
-  (not an override, not while paused) — the mark is consumed and the stage
-  switches to it (`intent::switch_stage_to_entering`): every other visible
-  window of that workspace (tiling, fullscreen and floating) whose
-  `process_name` is neither the entering window's own application nor in
-  its group (`StageManager::group_of`) is minimized with `SetMinimized`
-  semantics — the windows are recorded beforehand (`note_switch_minimized`,
-  so their minimize keeps the groups), windows whose minimize is already
-  pending, minimized and hidden windows are skipped, and the focus override
-  is restarted like for a card click (`intent::windows_to_minimize_for`
-  plans it). Focus stays on the entering window. An OS-initiated restore
-  (taskbar, Alt+Tab) activates the window without a foreground event necessarily
-  reaching the WM (a taskbar restore was observed to deliver only its
-  `MinimizeEnded` event, and at that moment the activation may not even have
-  happened yet). `intent::window_restored` therefore switches the stage right
-  away when the restored window already is the focused container or holds the
-  OS foreground (taking the WM focus in the latter case,
-  `focus_restored_window`), and otherwise stores the mark together with a
-  re-check deadline (`ENTERING_RECHECK_DELAY`, 150 ms). The WM loop runs
-  `intent::recheck_entering_windows` at that deadline: every marked window that
-  then is the focused container or the OS foreground takes the focus and
-  switches the stage, exactly like a focus event would have. A mark is dropped by
-  `StageManager::sync` once its window is not a visible tiling or fullscreen
-  window of a displayed workspace anymore (minimized, hidden, unmanaged, on
-  another workspace, or the stage manager disabled), so a stale mark can
-  never fire later. Consequently Alt+Tab to a minimized window, a taskbar
-  click on a card's application and a newly opened window all switch stages;
-  Alt+Tab or clicks between windows of the current stage do nothing extra.
+  A newly managed window that already is the WM's focused container or holds
+  the OS foreground switches the stage right inside `manage_window`
+  (`intent::window_managed`), before the event's `platform_sync`: the other
+  applications' windows get their pending minimize first, so the new window's
+  very first layout is the final one instead of shared and then final.
+  `manage_window` makes every new window the focused container for its
+  window rules, so in practice every new entering window switches this way;
+  the entering mark remains for a window whose rules moved the focus
+  elsewhere. Otherwise `StageManager` keeps the entering windows as marks;
+  when such a window **receives focus** — an OS focus event accepted by
+  `handle_window_focused` (not an override, not while paused) — the mark is
+  consumed and the stage switches to it (`intent::switch_stage_to_entering`):
+  every other visible window of that workspace (tiling, fullscreen and
+  floating) whose `process_name` is neither the entering window's own
+  application nor in its group (`StageManager::group_of`) is minimized with
+  `SetMinimized` semantics — the windows are recorded beforehand
+  (`note_switch_minimized`, so their minimize keeps the groups), windows
+  whose minimize is already pending, minimized and hidden windows are
+  skipped, and the focus override is restarted like for a card click
+  (`intent::windows_to_minimize_for` plans it). Focus stays on the entering
+  window. An OS-initiated restore (taskbar, Alt+Tab) activates the window
+  without a foreground event necessarily reaching the WM (a taskbar restore
+  was observed to deliver only its `MinimizeEnded` event, and at that moment
+  the activation may not even have happened yet). `intent::window_restored`
+  therefore switches the stage right away when the restored window already
+  is the focused container or holds the OS foreground (taking the WM focus
+  in the latter case, `focus_activated_window`; the decision is shared with
+  the manage-time switch, `intent::enter_stage`), and otherwise stores the
+  mark together with a re-check deadline (`ENTERING_RECHECK_DELAY`, 150 ms).
+  The WM loop runs `intent::recheck_entering_windows` at that deadline:
+  every marked window that then is the focused container or the OS
+  foreground takes the focus and switches the stage, exactly like a focus
+  event would have. A mark is dropped by `StageManager::sync` once its
+  window is not a visible tiling or fullscreen window of a displayed
+  workspace anymore (minimized, hidden, unmanaged, on another workspace, or
+  the stage manager disabled), so a stale mark can never fire later. An
+  OS-initiated restore (taskbar, Alt+Tab) shows the window at its old rect
+  and the WM moves it to its final rect at once — the layout excludes the
+  pending minimizes from the start, and the flight overlay masks the move.
+  Consequently Alt+Tab to a minimized window, a taskbar click on a card's
+  application and a newly opened window all switch stages; Alt+Tab or clicks
+  between windows of the current stage do nothing extra.
 - **Flights.** Windows fly between the stage and their cards; the OS plays
   no transition of its own because every managed window gets
   `DWMWA_TRANSITIONS_FORCEDISABLED` (`NativeWindowWindowsExt::disable_transitions`,
@@ -318,14 +347,19 @@ A spring's duration is its 2 % settling time.
   transform); the picture is the window's still, or the placeholder surface
   with its centered icon when there is none.
   - **Into the card** — every minimize of a window of a displayed
-    workspace, WM- or OS-initiated: `handle_window_minimized` captures the
-    window's last frame rect from the tree before the state changes (the
-    OS already minimized the window natively, so its native rect is gone)
-    and reports the flight (`StageManager::fly_to_card`). The flight is
-    forwarded to the strip **after** the snapshot that creates the card
-    (at the end of `StageManager::sync`), so it always finds its card;
-    a window without a card on the page flies to a card-sized rect at the
-    midpoint of the strip's inner edge and fades out.
+    workspace, WM- or OS-initiated: `handle_window_minimized` takes the
+    window's last frame rect before the state changes (the OS already
+    minimized the window natively, so its native rect is gone) and reports
+    the flight (`StageManager::fly_to_card`). For a minimize the WM
+    requested that is the frame rect recorded when the request was made
+    (`window_frame_rect` while the minimize is pending): by the time the
+    event arrives the layout has moved on without the window, and with
+    several windows minimized at once each one still flies from where it
+    was. For an OS-initiated minimize it is the tree's rect. The flight is
+    forwarded to the strip **after** the snapshot that creates the card (at
+    the end of `StageManager::sync`), so it always finds its card; a window
+    without a card on the page flies to a card-sized rect at the midpoint
+    of the strip's inner edge and fades out.
   - **Out of the card** — every restore of a window of a displayed
     workspace (`intent::window_restored`, called by `update_window_state`
     for a `Minimized → visible` change, which covers `handle_window_minimize_ended`
@@ -429,38 +463,86 @@ window event / command
 StageIntent  ◄────────────────────────────────────── on_button_up / drop / context menu
   → tokio::select! arm → intent::apply_intent
        commands_for → process_commands (switch, close, add to stage)
+       switch: SetMinimized the other apps' windows first (pending at once,
+       siblings redrawn without them), then ToggleMinimized back to front, Focus
        or StageManager::group / ungroup → platform_sync
-window minimized
-  → handle_window_minimized: record, fly_to_card (window rect from the tree)
+window minimize requested (SetMinimized / toggle-minimized command, switch)
+  → update_window_state: ShowWindowAsync(SW_MINIMIZE), PendingMinimize
+       recorded (request time, last frame rect), siblings queued for redraw
+  → platform_sync: layout without the pending windows; they are not repositioned
+window minimized (OS event)
+  → handle_window_minimized: flight from the recorded frame rect, request dropped,
+       state Minimized, record, fly_to_card
   → platform_sync forwards the flight after the snapshot
 window restored
   → update_window_state → intent::window_restored
-       mark entering; fly_from_card (before the snapshot); defer the
-       native restore when the window is still natively minimized
+       mark entering (or switch at once when focused / OS foreground);
+       fly_from_card (before the snapshot); defer the native restore when the
+       window is still natively minimized
   → tokio::select! arm at next_landing → flight::land_due
        native restore to the layout rect, focus, redraw → platform_sync
+new window managed
+  → manage_window → intent::window_managed: focused or OS foreground →
+       switch_stage_to_entering (the others' minimizes pending before the first layout)
+  → platform_sync lays the new window out at its final rect
 entering window focused
   → handle_window_focused: take_entering → switch_stage_to_entering
 entering window marked, no focus event (taskbar restore without one)
   → tokio::select! arm at next_entering_recheck (150 ms after the mark)
   → intent::recheck_entering_windows: window is the OS foreground →
-       take_entering, focus_restored_window, switch_stage_to_entering
+       take_entering, focus_activated_window, switch_stage_to_entering
        note_switch_minimized, SetMinimized the other applications' windows
   → platform_sync
+pending minimize expired without an OS event (hung window)
+  → tokio::select! arm at pending_minimize_expiry (2 s after the request)
+  → forget_expired_pending_minimizes: request and flag cleared, siblings
+       queued for redraw → platform_sync lays the window out again
 ```
 
+- **Pending minimizes and the layout.** A WM-initiated minimize is
+  asynchronous: `update_window_state` asks the OS (`ShowWindowAsync(SW_MINIMIZE)`)
+  and the window's WM state only becomes `Minimized` when its OS event arrives
+  (`handle_window_minimized`, typically 30–80 ms later). From the request on, the
+  window carries a `PendingMinimize` (request time and the frame rect it had
+  then) and **takes no part in the tiling layout**: the rect computation
+  (`impl_position_getters_as_resizable`) splits the parent among the container
+  and its siblings whose minimize is not pending, normalizing their tiling
+  sizes over the ones that take part and counting the inner gap only between
+  them, and each container follows its previous sibling that takes part — so
+  the siblings take the pending window's space at once (a tiling window's
+  minimize request queues its siblings for a redraw). The pending window
+  itself still has a rect (a container always takes part in its own) but no
+  redraw repositions it or brings it to front: it keeps its last rect until
+  the OS minimizes it, so the outgoing and the incoming windows of a stage
+  switch never share the screen. `tiling_children()` / `tiling_siblings()`
+  keep their meaning (every tiling child); the exclusion lives in the rect
+  computation and in `redraw_containers` only. The request ends when
+  `handle_window_minimized` / `handle_window_minimize_ended` refresh the
+  cached flag from the OS, or when an explicit restore shows the window again.
+  **Safety valve:** a request the OS did not complete within
+  `PENDING_MINIMIZE_TIMEOUT` (2 s) is no longer pending; the WM loop's timer
+  arm at `WmState::pending_minimize_expiry` runs
+  `forget_expired_pending_minimizes`, which clears the request and flag of a
+  window the OS did not minimize and queues its siblings for a redraw, so a
+  hung window is laid out again instead of being excluded forever (a window
+  the OS minimized after all only loses the request; its event still converts
+  it).
 - **WM thread.** `handle_window_minimized` records a window's minimize right after its
   state becomes `WindowState::Minimized` and reports it to
   `StageManager::window_minimized`, which detaches the window's application from its
   group unless the minimize was recorded by a stage switch; it also reports the
-  window's flight into its card from the frame rect the tree still knows at that
-  moment. A window restored from minimized (`update_window_state`) is marked entering
-  when it qualifies and flies out of its card; a WM-initiated restore (the window is
-  still natively minimized) additionally defers the native restore until the flight
-  lands, and the WM event loop lands it (`flight::land_due`) when the earliest
-  landing time elapses. An entering window's accepted focus event switches the stage
-  to it; when the OS activated it without a foreground event, the loop's second
-  timer arm (`next_entering_recheck`, 150 ms after the mark) runs
+  window's flight into its card from the frame rect it had before the state
+  changed — the one recorded when a WM-requested minimize was pending, otherwise
+  the one the tree still knows at that moment. A window restored from minimized
+  (`update_window_state`) is marked entering when it qualifies and flies out of
+  its card; a WM-initiated restore (the window is still natively minimized)
+  additionally defers the native restore until the flight lands, and the WM event
+  loop lands it (`flight::land_due`) when the earliest landing time elapses. A
+  newly managed entering window that already is the focused container or the OS
+  foreground switches the stage inside `manage_window`, before its first
+  `platform_sync`; an entering window's accepted focus event switches the stage
+  to it; when the OS activated it without a foreground event, the loop's timer
+  arm (`next_entering_recheck`, 150 ms after the mark) runs
   `intent::recheck_entering_windows`, which switches for a marked window that is
   the OS foreground. `StageManager::sync` runs
   inside `platform_sync`, which only runs while `PendingSync` has changes. Events that
@@ -475,11 +557,13 @@ entering window marked, no focus event (taskbar restore without one)
   strip threads.
 - **Intents.** Every intent is applied on the WM thread by `intent::apply_intent`, which
   turns a `SwitchToCard` or `CloseWindows` into the commands planned by `commands_for`
-  (each processed in order; a switch first records its `SetMinimized` subjects with
-  `StageManager::note_switch_minimized`), an `AddToStage` into a change of the stage
-  manager's groups (`stage_group_keys`), its commands, and `platform_sync`, and an
-  `UngroupCard` into a change of the groups followed by `platform_sync`, which rebuilds
-  the snapshots. A switch or an add-to-stage drops the entering marks of the windows it
+  (each processed in order, each followed by a `platform_sync`; a switch first
+  records its `SetMinimized` subjects with `StageManager::note_switch_minimized`
+  and minimizes them before restoring, so the layout the restores produce already
+  excludes them), an `AddToStage` into a change of the stage manager's groups
+  (`stage_group_keys`), its commands, and `platform_sync`, and an `UngroupCard`
+  into a change of the groups followed by `platform_sync`, which rebuilds the
+  snapshots. A switch or an add-to-stage drops the entering marks of the windows it
   restored (they are the stage, not entering it). A switch additionally restarts the
   focus override (§3).
 - **Strip thread.** Started by `StageRuntime` when a monitor first appears in a snapshot,
@@ -757,8 +841,16 @@ These were established by hands-on probes on Windows 11 and are load-bearing:
   window's `EVENT_SYSTEM_MINIMIZESTART` arrives later, and by then `IsIconic` is
   already true and the native frame rect is the minimized placement. The WM state
   becomes `Minimized` only in `handle_window_minimized`; the rect a flight starts from
-  is therefore taken from the tree (`window_frame_rect`, the layout rect with the
-  border delta) before the state changes, not from the native window.
+  is therefore not the native window's: for a WM-requested minimize it is the frame
+  rect recorded when the request was made (`window_frame_rect` while the minimize is
+  pending), for an OS-initiated one the tree's rect (the layout rect with the border
+  delta) before the state changes. Because the window stays visible and in the tree
+  until the event arrives, a redraw in that window would lay it out as a visible
+  window (and restore it natively) — the pending request is what excludes it from
+  the layout and from redraws (§5, *Pending minimizes and the layout*). A window
+  whose thread never processes the minimize would stay excluded forever; the
+  safety valve (`PENDING_MINIMIZE_TIMEOUT`, 2 s) forgets the request and lays the
+  window out again.
 - A restore is asynchronous in the other direction: `SetWindowPlacement(SW_RESTORE,
   WPF_ASYNCWINDOWPLACEMENT)` (`NativeWindowWindowsExt::restore(Some(&rect))`) returns
   before the window is visible, and `SetForegroundWindow` on an iconic window
@@ -811,12 +903,16 @@ A WM-initiated restore of a natively minimized helper window (`update_window_sta
 time and through the 450 ms the probe observes (overlay 1920 wide during the flight,
 235 after it), and the landing restores it; its `handle_window_minimize_ended` leaves
 the WM state unchanged. A new helper window shown and managed with the stage manager
-enabled is marked entering (consumed once); the switch minimizes the window of the
-application outside the entering window's own application and group (natively iconic,
-then `Minimized` in the tree), whose minimize event reports a flight (overlay 1920
-wide, 235 after it), while the windows of the entering window's own application and of
-its group stay visible and natively shown; the strip then shows the flight
-application's card first (a captured still, brightness 214, ahead of the group card).
+enabled switches the stage inside `manage_window` (the new window is the WM's
+focused container, so no entering mark is left): the window of the application
+outside the entering window's own application and group gets its pending minimize
+at once (WM state still `Tiling`, request time and its frame rect 1077–1498
+recorded, no native minimize yet), then becomes iconic; its minimize event ends the
+request, reports a flight starting from exactly that recorded rect (overlay 1920
+wide, 235 after it) and makes it `Minimized` in the tree, while the windows of the
+entering window's own application and of its group were never marked and stay
+visible and natively shown; the strip then shows the flight application's card
+first (a captured still, brightness 214, ahead of the group card).
 The menu owner pattern was first confirmed with a throwaway Win32 harness (hidden
 `WS_POPUP` owner: Escape returns 0, item clicks return the item ID, the foreground is
 restored, the next click is delivered). Hover, wheel paging, edge fade, stacking
@@ -831,7 +927,19 @@ and fullscreen windows of a displayed workspace, not floats, minimized, stowed,
 startup or paused windows), the automatic switch plan (`windows_to_minimize_for`: own
 application and group kept, floats of other applications included, minimized, hidden,
 pending and stowed windows skipped), the entering marks (consumed once, dropped by
-`sync` when the window stops qualifying or the stage manager is disabled), the deferred
+`sync` when the window stops qualifying or the stage manager is disabled), the
+manage-time switch (`enter_stage`: foreground or focused window switches at once,
+otherwise the mark is stored), the switch command order (`commands_for`: other
+applications minimized first, card restored back to front, front window focused),
+the pending minimize (the rect computation excluding a pending sibling with
+normalized sizes and gaps only between the laid-out containers in horizontal and
+vertical splits, the pending window's own rect, the re-inclusion after the timeout;
+`mark_minimize_pending` recording the request with the window's frame rect and
+queuing its siblings; the redraw skipping pending windows and bringing none of them
+to front; `window_frame_rect` returning the recorded rect; `needs_native_restore`
+with a pending and with an expired request; the minimize events ending the request;
+the safety valve `forget_expired_pending_minimizes` with `pending_minimize_expiry`),
+the deferred
 landings (`take_due_landings`, `next_landing`, `forget_flight`), `needs_native_restore`
 with an in-flight window, the flight motion (`flight::pose` at 0, half and full
 duration with worked rectangles and tilts, the inner-edge fallback and its fades, the
@@ -841,11 +949,14 @@ transform's geometry by `wm-platform` unit tests, as is the menu owner window (h
 activatable, destroyed with the strip).
 
 Not verified on real hardware: the automatic switch triggered by a real OS focus event
-(the smoke test calls `switch_stage_to_entering` directly because `handle_window_focused`
-compares against the real foreground window, which the test must not take), the stage
+(the smoke test manages the new window and the switch runs inside `manage_window`;
+`handle_window_focused` compares against the real foreground window, which the test
+must not take), the stage
 switch against real applications (the
 minimize → restore → focus sequence with the 100 ms focus override, in particular with
-slow or foreground-locking apps), the landing's native focus against real applications,
+slow or foreground-locking apps; in particular whether the outgoing windows really
+keep their rects until they vanish and the restored ones appear at their final rects),
+the hung-window safety valve against a real hung window, the landing's native focus against real applications,
 the detach-on-minimize rule against real minimize
 events, `AddToStage` applied by the real WM thread (the smoke test applies it in a mock),
 the flight deferral with several concurrent flights (a real card click restores several
