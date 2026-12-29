@@ -351,9 +351,15 @@ stage_manager:
   # Maximum number of cards shown in the strip at once (between 1 and 20).
   # Defaults to as many cards as fit on the monitor, at most 6.
   max_cards: 6
+
+  # Whether minimized windows are shown as live cards: they are cloaked
+  # (hidden by the shell) instead of being minimized, so they keep
+  # rendering and their card shows what they display right now.
+  live_cards: true
 ```
 
 - **Cards.** Minimized windows of the displayed workspace are grouped by application into one card per application, most recently minimized first. A card shows up to three stacked window layers, each with a still picture captured while its window was displayed (or a dark placeholder; the front layer also shows the window icon), plus the application icon.
+- **Live cards.** With `live_cards` on, a window minimized into the strip is cloaked instead of minimized, so it keeps rendering and its card updates live (an app that stops rendering while cloaked simply keeps its last picture). Live cards stay in the taskbar and Alt+Tab like minimized windows; activating one restores it. On exit and while paused they are turned into ordinary minimized windows.
 - **Switching stages.** Clicking a card restores its windows and minimizes every visible window of the other applications in the workspace, so the clicked card's applications become the stage. Windows of the card's own applications stay visible.
 - **Automatic stage switch.** A tiling or fullscreen window that enters the displayed workspace — a newly opened window, a restore from minimized, or an Alt+Tab/taskbar restore — switches the stage to it, minimizing the other applications' windows into their cards (the entering window's own application and group stay visible). Windows fly between the stage and their cards (220 ms) in both directions instead of playing the OS minimize/restore animation.
 - **Groups.** Dragging a card out of the strip and dropping it on the stage restores the card's windows and groups its applications with every application that has a visible window in the workspace, so their minimized windows share one card. A right click on a card opens a menu with `Ungroup` (only for a grouped card) and `Close all windows`; the hover close button also closes every window of the card.
