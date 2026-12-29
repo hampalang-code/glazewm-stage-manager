@@ -821,6 +821,10 @@ impl WindowManager {
       tracing::warn!("Failed to land deferred restores: {:?}", err);
     }
 
+    // Live cards are hidden by the shell's cloak, which outlives the WM:
+    // they become the minimized windows the user expects.
+    stage_manager::live_card::minimize_live_cards(&mut self.state);
+
     // Stop the stage manager strips and release their reservations, so
     // windows are restored to their unreserved rects on drop.
     self

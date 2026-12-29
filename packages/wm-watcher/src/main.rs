@@ -41,7 +41,26 @@ async fn main() -> anyhow::Result<()> {
         managed_handles.into_iter().map(NativeWindow::from_handle);
 
       for window in managed_windows {
-        if let Err(err) = window.show() {
+        // The window manager hides windows with the shell's cloak, which
+        // outlives it: uncloak them all, or they would stay invisible.
+        // A Stage Manager live card is meant to be minimized: the window
+        // manager marked it (a window property), so it is minimized here
+        // like the window manager itself would on exit.
+        let is_live_card = window.is_live_card_marked();
+
+        if is_live_card {
+          window.set_live_card_marker(false);
+        }
+
+        if let Err(err) = window.set_cloaked(false) {
+          tracing::warn!("Failed to uncloak window: {:?}", err);
+        }
+
+        if is_live_card {
+          if let Err(err) = window.minimize() {
+            tracing::warn!("Failed to minimize live card: {:?}", err);
+          }
+        } else if let Err(err) = window.show() {
           tracing::warn!("Failed to show window: {:?}", err);
         }
 

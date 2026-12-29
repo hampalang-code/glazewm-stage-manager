@@ -8,12 +8,18 @@ use wm_platform::NativeWindowWindowsExt;
 
 use crate::{
   commands::{window::run_window_rules, workspace::sort_workspaces},
+  stage_manager::live_card,
   traits::{CommonGetters, TilingSizeGetters, WindowGetters},
   user_config::UserConfig,
   wm::WindowManager,
   wm_state::WmState,
 };
 
+/// Reloads the user config and reconciles the WM with it.
+///
+/// Live cards follow the reloaded `stage_manager.live_cards`: when it got
+/// disabled, the cards that were live are minimized natively again; when
+/// enabled, the windows minimized so far are revived as live cards.
 pub fn reload_config(
   state: &mut WmState,
   config: &mut UserConfig,
@@ -24,11 +30,25 @@ pub fn reload_config(
   #[cfg(target_os = "windows")]
   let old_config = config.value.clone();
 
+  // The windows that are live cards now, in case the reloaded config
+  // turns live cards off: they become real minimizes below.
+  let live_cards = live_card::live_cards_to_minimize(state);
+
   // Re-evaluate user config file and set its values in state.
   config.reload()?;
 
   // Reconcile the stage manager strips with the reloaded config.
   state.stage_manager.apply_config(&config.value);
+
+  if state.stage_manager.live_cards_enabled() {
+    // Live cards just got enabled: the windows that were minimized so far
+    // become live cards too, so every card behaves the same.
+    live_card::revive_minimized(state);
+  } else {
+    // Live cards got disabled: the cards that were live are minimized
+    // natively again, as they would have been all along.
+    live_card::minimize_former_live_cards(state, live_cards);
+  }
 
   // Re-run window rules on all active windows.
   for window in state.windows() {

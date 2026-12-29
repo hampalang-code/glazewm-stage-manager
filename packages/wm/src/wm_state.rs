@@ -23,7 +23,7 @@ use crate::{
     WindowContainer, Workspace, WorkspaceTarget, PENDING_MINIMIZE_TIMEOUT,
   },
   pending_sync::PendingSync,
-  stage_manager::StageManager,
+  stage_manager::{self, StageManager},
   traits::{CommonGetters, PositionGetters, WindowGetters},
   user_config::UserConfig,
 };
@@ -182,6 +182,10 @@ impl WmState {
     for workspace in self.workspaces() {
       self.pending_sync.queue_workspace_to_reorder(workspace);
     }
+
+    // Windows that start minimized become live cards before the first
+    // sync, so their capture sessions start with the strips.
+    stage_manager::live_card::revive_minimized(self);
 
     platform_sync(self, config)?;
     self.has_initialized = true;
@@ -722,6 +726,11 @@ impl WmState {
 impl Drop for WmState {
   fn drop(&mut self) {
     let managed_windows = self.windows();
+
+    // Live cards are hidden by the shell's cloak, which outlives the WM:
+    // turn them into the minimized windows the user expects (cleanup does
+    // this too; this covers a drop without cleanup).
+    stage_manager::live_card::minimize_live_cards(self);
 
     for window in &managed_windows {
       // Redraw windows to their intended positions. On macOS, this will
