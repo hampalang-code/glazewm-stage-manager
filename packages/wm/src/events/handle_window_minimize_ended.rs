@@ -18,8 +18,10 @@ pub fn handle_window_minimize_ended(
   if let Some(window) = found_window {
     let is_minimized = try_warn!(window.native().is_minimized());
 
+    // The OS has decided: the cached flag follows it and a minimize the
+    // WM requested is no longer pending.
     window.update_native_properties(|properties| {
-      properties.is_minimized = is_minimized;
+      properties.set_minimized(is_minimized);
     });
 
     if !is_minimized && window.state() == WindowState::Minimized {

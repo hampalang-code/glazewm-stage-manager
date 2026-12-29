@@ -23,29 +23,38 @@ pub fn handle_window_minimized(
   // Update the window's state to be minimized.
   if let Some(window) = found_window {
     let is_minimized = try_warn!(window.native().is_minimized());
+    let is_newly_minimized =
+      is_minimized && window.state() != WindowState::Minimized;
 
+    // The minimize event arrives after the OS minimized the window
+    // natively, so its frame is only still known to the tree (or, for a
+    // minimize the WM requested, recorded when it was requested): capture
+    // it (and the monitor) before the state changes, for the flight of the
+    // window's picture into its card.
+    let flight = is_newly_minimized
+      .then(|| {
+        window
+          .workspace()
+          .filter(Workspace::is_displayed)
+          .and_then(|_| {
+            let from_rect = window_frame_rect(&window).ok()?;
+            let device_name = window
+              .monitor()
+              .map(|monitor| monitor.native_properties().device_name)?;
+
+            Some((device_name, from_rect))
+          })
+      })
+      .flatten();
+
+    // The OS has decided: the cached flag follows it and a minimize the
+    // WM requested is no longer pending.
     window.update_native_properties(|properties| {
-      properties.is_minimized = is_minimized;
+      properties.set_minimized(is_minimized);
     });
 
-    if is_minimized && window.state() != WindowState::Minimized {
+    if is_newly_minimized {
       info!("Window minimized: {window}");
-
-      // The minimize event arrives after the OS minimized the window
-      // natively, so its frame is only still known to the tree: capture
-      // it (and the monitor) before the state changes, for the flight of
-      // the window's picture into its card.
-      let flight = window
-        .workspace()
-        .filter(Workspace::is_displayed)
-        .and_then(|_| {
-          let from_rect = window_frame_rect(&window).ok()?;
-          let device_name = window
-            .monitor()
-            .map(|monitor| monitor.native_properties().device_name)?;
-
-          Some((device_name, from_rect))
-        });
 
       let window = update_window_state(
         window.clone(),
@@ -135,17 +144,93 @@ fn is_shown_with_other_group_app(
 
 #[cfg(test)]
 mod tests {
+  use std::time::Instant;
+
   use tokio::sync::mpsc;
   use wm_common::WindowState;
-  use wm_platform::Dispatcher;
+  use wm_platform::{
+    Dispatcher, NativeWindow, NativeWindowWindowsExt, Rect,
+  };
 
+  use super::{handle_window_minimized, is_shown_with_other_group_app};
   use crate::{
     commands::container::attach_container,
-    events::handle_window_minimized::is_shown_with_other_group_app,
+    events::handle_window_minimize_ended::handle_window_minimize_ended,
     models::{Monitor, RootContainer, TilingWindow, Workspace},
     traits::WindowGetters,
+    user_config::UserConfig,
     wm_state::WmState,
   };
+
+  /// A user config with the stage manager enabled.
+  fn enabled_config() -> UserConfig {
+    let config_path = std::env::temp_dir().join(format!(
+      "glazewm-minimize-events-test-{}.yaml",
+      uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&config_path, "stage_manager:\n  enabled: true\n")
+      .unwrap();
+    let config = UserConfig::new(Some(config_path.clone())).unwrap();
+    let _ = std::fs::remove_file(&config_path);
+    config
+  }
+
+  /// A displayed workspace with one visible tiling window (native handle
+  /// 42), in a WM state.
+  fn single_window_tree() -> (WmState, TilingWindow) {
+    let window = TilingWindow::mock()
+      .native(NativeWindow::from_handle(42))
+      .call();
+    let workspace = Workspace::mock()
+      .tiling_containers(vec![window.clone().into()])
+      .call();
+    let monitor = Monitor::mock().workspaces(vec![workspace]).call();
+    let root = RootContainer::new();
+    attach_container(&monitor.clone().into(), &root.clone().into(), None)
+      .unwrap();
+
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    let mut state = WmState::new(Dispatcher::mock(), event_tx, exit_tx);
+    state.root_container = root;
+
+    (state, window)
+  }
+
+  /// A window's minimize events refresh the cached minimize flag from the
+  /// OS and drop a pending minimize request: the OS has decided, so the
+  /// window takes part in the layout again when it was not minimized after
+  /// all (a mock handle is never iconic).
+  #[test]
+  fn minimize_events_drop_a_pending_request() {
+    let (mut state, window) = single_window_tree();
+    let native = NativeWindow::from_handle(42);
+    let config = enabled_config();
+
+    for is_minimize_start in [true, false] {
+      window.update_native_properties(|properties| {
+        properties.note_minimize_requested(
+          Instant::now(),
+          Rect::from_xy(0, 0, 1, 1),
+        );
+      });
+      assert!(window.is_minimize_pending(Instant::now()));
+
+      if is_minimize_start {
+        handle_window_minimized(&native, &mut state, &config).unwrap();
+      } else {
+        handle_window_minimize_ended(&native, &mut state, &config)
+          .unwrap();
+      }
+
+      assert!(
+        !window.is_minimize_pending(Instant::now()),
+        "the event drops the pending request"
+      );
+      assert!(!window.native_properties().is_minimized);
+      assert_eq!(window.state(), WindowState::Tiling);
+    }
+  }
 
   /// Windows of the mock tree: `a1` (`alpha`, minimized on the displayed
   /// workspace), `b1` (`beta`, visible on the displayed workspace) and

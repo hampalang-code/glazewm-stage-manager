@@ -1,10 +1,16 @@
+use std::time::Instant;
+
 use anyhow::Context;
 use tracing::{info, warn};
 use wm_common::WindowState;
 
 use crate::{
-  commands::container::{
-    move_container_within_tree, replace_container, resize_tiling_container,
+  commands::{
+    container::{
+      move_container_within_tree, replace_container,
+      resize_tiling_container,
+    },
+    general::window_frame_rect,
   },
   models::{Container, InsertionTarget, WindowContainer},
   stage_manager::intent,
@@ -98,7 +104,7 @@ fn set_tiling(
   // A tiling window is visible: drop a pending minimize (set when the WM
   // asked the OS to minimize it) so the redraw may restore it natively.
   tiling_window.update_native_properties(|properties| {
-    properties.is_minimized = false;
+    properties.set_minimized(false);
   });
 
   // Replace the original window with the created tiling window.
@@ -154,20 +160,15 @@ fn set_non_tiling(
     // a `queue_state_change` method to `PendingSync`.
     //
     // The result is bound first: `native()` lends a `Ref` that lives for
-    // the whole `match`, and the cached flag below needs a mutable
+    // the whole `match`, and the cached properties below need a mutable
     // borrow.
     let minimized = window.native().minimize();
 
     match minimized {
-      Ok(()) => {
-        // The OS minimize is asynchronous and the window's state only
-        // becomes `Minimized` once its event arrives. Record the pending
-        // minimize now, so that nothing (e.g. a z-order update, which
-        // shows the window) restores the window in the meantime.
-        window.update_native_properties(|properties| {
-          properties.is_minimized = true;
-        });
-      }
+      // The OS minimize is asynchronous: mark it pending now, so that the
+      // window leaves the layout at once and nothing (e.g. a z-order
+      // update, which shows the window) restores it before its event.
+      Ok(()) => mark_minimize_pending(&window, state),
       Err(err) => warn!("Failed to minimize window: {}", err),
     }
 
@@ -193,7 +194,7 @@ fn set_non_tiling(
       // The window is about to be visible again (never minimized here):
       // drop the pending minimize so the redraw may restore it natively.
       window.update_native_properties(|properties| {
-        properties.is_minimized = false;
+        properties.set_minimized(false);
       });
 
       window.set_state(target_state);
@@ -204,12 +205,17 @@ fn set_non_tiling(
     WindowContainer::TilingWindow(window) => {
       let parent = window.parent().context("No parent")?;
 
-      // Reached for `Minimized` only when a minimize is already pending;
-      // for every other target the window is about to be visible, so the
-      // pending minimize is dropped and the redraw may restore it.
-      if target_state != WindowState::Minimized {
+      // Reached for `Minimized` only when the minimize was already
+      // requested or confirmed: no minimize is pending anymore either
+      // way, and for every other target the window is about to be
+      // visible, so the redraw may restore it natively.
+      if target_state == WindowState::Minimized {
         window.update_native_properties(|properties| {
-          properties.is_minimized = false;
+          properties.set_minimized(true);
+        });
+      } else {
+        window.update_native_properties(|properties| {
+          properties.set_minimized(false);
         });
       }
 
@@ -248,5 +254,154 @@ fn set_non_tiling(
 
       Ok(non_tiling_window.into())
     }
+  }
+}
+
+/// Marks a minimize the OS accepted as pending
+/// ([`PendingMinimize`](crate::models::PendingMinimize)): the window's WM
+/// state only becomes `Minimized` once its OS event arrives, and until
+/// then it takes no part in the tiling layout and is never repositioned.
+///
+/// Its last frame rect is recorded — the flight into its card starts from
+/// it, since the native rect is gone once the OS minimized the window —
+/// and the tiling siblings of a tiling window are queued for a redraw, so
+/// they take its space at once instead of after the event.
+pub(crate) fn mark_minimize_pending(
+  window: &WindowContainer,
+  state: &mut WmState,
+) {
+  let frame_rect = window_frame_rect(window).unwrap_or_else(|err| {
+    warn!("Could not record the frame rect of {window}: {err}");
+    window.native_properties().frame
+  });
+
+  window.update_native_properties(|properties| {
+    properties.note_minimize_requested(Instant::now(), frame_rect);
+  });
+
+  // A floating or fullscreen window leaves the tiling layout unchanged.
+  if window.as_tiling_container().is_ok() {
+    if let Some(parent) = window.parent() {
+      state
+        .pending_sync
+        .queue_containers_to_redraw(parent.tiling_children());
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::time::Instant;
+
+  use tokio::sync::mpsc;
+  use wm_common::WindowState;
+  use wm_platform::{Dispatcher, Rect};
+
+  use super::{mark_minimize_pending, update_window_state};
+  use crate::{
+    commands::container::attach_container,
+    models::{Monitor, RootContainer, TilingWindow, Workspace},
+    traits::WindowGetters,
+    user_config::UserConfig,
+    wm_state::WmState,
+  };
+
+  /// A WM state with a displayed workspace of three tiling windows `a`,
+  /// `b` and `c` of equal size, and a user config with the stage manager
+  /// enabled.
+  #[allow(clippy::type_complexity)]
+  fn tiling_tree() -> (WmState, TilingWindow, TilingWindow, UserConfig) {
+    let a = TilingWindow::mock().title("a".to_string()).call();
+    let b = TilingWindow::mock().title("b".to_string()).call();
+    let c = TilingWindow::mock().title("c".to_string()).call();
+
+    let workspace = Workspace::mock()
+      .tiling_containers(vec![
+        a.clone().into(),
+        b.clone().into(),
+        c.clone().into(),
+      ])
+      .call();
+    let monitor = Monitor::mock().workspaces(vec![workspace]).call();
+    let root = RootContainer::new();
+    attach_container(&monitor.clone().into(), &root.clone().into(), None)
+      .unwrap();
+
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    let mut state = WmState::new(Dispatcher::mock(), event_tx, exit_tx);
+    state.root_container = root;
+
+    let config_path = std::env::temp_dir().join(format!(
+      "glazewm-pending-minimize-test-{}.yaml",
+      uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&config_path, "stage_manager:\n  enabled: true\n")
+      .unwrap();
+    let config = UserConfig::new(Some(config_path.clone())).unwrap();
+    let _ = std::fs::remove_file(&config_path);
+
+    (state, b, c, config)
+  }
+
+  /// Sorted titles of the windows queued for a redraw.
+  fn redraw_titles(state: &WmState) -> Vec<String> {
+    let mut titles: Vec<String> = state
+      .windows_to_redraw()
+      .iter()
+      .map(|window| window.native_properties().title)
+      .collect();
+    titles.sort();
+    titles
+  }
+
+  /// A minimize the OS accepted is pending at once: the window keeps its
+  /// WM state and its last frame rect (the flight into its card starts
+  /// from it), and its siblings are queued for a redraw so they take its
+  /// space before the OS minimized it.
+  #[test]
+  fn accepted_minimize_is_marked_pending_and_redraws_the_siblings() {
+    let (mut state, b, _c, _config) = tiling_tree();
+    let now = Instant::now();
+    assert!(!b.is_minimize_pending(now));
+
+    mark_minimize_pending(&b.clone().into(), &mut state);
+
+    assert!(
+      b.is_minimize_pending(now),
+      "the minimize is pending before its OS event"
+    );
+    assert!(b.native_properties().is_minimized);
+    assert_eq!(
+      b.state(),
+      WindowState::Tiling,
+      "the WM state only changes once the OS event arrives"
+    );
+    assert_eq!(
+      b.pending_minimize().unwrap().frame_rect,
+      Rect::from_xy(560, 0, 560, 1000),
+      "the middle window of three keeps its last frame rect"
+    );
+    assert_eq!(redraw_titles(&state), vec!["a", "b", "c"]);
+  }
+
+  /// A minimize the OS refused (a window that cannot be minimized) leaves
+  /// no pending marker and queues no redraw: nothing is pending.
+  #[test]
+  fn refused_minimize_leaves_nothing_pending() {
+    let (mut state, b, _c, config) = tiling_tree();
+
+    let window = update_window_state(
+      b.clone().into(),
+      WindowState::Minimized,
+      &mut state,
+      &config,
+    )
+    .unwrap();
+
+    assert!(!window.is_minimize_pending(Instant::now()));
+    assert!(!window.native_properties().is_minimized);
+    assert_eq!(window.state(), WindowState::Tiling);
+    assert_eq!(redraw_titles(&state), Vec::<String>::new());
   }
 }

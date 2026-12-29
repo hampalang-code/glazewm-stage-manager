@@ -1,11 +1,11 @@
-use std::cell::Ref;
+use std::{cell::Ref, time::Instant};
 
 use ambassador::delegatable_trait;
 use wm_common::{ActiveDrag, DisplayState, WindowRuleConfig, WindowState};
 use wm_platform::{LengthValue, NativeWindow, Rect, RectDelta};
 
 use crate::{
-  models::{NativeWindowProperties, Workspace},
+  models::{NativeWindowProperties, PendingMinimize, Workspace},
   traits::CommonGetters,
   user_config::UserConfig,
 };
@@ -166,6 +166,23 @@ pub trait WindowGetters: CommonGetters {
   fn update_native_properties<F>(&self, updater: F)
   where
     F: FnOnce(&mut NativeWindowProperties);
+
+  /// The minimize the WM requested and the OS has not completed yet, if
+  /// any (see [`PendingMinimize`]).
+  fn pending_minimize(&self) -> Option<PendingMinimize> {
+    self.native_properties().pending_minimize
+  }
+
+  /// Whether a minimize the WM requested is still pending at `now`: the OS
+  /// was asked to minimize the window less than
+  /// [`PENDING_MINIMIZE_TIMEOUT`](crate::models::PENDING_MINIMIZE_TIMEOUT)
+  /// ago and its `Minimized` event has not arrived yet. Such a window
+  /// takes no part in the tiling layout and is not repositioned.
+  fn is_minimize_pending(&self, now: Instant) -> bool {
+    self
+      .pending_minimize()
+      .is_some_and(|pending| pending.is_pending_at(now))
+  }
 }
 
 /// Implements the `WindowGetters` trait for a given struct.
@@ -275,6 +292,12 @@ macro_rules! impl_window_getters {
         F: FnOnce(&mut NativeWindowProperties),
       {
         updater(&mut self.0.borrow_mut().native_properties);
+      }
+
+      fn pending_minimize(
+        &self,
+      ) -> Option<$crate::models::PendingMinimize> {
+        self.0.borrow().native_properties.pending_minimize.clone()
       }
     }
   };
