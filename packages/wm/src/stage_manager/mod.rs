@@ -2,6 +2,7 @@ pub mod flight;
 pub mod groups;
 pub mod intent;
 pub mod layout;
+pub mod live_card;
 pub mod presenter;
 #[cfg(target_os = "windows")]
 mod runtime;
@@ -99,6 +100,16 @@ pub struct StageManager {
   /// the card lands, mapped to the landing time (`flight::land_due`).
   in_flight: HashMap<Uuid, Instant>,
 
+  /// Live cards: minimized windows that are natively restored and cloaked
+  /// instead of natively minimized, so they keep rendering for their
+  /// cards (`stage_manager::live_card`). Every other part of the WM
+  /// treats them like any minimized window.
+  live_cards: HashSet<Uuid>,
+
+  /// Whether minimized windows become live cards: the stage manager is
+  /// enabled and supported, and `stage_manager.live_cards` is set.
+  live_cards_enabled: bool,
+
   /// Flights into a card waiting to be sent to the strip threads.
   ///
   /// They are forwarded at the end of [`StageManager::sync`], after the
@@ -136,6 +147,8 @@ impl StageManager {
       entering: HashSet::new(),
       entering_recheck: None,
       in_flight: HashMap::new(),
+      live_cards: HashSet::new(),
+      live_cards_enabled: false,
       pending_flights: Vec::new(),
       intent_tx,
       intent_rx: Some(intent_rx),
@@ -331,6 +344,48 @@ impl StageManager {
       .collect()
   }
 
+  /// Whether minimized windows become live cards: set by
+  /// [`StageManager::apply_config`] from `stage_manager.live_cards` while
+  /// the strips are running.
+  pub fn live_cards_enabled(&self) -> bool {
+    self.live_cards_enabled
+  }
+
+  /// Enables or disables live cards; disabling drops every mark, so the
+  /// caller converts the windows that were live cards first (see
+  /// `live_card::minimize_live_cards`).
+  pub(crate) fn enable_live_cards(&mut self, enabled: bool) {
+    self.live_cards_enabled = enabled;
+
+    if !enabled {
+      self.live_cards.clear();
+    }
+  }
+
+  /// Whether `window_id` is a live card: minimized in the WM, natively
+  /// restored and cloaked.
+  pub fn is_live_card(&self, window_id: Uuid) -> bool {
+    self.live_cards.contains(&window_id)
+  }
+
+  /// IDs of the current live cards.
+  pub fn live_cards(&self) -> impl Iterator<Item = Uuid> + '_ {
+    self.live_cards.iter().copied()
+  }
+
+  /// Marks `window_id` as a live card, right after its window was cloaked
+  /// and its WM state became `Minimized`.
+  pub(crate) fn mark_live_card(&mut self, window_id: Uuid) {
+    self.live_cards.insert(window_id);
+  }
+
+  /// Takes the live-card mark of `window_id`, returning whether it had
+  /// one: the window is about to be visible again, and whatever uncloaks
+  /// it is the caller's business (`stage_manager::live_card`).
+  pub(crate) fn take_live_card(&mut self, window_id: Uuid) -> bool {
+    self.live_cards.remove(&window_id)
+  }
+
   /// Records that a window became minimized, making it the most recently
   /// minimized window.
   pub fn record_minimized(&mut self, window_id: Uuid) {
@@ -416,6 +471,15 @@ impl StageManager {
     &self.minimize_order
   }
 
+  /// Live cards, as used when building snapshots.
+  ///
+  /// Only for tests that build snapshots directly; the runtime is fed
+  /// through [`StageManager::sync`].
+  #[cfg(test)]
+  pub fn live_cards_set(&self) -> &HashSet<Uuid> {
+    &self.live_cards
+  }
+
   /// Moves the recorded time of every switch-minimized window id `age`
   /// into the past, so the expiry rule can be checked without waiting.
   #[cfg(test)]
@@ -472,6 +536,7 @@ impl StageManager {
       }
 
       if !stage_manager.enabled {
+        self.enable_live_cards(false);
         return;
       }
 
@@ -480,10 +545,12 @@ impl StageManager {
           "The Stage Manager requires Windows 11 or newer; the strip is \
            disabled."
         );
+        self.enable_live_cards(false);
         return;
       }
 
       info!("Starting stage manager strips.");
+      self.enable_live_cards(stage_manager.live_cards);
       self.runtime = Some(runtime::StageRuntime::new(
         stage_manager.clone(),
         self.intent_tx.clone(),
@@ -491,8 +558,12 @@ impl StageManager {
     }
 
     #[cfg(not(target_os = "windows"))]
-    if config.stage_manager.enabled {
-      warn!("The Stage Manager is only supported on Windows 11.");
+    {
+      self.enable_live_cards(false);
+
+      if config.stage_manager.enabled {
+        warn!("The Stage Manager is only supported on Windows 11.");
+      }
     }
   }
 
@@ -524,12 +595,21 @@ impl StageManager {
         .filter_map(|container| container.as_window_container().ok())
     };
 
-    let minimized_window_ids: Vec<Uuid> = windows()
+    let minimized_window_ids: HashSet<Uuid> = windows()
       .filter(|window| window.state() == WindowState::Minimized)
       .map(|window| window.id())
       .collect();
 
-    self.minimize_order.prune(minimized_window_ids);
+    self
+      .minimize_order
+      .prune(minimized_window_ids.iter().copied());
+
+    // A live card is minimized by definition: a window that is visible
+    // again (or gone) is no longer one. The restore paths uncloak the
+    // window itself; this only keeps the bookkeeping honest.
+    self
+      .live_cards
+      .retain(|window_id| minimized_window_ids.contains(window_id));
 
     // An entering window's mark survives only while the window is still a
     // visible tiling or fullscreen window of a displayed workspace; the
@@ -572,7 +652,13 @@ impl StageManager {
         return clear_reservations(root);
       };
 
-      let snapshot = build_snapshot(root, order, &self.groups, config);
+      let snapshot = build_snapshot(
+        root,
+        order,
+        &self.groups,
+        &self.live_cards,
+        config,
+      );
       runtime.update(&snapshot);
 
       for (device_name, request) in self.pending_flights.drain(..) {
@@ -904,7 +990,10 @@ pub fn reserved_width(
 
 #[cfg(test)]
 mod tests {
-  use std::time::{Duration, Instant};
+  use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+  };
 
   use uuid::Uuid;
   use wm_common::{StageManagerConfig, WindowState};
@@ -945,6 +1034,7 @@ mod tests {
       root,
       state.minimize_order(),
       state.groups(),
+      state.live_cards_set(),
       &enabled_config(),
     );
 
@@ -1074,6 +1164,7 @@ mod tests {
       &root,
       state.minimize_order(),
       state.groups(),
+      state.live_cards_set(),
       &enabled_config(),
     );
 
@@ -1287,6 +1378,79 @@ mod tests {
       state.take_due_landings(now + Duration::from_secs(1)),
       Vec::<Uuid>::new()
     );
+  }
+
+  /// A live card is tracked by the stage manager: the minimize that
+  /// cloaked its window marks it, `is_live_card` reports it, `sync` prunes
+  /// the marks of windows that are no longer minimized (restored, or gone
+  /// from the tree), `take_live_card` hands a mark to the restore path
+  /// once, and disabling live cards drops every mark.
+  #[test]
+  fn live_cards_are_tracked_pruned_and_cleared_when_disabled() {
+    let w1 = NonTilingWindow::mock()
+      .title("w1".to_string())
+      .process_name("app-w1".to_string())
+      .state(WindowState::Minimized)
+      .call();
+    let w2 = TilingWindow::mock()
+      .title("w2".to_string())
+      .process_name("app-w2".to_string())
+      .call();
+    w2.set_state(WindowState::Minimized);
+
+    let displayed = Workspace::mock()
+      .name("1".to_string())
+      .tiling_containers(vec![w2.clone().into()])
+      .non_tiling_windows(vec![w1.clone()])
+      .call();
+    let monitor = Monitor::mock().workspaces(vec![displayed]).call();
+    let root = RootContainer::new();
+    attach_container(&monitor.clone().into(), &root.clone().into(), None)
+      .unwrap();
+
+    let config = enabled_config();
+    let mut state = StageManager::new();
+    assert!(
+      !state.live_cards_enabled(),
+      "live cards are off until the config enabled them"
+    );
+
+    state.enable_live_cards(true);
+    assert!(state.live_cards_enabled());
+    assert!(!state.is_live_card(w1.id()));
+
+    state.mark_live_card(w1.id());
+    state.mark_live_card(w2.id());
+    state.sync(&root, &config);
+    assert!(state.is_live_card(w1.id()));
+    assert!(state.is_live_card(w2.id()));
+    assert_eq!(
+      state.live_cards().collect::<HashSet<_>>(),
+      HashSet::from([w1.id(), w2.id()])
+    );
+
+    // A restored window is no longer a card: `sync` prunes its mark.
+    w2.set_state(WindowState::Tiling);
+    state.sync(&root, &config);
+    assert!(!state.is_live_card(w2.id()));
+    assert!(state.is_live_card(w1.id()));
+
+    // The restore path takes the mark once.
+    assert!(state.take_live_card(w1.id()));
+    assert!(!state.take_live_card(w1.id()));
+
+    // A window that left the tree is pruned as well.
+    state.mark_live_card(w1.id());
+    crate::commands::container::detach_container(w1.clone().into())
+      .unwrap();
+    state.sync(&root, &config);
+    assert_eq!(state.live_cards().count(), 0);
+
+    // Disabling live cards drops every mark.
+    state.mark_live_card(Uuid::new_v4());
+    state.enable_live_cards(false);
+    assert!(!state.live_cards_enabled());
+    assert_eq!(state.live_cards().count(), 0);
   }
 
   /// A recorded switch minimize does not detach an application from its
