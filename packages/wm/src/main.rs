@@ -35,6 +35,7 @@ use wm_platform::{
 };
 
 use crate::{
+  commands::general::{forget_expired_pending_minimizes, platform_sync},
   ipc_server::IpcServer,
   stage_manager::{
     flight,
@@ -222,6 +223,10 @@ async fn start_wm(
     // without a foreground event).
     let recheck_at = wm.state.stage_manager.next_entering_recheck();
 
+    // A minimize the OS never completed is forgotten once it timed out, so
+    // a hung window is laid out again instead of being excluded forever.
+    let pending_minimize_at = wm.state.pending_minimize_expiry();
+
     let res = tokio::select! {
       _ = signal::ctrl_c() => {
         tracing::info!("Received SIGINT signal.");
@@ -334,6 +339,13 @@ async fn start_wm(
           .take_entering_recheck(Instant::now())
         {
           recheck_entering_windows(&mut wm.state, &config);
+        }
+
+        Ok(())
+      },
+      () = wait_until(pending_minimize_at) => {
+        if forget_expired_pending_minimizes(&mut wm.state) {
+          platform_sync(&mut wm.state, &config)?;
         }
 
         Ok(())

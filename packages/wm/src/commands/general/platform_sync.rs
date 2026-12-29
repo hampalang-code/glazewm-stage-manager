@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use anyhow::Context;
 #[cfg(target_os = "windows")]
 use wm_common::WindowEffectConfig;
@@ -12,7 +14,7 @@ use wm_platform::{CornerStyle, OpacityValue};
 use wm_platform::{Rect, WindowZOrder};
 
 use crate::{
-  models::{Container, WindowContainer},
+  models::{Container, WindowContainer, PENDING_MINIMIZE_TIMEOUT},
   traits::{CommonGetters, PositionGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -143,14 +145,16 @@ fn sync_focus(
 /// Minimized windows are never brought to front: `set_z_order` shows the
 /// window, which would restore a window whose minimize is still in flight
 /// (the WM asked the OS to minimize it, but its `Minimized` event has not
-/// updated the window's state yet). Such a window is skipped both when the
-/// cached minimize flag is set and when the OS already reports it iconic.
+/// updated the window's state yet). Such a window is skipped while its
+/// minimize is pending (`WindowGetters::is_minimize_pending`) and when the
+/// OS already reports it iconic.
 fn windows_to_bring_to_front(
   focused_container: &Container,
   state: &WmState,
 ) -> anyhow::Result<Vec<WindowContainer>> {
   let focused_workspace =
     focused_container.workspace().context("No workspace.")?;
+  let now = Instant::now();
 
   // Add focused workspace if there's been a focus change.
   let workspaces_to_reorder = state
@@ -188,7 +192,7 @@ fn windows_to_bring_to_front(
               && window.state().is_same_state(&focused_descendant.state())
           })
           .filter(|window| {
-            !window.native_properties().is_minimized
+            !window.is_minimize_pending(now)
               && !window.native().is_minimized().unwrap_or(false)
           })
           .collect(),
@@ -200,47 +204,91 @@ fn windows_to_bring_to_front(
   Ok(windows_to_bring_to_front)
 }
 
+/// A window a redraw updates, and why.
+#[derive(Clone)]
+struct WindowToUpdate {
+  /// The window.
+  window: WindowContainer,
+
+  /// Whether it was queued for a redraw, i.e. its position is set.
+  is_redraw: bool,
+
+  /// Whether it is brought to the front of its workspace's z-order.
+  is_bring_to_front: bool,
+}
+
+/// The windows a redraw updates, most recently focused first: those queued
+/// for a redraw or to be brought to front, each once.
+///
+/// A window whose minimize is pending is left out entirely: it keeps its
+/// last rect until the OS minimized it, so it is neither repositioned nor
+/// brought to front (`WindowGetters::is_minimize_pending`).
+fn windows_to_update(
+  focused_container: &Container,
+  state: &WmState,
+) -> anyhow::Result<Vec<WindowToUpdate>> {
+  let now = Instant::now();
+  let windows_to_redraw: Vec<WindowContainer> = state
+    .windows_to_redraw()
+    .into_iter()
+    .filter(|window| !window.is_minimize_pending(now))
+    .collect();
+  let windows_to_bring_to_front =
+    windows_to_bring_to_front(focused_container, state)?;
+
+  let mut windows: Vec<WindowToUpdate> =
+    windows_to_redraw
+      .iter()
+      .map(|window| WindowToUpdate {
+        window: window.clone(),
+        is_redraw: true,
+        is_bring_to_front: windows_to_bring_to_front.contains(window),
+      })
+      .chain(windows_to_bring_to_front.iter().map(|window| {
+        WindowToUpdate {
+          window: window.clone(),
+          is_redraw: false,
+          is_bring_to_front: true,
+        }
+      }))
+      .unique_by(|to_update| to_update.window.id())
+      .collect();
+
+  let descendant_focus_order = state
+    .root_container
+    .descendant_focus_order()
+    .collect::<Vec<_>>();
+
+  // Sort the windows to update by their focus order. The most recently
+  // focused window will be updated first.
+  // TODO: To reduce flicker, redraw windows that will be shown first,
+  // then redraw the ones to be hidden last.
+  windows.sort_by_key(|to_update| {
+    descendant_focus_order
+      .iter()
+      .position(|order| order.id() == to_update.window.id())
+  });
+
+  Ok(windows)
+}
+
 #[allow(clippy::too_many_lines)]
 fn redraw_containers(
   focused_container: &Container,
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
-  let windows_to_redraw = state.windows_to_redraw();
-  let windows_to_bring_to_front =
-    windows_to_bring_to_front(focused_container, state)?;
-
-  let windows_to_update = {
-    let mut windows = windows_to_redraw
-      .iter()
-      .chain(&windows_to_bring_to_front)
-      .unique_by(|window| window.id())
-      .collect::<Vec<_>>();
-
-    let descendant_focus_order = state
-      .root_container
-      .descendant_focus_order()
-      .collect::<Vec<_>>();
-
-    // Sort the windows to update by their focus order. The most recently
-    // focused window will be updated first.
-    // TODO: To reduce flicker, redraw windows that will be shown first,
-    // then redraw the ones to be hidden last.
-    windows.sort_by_key(|window| {
-      descendant_focus_order
-        .iter()
-        .position(|order| order.id() == window.id())
-    });
-
-    windows
-  };
-
   // Get monitors by their optimal hide corner.
   let monitors_by_hide_corner = state.monitors_by_hide_corner();
 
-  for window in windows_to_update.iter().rev() {
-    let should_bring_to_front = windows_to_bring_to_front.contains(window);
-
+  for WindowToUpdate {
+    window,
+    is_redraw,
+    is_bring_to_front: should_bring_to_front,
+  } in windows_to_update(focused_container, state)?
+    .into_iter()
+    .rev()
+  {
     let workspace =
       window.workspace().context("Window has no workspace.")?;
 
@@ -283,7 +331,7 @@ fn redraw_containers(
     // NOTE: macOS doesn't have a robust public API for setting the z-order
     // of a window. See `NativeWindow::raise` for more details.
     #[cfg(target_os = "windows")]
-    if should_bring_to_front && !windows_to_redraw.contains(window) {
+    if should_bring_to_front && !is_redraw {
       tracing::info!("Updating window z-order: {window}");
 
       if let Err(err) = window.native().set_z_order(&z_order) {
@@ -293,7 +341,7 @@ fn redraw_containers(
 
     // Skip updating the window's position if it only required a z-order
     // change.
-    if !windows_to_redraw.contains(window) {
+    if !is_redraw {
       continue;
     }
 
@@ -317,7 +365,7 @@ fn redraw_containers(
     );
 
     if let Err(err) = reposition_window(
-      window,
+      &window,
       *hide_corner,
       &z_order,
       is_visible,
@@ -375,12 +423,13 @@ fn redraw_containers(
 /// can be positioned: a maximized window that should not be, or a
 /// minimized one that should be visible.
 ///
-/// `minimize_pending` is the cached `is_minimized` flag, which
-/// `update_window_state` sets as soon as it asks the OS to minimize a
-/// window. Until that window's `Minimized` event arrives its WM state is
-/// still a visible one, so a redraw in the meantime (e.g. the sibling
-/// redraw another window's minimize queues) must not restore it — that
-/// would silently undo the minimize.
+/// `minimize_pending` is the window's `is_minimize_pending`: the WM asked
+/// the OS to minimize it and its `Minimized` event has not arrived within
+/// `PENDING_MINIMIZE_TIMEOUT`. Until then its WM state is still a visible
+/// one, so a redraw in the meantime (e.g. the sibling redraw another
+/// window's minimize queues) must not restore it — that would silently
+/// undo the minimize. A request the OS did not complete in time is no
+/// longer pending, so the hung window is restored and laid out again.
 ///
 /// `in_flight` is true while a WM-initiated restore of the window is
 /// deferred until its flight out of the card lands (`StageManager`): the
@@ -414,14 +463,85 @@ fn needs_native_restore(
 /// Outer frame rectangle of a window: its layout rect with its border
 /// delta applied, as `reposition_window` positions it and as native
 /// minimize/restore calls place it.
+///
+/// While a minimize is pending (`PendingMinimize`), it is the frame rect
+/// recorded when the minimize was requested: the window keeps it until the
+/// OS minimized it, and the flight into its card starts from it (once the
+/// OS did, the native rect is gone and the layout rect is no longer its
+/// own).
 pub(crate) fn window_frame_rect(
   window: &WindowContainer,
 ) -> anyhow::Result<Rect> {
+  let now = Instant::now();
+
+  if let Some(pending) = window
+    .pending_minimize()
+    .filter(|pending| pending.is_pending_at(now))
+  {
+    return Ok(pending.frame_rect);
+  }
+
   Ok(
     window
       .to_rect()?
       .apply_delta(&window.total_border_delta()?, None),
   )
+}
+
+/// Safety valve for a hung window: forgets every pending minimize the OS
+/// did not complete within `PENDING_MINIMIZE_TIMEOUT`.
+///
+/// A window the OS did not minimize in time is cleared of its request and
+/// flag and, with its siblings, queued for a redraw, so it takes part in
+/// the tiling layout again instead of being excluded forever. A window the
+/// OS minimized after all only loses the request: its `Minimized` event
+/// still converts it as usual. The WM loop runs this at
+/// [`WmState::pending_minimize_expiry`].
+///
+/// Returns whether any window was laid out again, in which case the caller
+/// syncs the WM.
+pub fn forget_expired_pending_minimizes(state: &mut WmState) -> bool {
+  let now = Instant::now();
+  let mut changed = false;
+
+  for window in state.windows() {
+    let Some(pending) = window.pending_minimize() else {
+      continue;
+    };
+
+    if pending.is_pending_at(now) {
+      continue;
+    }
+
+    let is_minimized = window.native().is_minimized().unwrap_or(false);
+
+    tracing::info!(
+      "Forgetting the pending minimize of {window}: the OS {} within \
+       {PENDING_MINIMIZE_TIMEOUT:?}.",
+      if is_minimized {
+        "minimized it without an event"
+      } else {
+        "did not minimize it"
+      }
+    );
+
+    window.update_native_properties(|properties| {
+      properties.set_minimized(is_minimized);
+    });
+
+    // A window the OS minimized after all waits for its event; any other
+    // is laid out again right away.
+    if !is_minimized && window.as_tiling_container().is_ok() {
+      if let Some(parent) = window.parent() {
+        state
+          .pending_sync
+          .queue_containers_to_redraw(parent.tiling_children());
+        changed = true;
+      }
+    }
+  }
+
+  changed
 }
 
 fn reposition_window(
@@ -491,7 +611,7 @@ fn reposition_window(
       // is needed to be able to move and resize it.
       let should_restore = needs_native_restore(
         &window.state(),
-        window.native_properties().is_minimized,
+        window.is_minimize_pending(Instant::now()),
         state.stage_manager.is_in_flight(window.id()),
         window.native().is_minimized()?,
         window.native().is_maximized()?,
@@ -702,19 +822,23 @@ fn apply_transparency_effect(
 
 #[cfg(test)]
 mod tests {
+  use std::time::{Duration, Instant};
+
   use tokio::sync::mpsc;
   use wm_common::{FullscreenStateConfig, WindowState};
-  use wm_platform::Dispatcher;
+  use wm_platform::{Dispatcher, Rect};
 
   use crate::{
     commands::{
       container::{attach_container, set_focused_descendant},
       general::platform_sync::{
-        needs_native_restore, windows_to_bring_to_front,
+        forget_expired_pending_minimizes, needs_native_restore,
+        window_frame_rect, windows_to_bring_to_front, windows_to_update,
       },
     },
     models::{
       Monitor, RootContainer, TilingWindow, WindowContainer, Workspace,
+      PENDING_MINIMIZE_TIMEOUT,
     },
     traits::WindowGetters,
     wm_state::WmState,
@@ -751,21 +875,12 @@ mod tests {
     (state, a, b)
   }
 
-  /// Windows whose minimize is still in flight (cached flag set by the
-  /// WM's minimize request) are not brought to front: `set_z_order` would
+  /// Windows whose minimize is still in flight (recorded by the WM's
+  /// minimize request) are not brought to front: `set_z_order` would
   /// show, i.e. restore, them.
   #[test]
   fn windows_being_minimized_are_not_brought_to_front() {
     let (state, a, b) = state_with_windows();
-
-    let titles = |windows: Vec<WindowContainer>| {
-      let mut titles: Vec<String> = windows
-        .iter()
-        .map(|window| window.native_properties().title)
-        .collect();
-      titles.sort();
-      titles
-    };
 
     assert_eq!(
       titles(
@@ -774,9 +889,7 @@ mod tests {
       vec!["a", "b", "c"]
     );
 
-    b.update_native_properties(|properties| {
-      properties.is_minimized = true;
-    });
+    request_minimize(&b.clone().into(), Instant::now());
 
     assert_eq!(
       titles(
@@ -882,5 +995,163 @@ mod tests {
     });
     assert!(needs_native_restore(&fullscreen, false, false, false, true));
     assert!(!needs_native_restore(&fullscreen, false, true, false, true));
+  }
+
+  /// Sorted titles of the given windows.
+  fn titles(
+    windows: impl IntoIterator<Item = WindowContainer>,
+  ) -> Vec<String> {
+    let mut titles: Vec<String> = windows
+      .into_iter()
+      .map(|window| window.native_properties().title)
+      .collect();
+    titles.sort();
+    titles
+  }
+
+  /// Marks `window`'s minimize as requested at `requested_at`, keeping the
+  /// frame rect (11, 22, 333 × 444).
+  fn request_minimize(window: &WindowContainer, requested_at: Instant) {
+    window.update_native_properties(|properties| {
+      properties.note_minimize_requested(
+        requested_at,
+        Rect::from_xy(11, 22, 333, 444),
+      );
+    });
+  }
+
+  /// Marks `window`'s minimize as requested too long ago to be pending.
+  fn request_expired_minimize(window: &WindowContainer) {
+    request_minimize(
+      window,
+      Instant::now()
+        .checked_sub(PENDING_MINIMIZE_TIMEOUT + Duration::from_secs(1))
+        .unwrap(),
+    );
+  }
+
+  /// Through the window's predicate: a minimize pending within the
+  /// timeout is not undone by a redraw, and one the OS did not complete in
+  /// time is, so the window is laid out again.
+  #[test]
+  fn expired_pending_minimize_is_undone_by_a_redraw() {
+    let (_state, _a, b) = state_with_windows();
+    let window = b.clone().into();
+
+    request_minimize(&window, Instant::now());
+    assert!(!needs_native_restore(
+      &WindowState::Tiling,
+      window.is_minimize_pending(Instant::now()),
+      false,
+      true,
+      false
+    ));
+
+    request_expired_minimize(&window);
+    assert!(needs_native_restore(
+      &WindowState::Tiling,
+      window.is_minimize_pending(Instant::now()),
+      false,
+      true,
+      false
+    ));
+  }
+
+  /// While a minimize is pending, a window's frame rect is the one
+  /// recorded when the minimize was requested (the flight into its card
+  /// starts from it, since the native rect is gone by then); once the
+  /// pending phase is over, it is the layout rect again.
+  #[test]
+  fn pending_window_keeps_its_recorded_frame_rect() {
+    let (_state, _a, b) = state_with_windows();
+    let window = b.clone().into();
+
+    let layout_rect = window_frame_rect(&window).unwrap();
+    assert_eq!(layout_rect, Rect::from_xy(560, 0, 560, 1000));
+
+    request_minimize(&window, Instant::now());
+    assert_eq!(
+      window_frame_rect(&window).unwrap(),
+      Rect::from_xy(11, 22, 333, 444),
+      "a pending window keeps its recorded frame rect"
+    );
+
+    request_expired_minimize(&window);
+    assert_eq!(
+      window_frame_rect(&window).unwrap(),
+      layout_rect,
+      "after the timeout the layout rect applies again"
+    );
+  }
+
+  /// A redraw updates the windows queued for it or to be brought to front,
+  /// most recently focused first, but never a window whose minimize is
+  /// pending: it keeps its last rect until the OS minimized it. Once the
+  /// timeout passed, it is laid out again.
+  #[test]
+  fn windows_to_update_skip_pending_minimizes() {
+    let (state, a, b) = state_with_windows();
+    let updated = |state: &WmState| {
+      titles(
+        windows_to_update(&a.clone().into(), state)
+          .unwrap()
+          .into_iter()
+          .map(|to_update| to_update.window),
+      )
+    };
+
+    assert_eq!(updated(&state), vec!["a", "b", "c"]);
+
+    request_minimize(&b.clone().into(), Instant::now());
+    assert_eq!(
+      updated(&state),
+      vec!["a", "c"],
+      "a window whose minimize is pending is neither repositioned nor \
+       brought to front"
+    );
+
+    request_expired_minimize(&b.clone().into());
+    assert_eq!(updated(&state), vec!["a", "b", "c"]);
+  }
+
+  /// Safety valve for a hung window: a minimize the OS did not complete
+  /// within `PENDING_MINIMIZE_TIMEOUT` is forgotten — the window's flag
+  /// and request are cleared and its siblings are queued for a redraw, so
+  /// it is laid out again — while a request within the timeout is kept.
+  /// The WM loop runs the valve at the earliest expiry.
+  #[test]
+  fn expired_pending_minimize_is_forgotten_and_laid_out_again() {
+    let (mut state, _a, b) = state_with_windows();
+    let window = b.clone().into();
+    let requested_at = Instant::now();
+
+    request_minimize(&window, requested_at);
+    assert_eq!(
+      state.pending_minimize_expiry(),
+      Some(requested_at + PENDING_MINIMIZE_TIMEOUT),
+      "the valve is due one timeout after the request"
+    );
+
+    assert!(
+      !forget_expired_pending_minimizes(&mut state),
+      "a request within the timeout is kept"
+    );
+    assert!(window.is_minimize_pending(Instant::now()));
+    assert_eq!(state.windows_to_redraw(), Vec::<WindowContainer>::new());
+
+    request_expired_minimize(&window);
+    assert!(state
+      .pending_minimize_expiry()
+      .is_some_and(|expiry| expiry <= Instant::now()));
+
+    assert!(forget_expired_pending_minimizes(&mut state));
+    assert!(window.pending_minimize().is_none());
+    assert!(!window.native_properties().is_minimized);
+    assert_eq!(
+      titles(state.windows_to_redraw()),
+      vec!["a", "b", "c"],
+      "the window and its siblings are laid out again"
+    );
+    assert_eq!(state.pending_minimize_expiry(), None);
   }
 }

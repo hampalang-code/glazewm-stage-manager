@@ -20,7 +20,7 @@ use crate::{
   },
   models::{
     Container, Monitor, NativeMonitorProperties, RootContainer,
-    WindowContainer, Workspace, WorkspaceTarget,
+    WindowContainer, Workspace, WorkspaceTarget, PENDING_MINIMIZE_TIMEOUT,
   },
   pending_sync::PendingSync,
   stage_manager::StageManager,
@@ -214,6 +214,21 @@ impl WmState {
       .descendants()
       .filter_map(|container| container.try_into().ok())
       .collect()
+  }
+
+  /// When the earliest pending minimize expires, or `None` while no
+  /// minimize is pending.
+  ///
+  /// The WM loop runs `forget_expired_pending_minimizes` at that time, so
+  /// a window the OS never minimized is laid out again.
+  pub fn pending_minimize_expiry(&self) -> Option<Instant> {
+    self
+      .root_container
+      .descendants()
+      .filter_map(|container| container.as_window_container().ok())
+      .filter_map(|window| window.pending_minimize())
+      .map(|pending| pending.requested_at + PENDING_MINIMIZE_TIMEOUT)
+      .min()
   }
 
   /// Gets the monitor that encompasses the largest portion of a given
