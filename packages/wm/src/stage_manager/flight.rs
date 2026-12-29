@@ -177,8 +177,9 @@ pub fn pose(
 /// Lands the deferred native restores that are due at `now` on the WM
 /// thread: every window whose flight out of its card has landed is
 /// restored to its layout rectangle (the window stayed natively minimized
-/// while it flew), focused if it is the WM's focused container, and
-/// queued for a redraw; then the WM is synced.
+/// while it flew, or restored but cloaked as a live card) and uncloaked,
+/// focused if it is the WM's focused container, and queued for a redraw;
+/// then the WM is synced.
 ///
 /// Call from the WM event loop when
 /// [`StageManager::next_landing`](crate::stage_manager::StageManager::next_landing)
@@ -247,9 +248,15 @@ fn land(
     {
       use wm_platform::NativeWindowWindowsExt;
 
+      // Position and show the window at its final rect. A live card is
+      // natively restored but cloaked: the restore only moves it, and the
+      // uncloak shows it — at the rect it lands on, the moment the flight
+      // ends. For a natively minimized window the uncloak is a no-op.
       if let Err(err) = window.native().restore(Some(&rect)) {
         warn!("Failed to restore {window} after its flight landed: {err}");
       }
+
+      super::live_card::uncloak(&window);
 
       // The native focus was deferred with the restore (`sync_focus`
       // skips in-flight windows); focus the window now that it is visible.

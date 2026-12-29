@@ -422,10 +422,11 @@ fn enter_stage(
 ///   it ([`enter_stage`]).
 /// - On a displayed workspace its picture flies out of its card
 ///   ([`StageManager::fly_from_card`]). A WM-initiated restore (the window
-///   is still natively minimized) additionally defers the native restore
-///   until the flight lands ([`StageManager::defer_restore`]); an
-///   OS-initiated restore (the OS already showed the window, e.g. from the
-///   taskbar or Alt+Tab) only plays the flight over the visible window.
+///   is still natively minimized, or still cloaked as a live card)
+///   additionally defers the native side until the flight lands
+///   ([`StageManager::defer_restore`]); an OS-initiated restore (the OS
+///   already showed the window, e.g. from the taskbar or Alt+Tab) only
+///   plays the flight over the visible window.
 pub fn window_restored(
   window: &WindowContainer,
   state: &mut WmState,
@@ -452,6 +453,9 @@ pub(crate) fn window_restored_with_foreground(
   config: &UserConfig,
   foreground: Option<&wm_platform::NativeWindow>,
 ) {
+  // The window stops being a card here, whatever happens below.
+  let was_live_card = state.stage_manager.take_live_card(window.id());
+
   enter_stage(window, state, config, foreground);
 
   let Some(workspace) = window.workspace() else {
@@ -477,10 +481,11 @@ pub(crate) fn window_restored_with_foreground(
     }
   };
 
-  // A WM-initiated restore leaves the window natively minimized while it
-  // flies; the landing restores it. An OS-initiated restore has already
-  // shown the window.
-  if window.native().is_minimized().unwrap_or(false) {
+  // A WM-initiated restore leaves the window hidden while it flies, and
+  // the landing shows it: natively minimized until then, or — for a live
+  // card — natively restored but cloaked until the landing uncloaks it.
+  // An OS-initiated restore has already shown the window.
+  if was_live_card || window.native().is_minimized().unwrap_or(false) {
     state.stage_manager.defer_restore(window.id());
   }
 

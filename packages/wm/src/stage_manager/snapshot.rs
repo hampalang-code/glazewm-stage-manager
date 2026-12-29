@@ -86,7 +86,8 @@ pub struct MonitorStrip {
   pub cards: Vec<CardSnapshot>,
 
   /// Non-minimized windows of the displayed workspace, in focus order,
-  /// whose capture sessions keep their stills warm.
+  /// plus its live cards (minimized windows that keep rendering), whose
+  /// capture sessions keep their stills warm.
   pub live_windows: Vec<LiveWindowSnapshot>,
 }
 
@@ -134,7 +135,8 @@ pub struct CardWindowSnapshot {
   pub app_key: String,
 }
 
-/// Snapshot of a non-minimized window of the displayed workspace.
+/// Snapshot of a window of the displayed workspace whose capture session
+/// runs: a non-minimized window, or a live card.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveWindowSnapshot {
   /// ID of the window's container in the WM tree.
@@ -149,13 +151,16 @@ pub struct LiveWindowSnapshot {
 ///
 /// Minimized windows are grouped into cards: applications that share a
 /// group in `groups` form one card together, all other applications form a
-/// card of their own.
+/// card of their own. A minimized window in `live_cards` is a live card:
+/// it stays in `live_windows` too, so its capture session keeps its still
+/// updating.
 ///
 /// Returns a snapshot without monitors if the stage manager is disabled.
 pub fn build_snapshot(
   root: &RootContainer,
   order: &MinimizeOrder,
   groups: &AppGroups,
+  live_cards: &HashSet<Uuid>,
   config: &StageManagerConfig,
 ) -> StageSnapshot {
   if !config.enabled {
@@ -167,7 +172,7 @@ pub fn build_snapshot(
   let monitors = root
     .monitors()
     .iter()
-    .map(|monitor| monitor_strip(monitor, order, groups))
+    .map(|monitor| monitor_strip(monitor, order, groups, live_cards))
     .collect();
 
   StageSnapshot { monitors }
@@ -179,6 +184,7 @@ fn monitor_strip(
   monitor: &crate::models::Monitor,
   order: &MinimizeOrder,
   groups: &AppGroups,
+  live_cards: &HashSet<Uuid>,
 ) -> MonitorStrip {
   let native_properties = monitor.native_properties();
 
@@ -192,7 +198,10 @@ fn monitor_strip(
 
   let live_windows = windows
     .iter()
-    .filter(|window| window.state() != WindowState::Minimized)
+    .filter(|window| {
+      window.state() != WindowState::Minimized
+        || live_cards.contains(&window.id())
+    })
     .map(|window| LiveWindowSnapshot {
       window_id: window.id(),
       native_window_id: window.native().id(),
@@ -286,6 +295,8 @@ fn windows_of(
 
 #[cfg(test)]
 mod tests {
+  use std::collections::HashSet;
+
   use wm_common::{
     FullscreenStateConfig, StageManagerConfig, WindowState,
   };
@@ -314,7 +325,13 @@ mod tests {
     root: &RootContainer,
     order: &MinimizeOrder,
   ) -> super::StageSnapshot {
-    build_snapshot(root, order, &AppGroups::new(), &enabled_config())
+    build_snapshot(
+      root,
+      order,
+      &AppGroups::new(),
+      &HashSet::new(),
+      &enabled_config(),
+    )
   }
 
   /// Creates a root container with the given monitor attached.
@@ -374,8 +391,13 @@ mod tests {
     let order = MinimizeOrder::new();
     let config = StageManagerConfig::default();
 
-    let snapshot =
-      build_snapshot(&root, &order, &AppGroups::new(), &config);
+    let snapshot = build_snapshot(
+      &root,
+      &order,
+      &AppGroups::new(),
+      &HashSet::new(),
+      &config,
+    );
 
     assert!(
       snapshot.monitors.is_empty(),
@@ -581,8 +603,13 @@ mod tests {
     let mut groups = AppGroups::new();
     groups.group(&["alpha".to_string()], &["beta".to_string()]);
 
-    let snapshot =
-      build_snapshot(&root, &order, &groups, &enabled_config());
+    let snapshot = build_snapshot(
+      &root,
+      &order,
+      &groups,
+      &HashSet::new(),
+      &enabled_config(),
+    );
     let strip = &snapshot.monitors[0];
 
     assert_eq!(strip.cards.len(), 2);
@@ -631,6 +658,7 @@ mod tests {
       &root,
       &MinimizeOrder::new(),
       &groups,
+      &HashSet::new(),
       &enabled_config(),
     );
     let strip = &snapshot.monitors[0];
@@ -780,6 +808,57 @@ mod tests {
 
     assert_eq!(live_ids, vec![tiling.id(), floating.id()]);
     assert_eq!(front_window_ids(strip), vec![minimized.id()]);
+  }
+
+  /// A live card is both a card and a live window: it keeps its layer in
+  /// the card like any minimized window, and is listed in `live_windows`
+  /// after the non-minimized windows (focus order) so its capture session
+  /// keeps its still updating. A minimized window that is not a live card
+  /// is a card only, and a live card of a stowed workspace is neither.
+  #[test]
+  fn live_cards_are_cards_and_live_windows() {
+    let tiling = TilingWindow::mock().title("tiling".to_string()).call();
+    let live_card = minimized_window_with_app("live", "editor");
+    let card = minimized_window_with_app("card", "editor");
+    let stowed_card = minimized_window_with_app("stowed", "editor");
+
+    let displayed = Workspace::mock()
+      .name("1".to_string())
+      .tiling_containers(vec![tiling.clone().into()])
+      .non_tiling_windows(vec![live_card.clone(), card.clone()])
+      .call();
+    let stowed = Workspace::mock()
+      .name("2".to_string())
+      .non_tiling_windows(vec![stowed_card.clone()])
+      .call();
+    let monitor =
+      Monitor::mock().workspaces(vec![displayed, stowed]).call();
+    let root = root_with_monitor(&monitor);
+
+    let live_cards: HashSet<uuid::Uuid> =
+      HashSet::from([live_card.id(), stowed_card.id()]);
+    let snapshot = build_snapshot(
+      &root,
+      &MinimizeOrder::new(),
+      &AppGroups::new(),
+      &live_cards,
+      &enabled_config(),
+    );
+
+    let strip = &snapshot.monitors[0];
+    let live_ids: Vec<uuid::Uuid> = strip
+      .live_windows
+      .iter()
+      .map(|window| window.window_id)
+      .collect();
+    assert_eq!(live_ids, vec![tiling.id(), live_card.id()]);
+
+    assert_eq!(card_apps(strip), vec!["editor"]);
+    assert_eq!(
+      window_ids(&strip.cards[0]),
+      vec![live_card.id(), card.id()],
+      "the live card keeps its layer in the card"
+    );
   }
 
   #[test]

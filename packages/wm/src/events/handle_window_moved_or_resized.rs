@@ -36,6 +36,13 @@ pub fn handle_window_moved_or_resized(
   let found_window = state.window_from_native(native_window);
 
   if let Some(window) = found_window {
+    // A live card keeps its rect: the native restore that made it a card
+    // (and the OS moving it) is not a user move, and nothing may touch a
+    // card's window.
+    if state.stage_manager.is_live_card(window.id()) {
+      return Ok(());
+    }
+
     let old_frame_position = window.native_properties().frame;
     let frame_position = try_warn!(window.native().frame());
 

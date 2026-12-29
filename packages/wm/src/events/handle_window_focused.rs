@@ -9,7 +9,7 @@ use crate::{
     workspace::focus_workspace,
   },
   models::WorkspaceTarget,
-  stage_manager::intent,
+  stage_manager::{intent, live_card},
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -45,6 +45,16 @@ pub fn handle_window_focused(
     Ok(window) => *window.native() == *native_window,
     _ => native_window.is_desktop_window().unwrap_or(false),
   };
+
+  // The OS activated a live card (taskbar button, Alt+Tab): that is an
+  // OS-initiated restore. The window takes its previous state again and
+  // is uncloaked at once, before the focus is handled below; the entering
+  // rule then applies to it like to any restored window.
+  if let Some(window) = &found_window {
+    if state.stage_manager.is_live_card(window.id()) {
+      live_card::restore_activated(window, state, config)?;
+    }
+  }
 
   // Handle overriding focus on close/minimize. After a window is closed
   // or minimized, the OS or the closed application might automatically

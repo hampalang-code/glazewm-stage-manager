@@ -33,6 +33,7 @@ use super::{
   design_unit,
   flight::{self, FlightKind, FlightPose, FlightRequest},
   intent::StageIntent,
+  live_card,
   presenter::{DrawOp, Presenter, StripGeometry},
   reserved_width,
   snapshot::{CardWindowSnapshot, MonitorStrip, StageSnapshot},
@@ -756,6 +757,10 @@ struct StripState {
   /// Capture backoff per window.
   backoff: HashMap<Uuid, Retry>,
 
+  /// When each live card's still was last refreshed, for the refresh
+  /// throttle of cards that are not hovered.
+  card_refresh: HashMap<Uuid, Instant>,
+
   /// Overlay window, canvas, and COM.
   surface: Surface,
 
@@ -822,6 +827,7 @@ impl StripState {
       placeholder_card: None,
       icons: HashMap::new(),
       backoff: HashMap::new(),
+      card_refresh: HashMap::new(),
       surface,
       presenter,
       config,
@@ -1229,11 +1235,18 @@ impl StripState {
   /// Polls every live capture session.
   ///
   /// Every arriving frame refreshes its window's still; a window that is
-  /// a current card also gets its picture availability updated.
+  /// a current card also gets its picture availability updated. A frame
+  /// of a live card — a card whose capture session runs — is taken at most
+  /// once per `LIVE_CARD_FRAME_INTERVAL` unless its card is hovered, so
+  /// several live cards keep the strip at about 15 fps while a hovered
+  /// card follows every frame; a frame left in the pool delays the next
+  /// delivery until it is taken, which paces the session too.
   fn poll_frames(&mut self) -> Result<(), Error> {
     let now = Instant::now();
     let corner_radius = visuals::CORNER_RADIUS
       * design_unit(&self.config, self.strip.scale_factor);
+    let hovered =
+      self.presenter.hovered_app_keys().map(<[String]>::to_vec);
 
     let Self {
       captures,
@@ -1241,16 +1254,48 @@ impl StripState {
       surface,
       presenter,
       backoff,
+      card_refresh,
       still_size,
       render,
       strip,
       ..
     } = self;
 
+    let is_live: HashSet<Uuid> = strip
+      .live_windows
+      .iter()
+      .map(|window| window.window_id)
+      .collect();
+    let card_of = |window_id: Uuid| {
+      strip.cards.iter().find(|card| {
+        card
+          .windows
+          .iter()
+          .any(|window| window.window_id == window_id)
+      })
+    };
+
     let device_name = strip.device_name.as_str();
     let mut changed = false;
 
     for (window_id, capture) in captures.iter() {
+      let card = card_of(*window_id);
+      let is_live_card = card.is_some() && is_live.contains(window_id);
+
+      if is_live_card {
+        let is_hovered = card.is_some_and(|card| {
+          hovered.as_deref() == Some(card.app_keys.as_slice())
+        });
+
+        if !live_card::card_frame_due(
+          card_refresh.get(window_id).copied(),
+          now,
+          is_hovered,
+        ) {
+          continue;
+        }
+      }
+
       let Some(frame) = capture.latest_frame() else {
         continue;
       };
@@ -1265,15 +1310,12 @@ impl StripState {
         now,
       ) {
         Ok(()) => {
-          let is_card_window = strip.cards.iter().any(|card| {
-            card
-              .windows
-              .iter()
-              .any(|window| window.window_id == *window_id)
-          });
-
-          if is_card_window {
+          if card.is_some() {
             presenter.set_picture_available(*window_id, true);
+          }
+
+          if is_live_card {
+            card_refresh.insert(*window_id, now);
           }
 
           backoff.remove(window_id);
@@ -1367,6 +1409,9 @@ impl StripState {
       .captures
       .retain(|window_id, _| live.contains(window_id));
     self.backoff.retain(|window_id, _| live.contains(window_id));
+    self
+      .card_refresh
+      .retain(|window_id, _| live.contains(window_id));
     self.icons.retain(|window_id, _| live.contains(window_id));
 
     let stale: Vec<Uuid> = self
@@ -1812,6 +1857,7 @@ fn rebuild_after_device_loss(
     placeholder_card: None,
     icons: HashMap::new(),
     backoff: HashMap::new(),
+    card_refresh: HashMap::new(),
     surface,
     presenter,
     still_size: card_size(&config, strip.scale_factor),
@@ -2401,6 +2447,10 @@ mod tests {
     /// Screen rect of the strip.
     strip_rect: Rect,
 
+    /// Handle of the strip's overlay window, raised before every
+    /// simulated interaction (see [`raise_strip_over`]).
+    strip_hwnd: isize,
+
     /// Strip-local front card rect of the first (PowerShell) card.
     card_rect: Rect,
 
@@ -2427,8 +2477,9 @@ mod tests {
   }
 
   /// Creates three small, non-activating `WinForms` windows (red, blue,
-  /// and black) parked next to the strip, cycling the first window's
-  /// color to green while a `toggle` file exists, until a `stop` file is
+  /// and black) parked next to the strip, cycling the first window's color
+  /// to green while a `toggle` file exists and the second window's color
+  /// to green while a `toggle-b` file exists, until a `stop` file is
   /// written.
   const WINDOWS_SCRIPT: &str = r#"param([string]$dir)
 Add-Type -AssemblyName System.Windows.Forms
@@ -2496,6 +2547,7 @@ $dpi = [Native]::GetDpiForWindow($a.Handle)
 "HWND_A=$($a.Handle) HWND_B=$($b.Handle) HWND_C=$($c.Handle) HWND_D=$($d.Handle) HWND_E=$($e.Handle) WA=$($wa.X),$($wa.Y),$($wa.Width),$($wa.Height) BOUNDS=$($bounds.X),$($bounds.Y),$($bounds.Width),$($bounds.Height) DPI=$dpi FG=$fgAfter FG_SAME=$($fgBefore -eq $fgAfter) FG_OURS=$($fgAfter.ToInt64() -eq $a.Handle.ToInt64() -or $fgAfter.ToInt64() -eq $b.Handle.ToInt64() -or $fgAfter.ToInt64() -eq $c.Handle.ToInt64() -or $fgAfter.ToInt64() -eq $d.Handle.ToInt64() -or $fgAfter.ToInt64() -eq $e.Handle.ToInt64())" | Out-File -Encoding ascii "$dir\windows.txt"
 while (-not (Test-Path "$dir\stop")) {
   if (Test-Path "$dir\toggle") { $a.BackColor = [System.Drawing.Color]::Lime } else { $a.BackColor = [System.Drawing.Color]::Red }
+  if (Test-Path "$dir\toggle-b") { $b.BackColor = [System.Drawing.Color]::Lime } else { $b.BackColor = [System.Drawing.Color]::Blue }
   if (Test-Path "$dir\show-d") { $d.Show() }
   if (Test-Path "$dir\show-e") { $e.Show() }
   [System.Windows.Forms.Application]::DoEvents()
@@ -3077,7 +3129,13 @@ Set-Content -Path "$dir\flight_done" -Value "done"
   impl HeldDrag {
     /// Starts the helper and waits until the cursor reached `to` with the
     /// button still down.
-    fn start(dir: &Path, from: &Point, to: &Point) -> Self {
+    fn start(
+      dir: &Path,
+      strip_hwnd: isize,
+      from: &Point,
+      to: &Point,
+    ) -> Self {
+      raise_strip_over(strip_hwnd, from);
       let _ = fs::remove_file(dir.join("release"));
       let _ = fs::remove_file(dir.join("drag_ready"));
 
@@ -3261,9 +3319,62 @@ Set-Content -Path "$dir\flight_done" -Value "done"
     Some((top, bottom))
   }
 
+  /// Brings the test's strip window back to the top of the topmost band.
+  ///
+  /// The strip is `WS_EX_TOPMOST`. Another topmost strip — the window
+  /// manager running on this machine, when it has the Stage Manager on —
+  /// docks at the same edge and rises above the test's strip whenever it
+  /// redraws a flight or a drag, and would then take the test's clicks.
+  fn raise_strip(hwnd: isize) {
+    use wm_platform::{
+      NativeWindowWindowsExt, WindowZOrder, SWP_NOACTIVATE,
+      SWP_NOCOPYBITS, SWP_NOSENDCHANGING,
+    };
+
+    let strip = NativeWindow::from_handle(hwnd);
+    strip
+      .set_window_pos(
+        // `HWND_TOP` brings a topmost window to the top of the topmost
+        // band; `HWND_TOPMOST` only re-asserts the band itself.
+        &WindowZOrder::Top,
+        &strip.frame().unwrap(),
+        SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOSENDCHANGING,
+      )
+      .unwrap();
+  }
+
+  /// Brings the test's strip window above every other topmost window and
+  /// waits until it is the window under `point`, so a simulated click or
+  /// drag there reaches this strip and not another one (see
+  /// [`raise_strip`]). The window manager running on the machine, if it
+  /// has the Stage Manager on, docks its own topmost strip at the same
+  /// edge and rises above the test's strip whenever it shows again. A
+  /// window manager built with the `ui_access` feature keeps its strip in
+  /// the `UIAccess` band, which no window of a normal process can rise
+  /// above: the smoke test has to be built with `--features ui_access`
+  /// as well on such a machine.
+  fn raise_strip_over(hwnd: isize, point: &Point) {
+    let dispatcher = Dispatcher::mock();
+
+    wait_until(
+      "the test's strip to be the topmost window at the point",
+      || {
+        raise_strip(hwnd);
+
+        dispatcher
+          .window_from_point(point)
+          .ok()
+          .flatten()
+          .is_some_and(|window| window.hwnd().0 == hwnd)
+      },
+    );
+  }
+
   /// Simulates a hover and click at a screen point; returns whether the
   /// foreground window did not become the strip's process.
-  fn click(dir: &Path, point: &Point) -> bool {
+  fn click(dir: &Path, strip_hwnd: isize, point: &Point) -> bool {
+    raise_strip_over(strip_hwnd, point);
+
     let output = run_script(
       dir,
       "click.ps1",
@@ -3279,7 +3390,9 @@ Set-Content -Path "$dir\flight_done" -Value "done"
 
   /// Simulates a drag with the left button from one screen point to
   /// another (press, move in steps, release).
-  fn drag(dir: &Path, from: &Point, to: &Point) {
+  fn drag(dir: &Path, strip_hwnd: isize, from: &Point, to: &Point) {
+    raise_strip_over(strip_hwnd, from);
+
     let output = run_script(
       dir,
       "drag.ps1",
@@ -3305,11 +3418,14 @@ Set-Content -Path "$dir\flight_done" -Value "done"
   /// (`context-menu-closed.png`).
   fn menu(
     dir: &Path,
+    strip_hwnd: isize,
     point: &Point,
     action: &str,
     item_offset: (i32, i32),
     shot: Option<&Rect>,
   ) -> String {
+    raise_strip_over(strip_hwnd, point);
+
     let (out, out2, sx, sy, w, h) = match shot {
       Some(rect) => (
         dir.join("context-menu.png").to_string_lossy().to_string(),
@@ -3630,6 +3746,8 @@ Set-Content -Path "$dir\flight_done" -Value "done"
     let probe_output = probe(&dir, Some(true));
     println!("strip visible: {}", probe_output.trim());
     assert_eq!(value_of(&probe_output, "FG_OURS"), "False");
+    let strip_hwnd: isize =
+      value_of(&probe_output, "HWND").parse().unwrap();
 
     let (card_rect, placeholder_card_rect, group_card_rect) =
       expected_card_rects(
@@ -3658,6 +3776,7 @@ Set-Content -Path "$dir\flight_done" -Value "done"
         strip_width,
         working_area.height(),
       ),
+      strip_hwnd,
       card_rect,
       placeholder_card_rect,
       group_card_rect,
@@ -3760,7 +3879,7 @@ Set-Content -Path "$dir\flight_done" -Value "done"
     // Both windows are minimized in one card, A in front (recorded last
     // in `verify_pictures`).
     let body = card_body_point(fixture, &fixture.card_rect);
-    assert!(click(&dir, &body));
+    assert!(click(&dir, fixture.strip_hwnd, &body));
     let intent = recv_intent(&mut fixture.intent_rx);
     println!("intent after card click: {intent:?}");
     assert_eq!(
@@ -3772,7 +3891,7 @@ Set-Content -Path "$dir\flight_done" -Value "done"
     );
 
     let close = card_close_point(fixture);
-    assert!(click(&dir, &close));
+    assert!(click(&dir, fixture.strip_hwnd, &close));
     let intent = recv_intent(&mut fixture.intent_rx);
     println!("intent after close click: {intent:?}");
     assert_eq!(
@@ -3858,7 +3977,7 @@ Set-Content -Path "$dir\flight_done" -Value "done"
     );
 
     let point = card_body_point(fixture, &card);
-    assert!(click(&dir, &point));
+    assert!(click(&dir, fixture.strip_hwnd, &point));
     let intent = recv_intent(&mut fixture.intent_rx);
     println!("intent after placeholder click: {intent:?}");
     assert_eq!(
@@ -3896,7 +4015,7 @@ Set-Content -Path "$dir\flight_done" -Value "done"
       x: working_area.left + strip_rect.width() / 2,
       y: working_area.top + 8,
     };
-    drag(&dir, &body, &inside);
+    drag(&dir, fixture.strip_hwnd, &body, &inside);
     thread::sleep(Duration::from_millis(400));
     assert!(
       fixture.intent_rx.try_recv().is_err(),
@@ -3916,7 +4035,7 @@ Set-Content -Path "$dir\flight_done" -Value "done"
         x: working_area.left + working_area.width() / 2,
         y: working_area.bottom + (bounds.bottom - working_area.bottom) / 2,
       };
-      drag(&dir, &body, &taskbar);
+      drag(&dir, fixture.strip_hwnd, &body, &taskbar);
       thread::sleep(Duration::from_millis(400));
       assert!(
         fixture.intent_rx.try_recv().is_err(),
@@ -3931,7 +4050,8 @@ Set-Content -Path "$dir\flight_done" -Value "done"
       x: working_area.left + working_area.width() / 2,
       y: body.y,
     };
-    let held = HeldDrag::start(&dir, &body, &stage_point);
+    let held =
+      HeldDrag::start(&dir, fixture.strip_hwnd, &body, &stage_point);
 
     let rect_during = probe_rect(&dir);
     println!("strip window during drag: {rect_during:?}");
@@ -4025,7 +4145,7 @@ Set-Content -Path "$dir\flight_done" -Value "done"
     thread::sleep(Duration::from_millis(800));
 
     let body = card_body_point(fixture, &fixture.group_card_rect);
-    assert!(click(&dir, &body));
+    assert!(click(&dir, fixture.strip_hwnd, &body));
     let intent = recv_intent(&mut fixture.intent_rx);
     println!("intent after grouped card click: {intent:?}");
     let (grouped_apps, grouped_windows) = grouped_card(fixture);
@@ -4087,8 +4207,10 @@ Set-Content -Path "$dir\flight_done" -Value "done"
   /// unchanged, and returns the reported intent.
   fn click_menu_item(fixture: &mut Fixture, index: i32) -> StageIntent {
     let body = card_body_point(fixture, &fixture.group_card_rect);
+    let strip_hwnd = fixture.strip_hwnd;
     let output = menu(
       &fixture.helper.dir,
+      strip_hwnd,
       &body,
       "item",
       menu_item_offset(fixture, index),
@@ -4132,8 +4254,14 @@ Set-Content -Path "$dir\flight_done" -Value "done"
     let (grouped_apps, grouped_windows) = grouped_card(fixture);
     let body = card_body_point(fixture, &fixture.group_card_rect);
 
-    let output =
-      menu(&dir, &body, "esc", (0, 0), Some(&fixture.strip_rect));
+    let output = menu(
+      &dir,
+      fixture.strip_hwnd,
+      &body,
+      "esc",
+      (0, 0),
+      Some(&fixture.strip_rect),
+    );
     assert_eq!(
       value_of(&output, "MENU_OPEN"),
       "1",
@@ -4179,7 +4307,7 @@ Set-Content -Path "$dir\flight_done" -Value "done"
     );
 
     // The left click right after the menu closed is not swallowed.
-    assert!(click(&dir, &body));
+    assert!(click(&dir, fixture.strip_hwnd, &body));
     let intent = recv_intent(&mut fixture.intent_rx);
     println!("intent after grouped card click: {intent:?}");
     assert_eq!(
@@ -4328,6 +4456,199 @@ Set-Content -Path "$dir\flight_done" -Value "done"
       .save(dir.join("strip.png"))
       .unwrap();
     println!("strip screenshot: {}", dir.join("strip.png").display());
+  }
+
+  /// Verifies live cards: a WM-initiated minimize of a window of the
+  /// displayed workspace (window B, through `update_window_state`, which
+  /// `ToggleMinimized` and a stage switch run) cloaks the window instead
+  /// of minimizing it and converts its WM state at once — the window is
+  /// cloaked and not iconic, no OS minimize is requested, it is a card and
+  /// a live window of the snapshot, and its flight into the card is queued
+  /// from its frame rect — and the card keeps updating while the window is
+  /// cloaked: the helper turns the window green and the card shows green.
+  /// A WM-initiated restore then defers the native side until the flight
+  /// lands: the window stays cloaked through an early `land_due`, and the
+  /// landing uncloaks it, visible and not iconic.
+  fn verify_live_card(fixture: &mut Fixture) {
+    let dir = fixture.helper.dir.clone();
+    // The landing runs the WM's sync, which spawns tasks on the runtime.
+    let _runtime_guard = fixture.runtime_handle.clone().enter();
+
+    let window_b: WindowContainer = fixture.window_b.clone().into();
+    let window_id = window_b.id();
+    let native_b = NativeWindow::from_handle(fixture.windows.hwnd_b);
+    let frame =
+      crate::commands::general::window_frame_rect(&window_b).unwrap();
+    assert!(
+      !native_b.is_cloaked().unwrap(),
+      "window B starts visible and uncloaked"
+    );
+
+    // Minimize window B like a stage switch does (`ToggleMinimized` for a
+    // card click records the minimize, so the group is kept).
+    fixture
+      .state
+      .stage_manager
+      .note_switch_minimized(&[window_id]);
+    let minimized = crate::commands::window::update_window_state(
+      window_b,
+      WindowState::Minimized,
+      &mut fixture.state,
+      &fixture.user_config,
+    )
+    .unwrap();
+
+    assert_eq!(minimized.state(), WindowState::Minimized);
+    assert!(
+      fixture.state.stage_manager.is_live_card(window_id),
+      "a WM-initiated minimize becomes a live card at once"
+    );
+    assert!(
+      !minimized.is_minimize_pending(Instant::now()),
+      "no OS minimize is requested for a live card"
+    );
+    wait_until("window B to be cloaked", || {
+      native_b.is_cloaked().unwrap_or(false)
+    });
+    assert!(
+      !native_b.is_minimized().unwrap(),
+      "a live card is natively restored, not minimized"
+    );
+    assert!(
+      fixture
+        .state
+        .stage_manager
+        .pending_flights
+        .iter()
+        .any(|(_, flight)| flight.window_id == window_id
+          && flight.window_rect == frame),
+      "the flight into the card starts from the window's frame rect"
+    );
+
+    // The window is both a card and a live window of the snapshot.
+    fixture.sync();
+    let snapshot = crate::stage_manager::snapshot::build_snapshot(
+      &fixture.state.root_container,
+      fixture.state.stage_manager.minimize_order(),
+      fixture.state.stage_manager.groups(),
+      fixture.state.stage_manager.live_cards_set(),
+      &fixture.config,
+    );
+    let strip = &snapshot.monitors[0];
+    assert!(
+      strip
+        .live_windows
+        .iter()
+        .any(|window| window.window_id == window_id),
+      "a live card keeps its capture session"
+    );
+    assert!(
+      strip.cards.iter().any(|card| card
+        .windows
+        .iter()
+        .any(|window| window.window_id == window_id)),
+      "a live card is a card like any minimized window"
+    );
+
+    // Let the flight land, then turn the cloaked window green: its card
+    // follows, because the window keeps rendering while cloaked.
+    thread::sleep(Duration::from_millis(600));
+    fs::write(dir.join("toggle-b"), b"").unwrap();
+    thread::sleep(Duration::from_millis(1500));
+
+    let shot = screenshot(&dir, &fixture.strip_rect);
+    let green =
+      color_fraction(&shot, &fixture.group_card_rect, Color::Green);
+    println!(
+      "live card color after turning window B green: green={green:.2} \
+       (screenshot {})",
+      dir.join("live-card.png").display(),
+    );
+    shot.save(dir.join("live-card.png")).unwrap();
+    assert!(
+      green > 0.5,
+      "a live card shows what its window displays while cloaked, got \
+       green={green:.2}"
+    );
+
+    let _ = fs::remove_file(dir.join("toggle-b"));
+    thread::sleep(Duration::from_millis(800));
+
+    restore_live_card(fixture, window_id);
+  }
+
+  /// Restores the live card `window_id` (window B) like a card click does:
+  /// the native side waits for the landing — the window stays cloaked
+  /// through an early `land_due`, and the landing uncloaks it, visible and
+  /// not iconic, at its layout rect.
+  fn restore_live_card(fixture: &mut Fixture, window_id: uuid::Uuid) {
+    let native_b = NativeWindow::from_handle(fixture.windows.hwnd_b);
+
+    let container = fixture
+      .state
+      .container_by_id(window_id)
+      .unwrap()
+      .as_window_container()
+      .unwrap();
+    let restored = crate::commands::window::update_window_state(
+      container,
+      WindowState::Tiling,
+      &mut fixture.state,
+      &fixture.user_config,
+    )
+    .unwrap();
+
+    assert_eq!(restored.state(), WindowState::Tiling);
+    assert!(
+      fixture.state.stage_manager.is_in_flight(window_id),
+      "a live card's restore is deferred until its flight lands"
+    );
+    assert!(!fixture.state.stage_manager.is_live_card(window_id));
+
+    // The mock tree's minimized-from-the-start windows (A, C) share
+    // visible native handles: the WM's sync would minimize those (see
+    // `make_minimized_containers_faithful`), so their redraws are dropped.
+    for window in [
+      fixture.window_a.clone().into(),
+      fixture.window_c.clone().into(),
+    ] as [WindowContainer; 2]
+    {
+      fixture
+        .state
+        .pending_sync
+        .dequeue_container_from_redraw(window);
+    }
+
+    fixture.sync();
+    crate::stage_manager::flight::land_due(
+      &mut fixture.state,
+      &fixture.user_config,
+    )
+    .unwrap();
+    assert!(
+      fixture.state.stage_manager.is_in_flight(window_id),
+      "nothing lands before the landing time"
+    );
+    assert!(
+      native_b.is_cloaked().unwrap(),
+      "the window stays cloaked while its flight runs"
+    );
+
+    thread::sleep(Duration::from_millis(400));
+    crate::stage_manager::flight::land_due(
+      &mut fixture.state,
+      &fixture.user_config,
+    )
+    .unwrap();
+    assert!(!fixture.state.stage_manager.is_in_flight(window_id));
+    wait_until("window B to be uncloaked at the landing", || {
+      !native_b.is_cloaked().unwrap_or(true)
+    });
+    assert!(!native_b.is_minimized().unwrap());
+
+    if let WindowContainer::TilingWindow(window) = restored {
+      fixture.window_b = window;
+    }
   }
 
   /// A running flight probe helper: it waits for a `go` file and then
@@ -4737,13 +5058,11 @@ Set-Content -Path "$dir\flight_done" -Value "done"
 
   /// Verifies the automatic stage switch: a new window switches the stage
   /// when it is managed, before its first layout — the other applications'
-  /// visible windows get a pending minimize at once (their WM state is
-  /// still visible, their recorded frame rect is the one they had on the
-  /// stage, and the windows of the entering window's own application and
-  /// group are untouched) — and the OS then minimizes them natively; the
-  /// minimize event makes the picture fly into its card from the recorded
-  /// rect while the overlay window covers the working area, and the strip
-  /// shows the new card afterwards.
+  /// visible windows become live cards at once (their WM state is
+  /// `Minimized`, their windows are cloaked and not iconic, and the flight
+  /// into their cards starts from the frame rects they had on the stage,
+  /// while the windows of the entering window's own application and group
+  /// are untouched) — and the strip shows the new card afterwards.
   fn verify_automatic_switch(
     fixture: &mut Fixture,
     flight_window: &WindowContainer,
@@ -4754,70 +5073,33 @@ Set-Content -Path "$dir\flight_done" -Value "done"
     // The WM's sync spawns tasks on the runtime.
     let _runtime_guard = fixture.runtime_handle.clone().enter();
 
+    let flight_window_id = flight_window.id();
+
     let probe = FlightProbe::start(&dir, None);
     let window_e = manage_entering_window(fixture);
 
-    // The new window is a PowerShell window like window B (its own
-    // application) and shares the placeholder application's group with
-    // window D, so both stay visible; only the flight window (flight-app)
-    // is minimized. The minimize is asynchronous: the WM requested it and
-    // the helper window becomes iconic, then its minimize event updates
-    // the WM state and reports the flight into the card.
-    let flight_window_id = flight_window.id();
-    assert!(
-      flight_window.is_minimize_pending(Instant::now()),
-      "the switch at manage time requested the flight window's minimize"
-    );
-    assert_eq!(flight_window.state(), WindowState::Tiling);
-    let recorded_rect =
-      flight_window.pending_minimize().unwrap().frame_rect;
-    println!(
-      "automatic switch: recorded frame rect of the flight window: \
-       {recorded_rect:?}"
-    );
-
-    for (window, what) in [
-      (&fixture.window_b, "own application"),
-      (&fixture.window_d, "group application"),
-    ] {
-      let window: WindowContainer = window.clone().into();
-      assert!(
-        !window.is_minimize_pending(Instant::now()),
-        "a window of the entering window's {what} is not minimized"
-      );
-    }
-
-    let native_flight = NativeWindow::from_handle(fixture.windows.hwnd_d);
-    wait_until("the flight window to minimize", || {
-      native_flight.is_minimized().unwrap_or(false)
-    });
-    assert!(
-      flight_window.is_minimize_pending(Instant::now()),
-      "the request stays pending until the WM's minimize event arrives"
-    );
-    crate::events::handle_window_minimized(
-      &native_flight,
-      &mut fixture.state,
-      &fixture.user_config,
-    )
-    .unwrap();
-    assert!(
-      !flight_window.is_minimize_pending(Instant::now()),
-      "the minimize event ends the request"
-    );
+    assert_became_live_card(fixture, flight_window);
 
     // The flight into the card starts from the frame rect the window had
-    // on the stage, recorded when its minimize was requested (its layout
-    // rect no longer is its own while pending).
+    // on the stage when its minimize was requested (after the new window
+    // joined the layout, so it is not the rect from before the switch):
+    // on the monitor, not a minimized placement.
+    let flight_rect = fixture
+      .state
+      .stage_manager
+      .pending_flights
+      .iter()
+      .find(|(_, flight)| flight.window_id == flight_window_id)
+      .map(|(_, flight)| flight.window_rect.clone())
+      .expect(
+        "the flight into the card is queued for the switched window",
+      );
+    println!("automatic switch: flight starts from {flight_rect:?}");
     assert!(
-      fixture
-        .state
-        .stage_manager
-        .pending_flights
-        .iter()
-        .any(|(_, flight)| flight.window_id == flight_window_id
-          && flight.window_rect == recorded_rect),
-      "the flight into the card must start from the recorded frame rect"
+      flight_rect.width() > 0
+        && flight_rect.height() > 0
+        && working_area.contains_rect(&flight_rect),
+      "the flight must start from the window's frame on the stage"
     );
 
     fixture.sync();
@@ -4844,6 +5126,7 @@ Set-Content -Path "$dir\flight_done" -Value "done"
       &fixture.state.root_container,
       fixture.state.stage_manager.minimize_order(),
       fixture.state.stage_manager.groups(),
+      fixture.state.stage_manager.live_cards_set(),
       &fixture.config,
     );
     let cards = &snapshot.monitors[0].cards;
@@ -4866,10 +5149,82 @@ Set-Content -Path "$dir\flight_done" -Value "done"
     );
   }
 
-  /// After the automatic switch: the switched window is minimized (in the
-  /// WM state and natively), the entering window stays visible, and so do
-  /// the windows of its own application (window B) and of its group
-  /// (window D).
+  /// Right after the automatic switch: the new window is a PowerShell
+  /// window like window B (its own application) and shares the placeholder
+  /// application's group with window D, so both stay visible; only the
+  /// flight window (flight-app) is minimized. With live cards that
+  /// minimize completes right inside `manage_window`: the window is
+  /// cloaked and its WM state is `Minimized`, with no OS minimize
+  /// requested or event to wait for, and a minimize event arriving anyway
+  /// changes nothing.
+  fn assert_became_live_card(
+    fixture: &mut Fixture,
+    flight_window: &WindowContainer,
+  ) {
+    let flight_window_id = flight_window.id();
+
+    // The synchronous conversion replaced the tiling container with a
+    // minimized non-tiling one (same ID); the handle from before the
+    // switch is detached, so the tree is asked for the current one.
+    let switched = fixture
+      .state
+      .container_by_id(flight_window_id)
+      .unwrap()
+      .as_window_container()
+      .unwrap();
+
+    assert_eq!(
+      switched.state(),
+      WindowState::Minimized,
+      "the switched window is minimized at once"
+    );
+    assert!(
+      fixture.state.stage_manager.is_live_card(flight_window_id),
+      "the switched window is a live card"
+    );
+    assert!(
+      !switched.is_minimize_pending(Instant::now()),
+      "a live card requests no OS minimize"
+    );
+
+    for (window, what) in [
+      (&fixture.window_b, "own application"),
+      (&fixture.window_d, "group application"),
+    ] {
+      let window: WindowContainer = window.clone().into();
+      assert!(
+        !fixture.state.stage_manager.is_live_card(window.id()),
+        "a window of the entering window's {what} is not minimized"
+      );
+    }
+
+    let native_flight = NativeWindow::from_handle(fixture.windows.hwnd_d);
+    wait_until("the flight window to be cloaked", || {
+      native_flight.is_cloaked().unwrap_or(false)
+    });
+    assert!(
+      !native_flight.is_minimized().unwrap(),
+      "a live card is natively restored, not minimized"
+    );
+
+    // The minimize event the OS would send for a native minimize is a
+    // no-op here: the window is a live card already.
+    crate::events::handle_window_minimized(
+      &native_flight,
+      &mut fixture.state,
+      &fixture.user_config,
+    )
+    .unwrap();
+    assert!(
+      fixture.state.stage_manager.is_live_card(flight_window_id),
+      "a minimize event of a live card changes nothing"
+    );
+  }
+
+  /// After the automatic switch: the switched window is a live card
+  /// (minimized in the WM state, cloaked and natively restored), the
+  /// entering window stays visible, and so do the windows of its own
+  /// application (window B) and of its group (window D).
   fn assert_switched_states(
     fixture: &mut Fixture,
     window_e: &WindowContainer,
@@ -4891,6 +5246,16 @@ Set-Content -Path "$dir\flight_done" -Value "done"
       "the switched window must be minimized"
     );
     assert_eq!(state_of(fixture, window_e.id()), WindowState::Tiling);
+
+    let native_flight = NativeWindow::from_handle(fixture.windows.hwnd_d);
+    assert!(
+      native_flight.is_cloaked().unwrap(),
+      "the switched window is cloaked as a live card"
+    );
+    assert!(
+      !native_flight.is_minimized().unwrap(),
+      "a live card is natively restored, not minimized"
+    );
 
     for (id, hwnd, what) in [
       (
@@ -4987,12 +5352,15 @@ Set-Content -Path "$dir\flight_done" -Value "done"
   /// right click, dismisses it with Escape (foreground restored, no
   /// swallowed click), reports `UngroupCard` and `CloseWindows` from its
   /// items, splits the grouped card on ungroup and groups it again, hides
-  /// while paused, draws a window's picture flying into its card while the
-  /// overlay covers the working area, defers a WM-initiated restore until
-  /// its flight out of the card lands, switches the stage automatically
-  /// when a new window appears and switches the other windows into cards
-  /// with flights, and shuts down within budget leaving no helper process
-  /// or screenshots behind.
+  /// while paused, keeps a cloaked window's card updating (a live card:
+  /// cloaked instead of minimized on a WM-initiated minimize, uncloaked at
+  /// the landing of its restore flight), draws a window's picture flying
+  /// into its card while the overlay covers the working area, defers a
+  /// WM-initiated restore of a natively minimized window until its flight
+  /// out of the card lands, switches the stage automatically when a new
+  /// window appears and switches the other windows into live cards with
+  /// flights, and shuts down within budget leaving no helper process or
+  /// screenshots behind.
   #[test]
   #[ignore = "shows test windows on the desktop; run explicitly with --ignored"]
   fn stage_runtime_smoke() {
@@ -5011,6 +5379,7 @@ Set-Content -Path "$dir\flight_done" -Value "done"
     verify_context_menu(&mut fixture);
     verify_capture_plan_follows_snapshot(&mut fixture);
     verify_pause(&mut fixture);
+    verify_live_card(&mut fixture);
     verify_flight_into_card(&mut fixture);
     let flight_window = verify_deferred_restore(&mut fixture);
     verify_automatic_switch(&mut fixture, &flight_window);

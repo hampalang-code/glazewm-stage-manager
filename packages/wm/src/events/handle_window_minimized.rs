@@ -1,18 +1,27 @@
+use std::time::Instant;
+
 use tracing::info;
 use wm_common::{try_warn, WindowState};
-use wm_platform::NativeWindow;
+use wm_platform::{NativeWindow, Rect};
 
 use crate::{
   commands::{
-    container::set_focused_descendant, general::window_frame_rect,
-    window::update_window_state,
+    container::set_focused_descendant, window::update_window_state,
   },
-  models::{WindowContainer, Workspace},
+  models::WindowContainer,
+  stage_manager::live_card,
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
 };
 
+/// Handles the OS minimize event of a managed window.
+///
+/// The OS minimized the window natively, so its WM state becomes
+/// `Minimized` and the minimize is recorded
+/// ([`window_became_minimized`]). With live cards enabled the window then
+/// becomes one: it is cloaked and restored natively, so it keeps rendering
+/// for its card while staying hidden (`live_card::cloak_minimized`).
 pub fn handle_window_minimized(
   native_window: &NativeWindow,
   state: &mut WmState,
@@ -29,22 +38,10 @@ pub fn handle_window_minimized(
     // The minimize event arrives after the OS minimized the window
     // natively, so its frame is only still known to the tree (or, for a
     // minimize the WM requested, recorded when it was requested): capture
-    // it (and the monitor) before the state changes, for the flight of the
-    // window's picture into its card.
+    // it before the state changes, for the flight of the window's picture
+    // into its card.
     let flight = is_newly_minimized
-      .then(|| {
-        window
-          .workspace()
-          .filter(Workspace::is_displayed)
-          .and_then(|_| {
-            let from_rect = window_frame_rect(&window).ok()?;
-            let device_name = window
-              .monitor()
-              .map(|monitor| monitor.native_properties().device_name)?;
-
-            Some((device_name, from_rect))
-          })
-      })
+      .then(|| live_card::flight_into_card(&window, None))
       .flatten();
 
     // The OS has decided: the cached flag follows it and a minimize the
@@ -63,47 +60,71 @@ pub fn handle_window_minimized(
         config,
       )?;
 
-      // A window minimized again before its deferred restore landed must
-      // stay minimized.
-      state.stage_manager.forget_flight(window.id());
+      window_became_minimized(&window, state, flight);
 
-      state.stage_manager.record_minimized(window.id());
-
-      let app_key = window.native_properties().process_name;
-      state.stage_manager.window_minimized(
-        window.id(),
-        &app_key,
-        is_shown_with_other_group_app(state, &window, &app_key),
-      );
-
-      // The window's picture flies from the window's frame into its card
-      // (across the next snapshot, which creates the card).
-      if let Some((device_name, from_rect)) = flight {
-        state.stage_manager.fly_to_card(
-          &device_name,
-          window.id(),
-          from_rect,
-        );
-      }
-
-      // Clear the drag state, as a window can be minimized while
-      // being dragged (e.g. via `toggle-minimized`).
-      // TODO: Investigate other code paths where the drag state should be
-      // cleared (e.g. most commands that call `update_window_state`).
-      window.set_active_drag(None);
-
-      // Focus should be reassigned after a window has been minimized.
-      if let Some(focus_target) = state.focus_target_after_removal(&window)
+      // A live card keeps its window rendering: cloak it, then restore it
+      // natively, so nothing flashes between the two states.
+      if live_card::plan_minimize(state, &window)
+        == live_card::MinimizePlan::LiveCard
+        && live_card::cloak_minimized(&window)
       {
-        set_focused_descendant(&focus_target, None);
-        state.pending_sync.queue_focus_change().queue_cursor_jump();
-        state.unmanaged_or_minimized_timestamp =
-          Some(std::time::Instant::now());
+        state.stage_manager.mark_live_card(window.id());
       }
     }
   }
 
   Ok(())
+}
+
+/// Records a window that just became `WindowState::Minimized` (its
+/// container is already converted), whichever path converted it: the OS
+/// minimize event, or the synchronous conversion of a WM-initiated
+/// minimize that became a live card (`live_card::became_live_card`).
+///
+/// Ends a deferred restore of the window, makes it the most recently
+/// minimized window, applies the group detach rule
+/// ([`is_shown_with_other_group_app`]), flies its picture into its card
+/// from `flight` (the window's frame before the minimize, when it is on a
+/// displayed workspace), clears a drag in progress, and reassigns focus
+/// when the window had it.
+pub(crate) fn window_became_minimized(
+  window: &WindowContainer,
+  state: &mut WmState,
+  flight: Option<(String, Rect)>,
+) {
+  // A window minimized again before its deferred restore landed must
+  // stay minimized.
+  state.stage_manager.forget_flight(window.id());
+
+  state.stage_manager.record_minimized(window.id());
+
+  let app_key = window.native_properties().process_name;
+  state.stage_manager.window_minimized(
+    window.id(),
+    &app_key,
+    is_shown_with_other_group_app(state, window, &app_key),
+  );
+
+  // The window's picture flies from the window's frame into its card
+  // (across the next snapshot, which creates the card).
+  if let Some((device_name, from_rect)) = flight {
+    state
+      .stage_manager
+      .fly_to_card(&device_name, window.id(), from_rect);
+  }
+
+  // Clear the drag state, as a window can be minimized while
+  // being dragged (e.g. via `toggle-minimized`).
+  // TODO: Investigate other code paths where the drag state should be
+  // cleared (e.g. most commands that call `update_window_state`).
+  window.set_active_drag(None);
+
+  // Focus should be reassigned after a window has been minimized.
+  if let Some(focus_target) = state.focus_target_after_removal(window) {
+    set_focused_descendant(&focus_target, None);
+    state.pending_sync.queue_focus_change().queue_cursor_jump();
+    state.unmanaged_or_minimized_timestamp = Some(Instant::now());
+  }
 }
 
 /// Whether the group of `app_key` is shown together with `window`:

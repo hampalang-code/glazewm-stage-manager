@@ -3,10 +3,16 @@ use wm_common::{try_warn, WindowState};
 use wm_platform::NativeWindow;
 
 use crate::{
-  commands::window::update_window_state, traits::WindowGetters,
-  user_config::UserConfig, wm_state::WmState,
+  commands::window::update_window_state,
+  traits::{CommonGetters, WindowGetters},
+  user_config::UserConfig,
+  wm_state::WmState,
 };
 
+/// Handles the OS restore event of a window.
+///
+/// A live card is never natively minimized, so its restore events (from
+/// the native restore that made it a live card) change nothing.
 pub fn handle_window_minimize_ended(
   native_window: &NativeWindow,
   state: &mut WmState,
@@ -16,6 +22,10 @@ pub fn handle_window_minimize_ended(
 
   // Update the window's state to not be minimized.
   if let Some(window) = found_window {
+    if state.stage_manager.is_live_card(window.id()) {
+      return Ok(());
+    }
+
     let is_minimized = try_warn!(window.native().is_minimized());
 
     // The OS has decided: the cached flag follows it and a minimize the

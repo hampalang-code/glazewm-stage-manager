@@ -113,6 +113,13 @@ fn sync_focus(
         "Deferring focus to the landing of the in-flight restore: {window}"
       );
       Ok(())
+    } else if state.stage_manager.is_live_card(window.id()) {
+      // A live card is minimized as far as the WM is concerned (a
+      // minimized window can be the focus container when everything is
+      // minimized); activating its cloaked window would be an OS-initiated
+      // restore.
+      tracing::info!("Not focusing a live card: {window}");
+      Ok(())
     } else {
       tracing::info!("Setting focus to window: {window}");
       window.native().focus()
@@ -147,7 +154,8 @@ fn sync_focus(
 /// (the WM asked the OS to minimize it, but its `Minimized` event has not
 /// updated the window's state yet). Such a window is skipped while its
 /// minimize is pending (`WindowGetters::is_minimize_pending`) and when the
-/// OS already reports it iconic.
+/// OS already reports it iconic. A live card — natively restored but
+/// cloaked — is skipped as well: showing it would undo its cloak.
 fn windows_to_bring_to_front(
   focused_container: &Container,
   state: &WmState,
@@ -194,6 +202,7 @@ fn windows_to_bring_to_front(
           .filter(|window| {
             !window.is_minimize_pending(now)
               && !window.native().is_minimized().unwrap_or(false)
+              && !state.stage_manager.is_live_card(window.id())
           })
           .collect(),
         None => vec![],
@@ -222,7 +231,10 @@ struct WindowToUpdate {
 ///
 /// A window whose minimize is pending is left out entirely: it keeps its
 /// last rect until the OS minimized it, so it is neither repositioned nor
-/// brought to front (`WindowGetters::is_minimize_pending`).
+/// brought to front (`WindowGetters::is_minimize_pending`). A live card is
+/// left out as well: its window is natively restored but cloaked, and a
+/// redraw would minimize it (`reposition_window`) or show it — it keeps
+/// its rect until it is restored.
 fn windows_to_update(
   focused_container: &Container,
   state: &WmState,
@@ -232,6 +244,7 @@ fn windows_to_update(
     .windows_to_redraw()
     .into_iter()
     .filter(|window| !window.is_minimize_pending(now))
+    .filter(|window| !state.stage_manager.is_live_card(window.id()))
     .collect();
   let windows_to_bring_to_front =
     windows_to_bring_to_front(focused_container, state)?;
@@ -433,8 +446,10 @@ fn redraw_containers(
 ///
 /// `in_flight` is true while a WM-initiated restore of the window is
 /// deferred until its flight out of the card lands (`StageManager`): the
-/// window stays natively minimized and is restored by the landing, so a
-/// redraw in the meantime must not restore it early either.
+/// window stays natively minimized (or, for a live card, cloaked) and is
+/// shown by the landing, so a redraw in the meantime must not restore it
+/// early either. A live card itself has the `Minimized` state, for which
+/// no restore is ever needed: it is natively restored already.
 #[allow(clippy::fn_params_excessive_bools)]
 fn needs_native_restore(
   state: &WindowState,
@@ -609,10 +624,11 @@ fn reposition_window(
 
       // Restore window if it's minimized/maximized and shouldn't be. This
       // is needed to be able to move and resize it.
+      let in_flight = state.stage_manager.is_in_flight(window.id());
       let should_restore = needs_native_restore(
         &window.state(),
         window.is_minimize_pending(Instant::now()),
-        state.stage_manager.is_in_flight(window.id()),
+        in_flight,
         window.native().is_minimized()?,
         window.native().is_maximized()?,
       );
@@ -629,8 +645,12 @@ fn reposition_window(
         | SWP_ASYNCWINDOWPOS;
 
       match &window.state() {
+        // A live card is natively restored (and cloaked): only a window
+        // the OS minimized is kept minimized here.
         WindowState::Minimized => {
-          if !window.native().is_minimized()? {
+          if !window.native().is_minimized()?
+            && !state.stage_manager.is_live_card(window.id())
+          {
             window.native().minimize()?;
           }
         }
@@ -659,13 +679,19 @@ fn reposition_window(
         }
       }
 
-      // Set visibility based on the hide method.
-      if config.value.general.hide_method == HideMethod::Cloak {
-        window.native().set_cloaked(!is_visible)?;
-      } else if is_visible {
-        window.native().show()?;
-      } else {
-        window.native().hide()?;
+      // Set visibility based on the hide method. A window whose restore is
+      // in flight stays as it is — natively minimized, or cloaked as a
+      // live card — until its flight lands: the landing shows it at the
+      // rect it lands on. (The window is on a displayed workspace then, so
+      // the update below would otherwise show it early.)
+      if !in_flight {
+        if config.value.general.hide_method == HideMethod::Cloak {
+          window.native().set_cloaked(!is_visible)?;
+        } else if is_visible {
+          window.native().show()?;
+        } else {
+          window.native().hide()?;
+        }
       }
     }
   }
@@ -840,7 +866,7 @@ mod tests {
       Monitor, RootContainer, TilingWindow, WindowContainer, Workspace,
       PENDING_MINIMIZE_TIMEOUT,
     },
-    traits::WindowGetters,
+    traits::{CommonGetters, WindowGetters},
     wm_state::WmState,
   };
 
@@ -1112,6 +1138,42 @@ mod tests {
 
     request_expired_minimize(&b.clone().into());
     assert_eq!(updated(&state), vec!["a", "b", "c"]);
+  }
+
+  /// A live card is left alone by a redraw: its window is natively
+  /// restored but cloaked, so repositioning it would minimize it and
+  /// bringing it to front would show it. It is neither repositioned nor
+  /// brought to front, and no restore is ever needed for it.
+  #[test]
+  fn windows_to_update_skip_live_cards() {
+    let (mut state, a, b) = state_with_windows();
+    state.stage_manager.enable_live_cards(true);
+    state.stage_manager.mark_live_card(b.id());
+
+    assert_eq!(
+      titles(
+        windows_to_update(&a.clone().into(), &state)
+          .unwrap()
+          .into_iter()
+          .map(|to_update| to_update.window),
+      ),
+      vec!["a", "c"],
+      "a live card is neither repositioned nor brought to front"
+    );
+    assert_eq!(
+      titles(
+        windows_to_bring_to_front(&a.clone().into(), &state).unwrap()
+      ),
+      vec!["a", "c"],
+      "a live card is never brought to front"
+    );
+    assert!(!needs_native_restore(
+      &WindowState::Minimized,
+      false,
+      false,
+      false,
+      false
+    ));
   }
 
   /// Safety valve for a hung window: a minimize the OS did not complete

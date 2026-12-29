@@ -25,9 +25,14 @@ pub fn unmanage_window(
   detach_container(window.clone().into())?;
 
   // A window that left the tree can neither be entering the stage nor
-  // wait for a deferred restore anymore.
+  // wait for a deferred restore anymore; a live card is uncloaked, so an
+  // ignored or destroyed card never stays hidden by the shell.
   state.stage_manager.drop_entering(&[window.id()]);
   state.stage_manager.forget_flight(window.id());
+
+  if state.stage_manager.take_live_card(window.id()) {
+    crate::stage_manager::live_card::uncloak(&window);
+  }
 
   // The stage manager's cards, minimize order and groups derive from the
   // windows in the tree, so its snapshot must be rebuilt even when the

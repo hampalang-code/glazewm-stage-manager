@@ -3,6 +3,7 @@ use std::time::Instant;
 use anyhow::Context;
 use tracing::{info, warn};
 use wm_common::WindowState;
+use wm_platform::Rect;
 
 use crate::{
   commands::{
@@ -13,7 +14,7 @@ use crate::{
     general::window_frame_rect,
   },
   models::{Container, InsertionTarget, WindowContainer},
-  stage_manager::intent,
+  stage_manager::{intent, live_card},
   traits::{CommonGetters, TilingSizeGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -22,6 +23,11 @@ use crate::{
 /// Updates the state of a window.
 ///
 /// Adds the window for redraw if there is a state change.
+///
+/// A WM-initiated minimize of a window of a displayed workspace becomes a
+/// **live card** when live cards are enabled: the window is cloaked
+/// instead of natively minimized and its state is converted at once, since
+/// no OS minimize event follows (`live_card::became_live_card`).
 ///
 /// Returns the window after the state change.
 pub fn update_window_state(
@@ -34,21 +40,24 @@ pub fn update_window_state(
     return Ok(window);
   }
 
-  info!("Updating window state: {:?}.", target_state);
+  info!("Updating window state: {:?}", target_state);
 
   let was_minimized = window.state() == WindowState::Minimized;
 
-  let updated = match target_state {
-    WindowState::Tiling => set_tiling(&window, state, config),
-    _ => set_non_tiling(window, target_state, state),
-  }?;
+  let (updated, live_card_frame_rect) = match target_state {
+    WindowState::Tiling => (set_tiling(&window, state, config)?, None),
+    _ => set_non_tiling(window, target_state, state)?,
+  };
 
   // A window restored from `Minimized` enters the stage (when it is a
   // tiling or fullscreen window of a displayed workspace) and flies out
-  // of its card; a WM-initiated restore stays natively minimized until
-  // the flight lands.
+  // of its card; a WM-initiated restore stays natively minimized (or, for
+  // a live card, cloaked) until the flight lands.
   if was_minimized {
     intent::window_restored(&updated, state, config);
+  } else if let Some(frame_rect) = live_card_frame_rect {
+    // The minimize became a live card: no OS event will record it.
+    live_card::became_live_card(&updated, state, frame_rect);
   }
 
   Ok(updated)
@@ -143,41 +152,64 @@ fn set_tiling(
 
 /// Updates the state of a window to be either `WindowState::Floating`,
 /// `WindowState::Fullscreen`, or `WindowState::Minimized`.
+///
+/// Returns the updated window and, when the window became a live card,
+/// its frame rect before the minimize (where its flight into the card
+/// starts).
 fn set_non_tiling(
   window: WindowContainer,
   target_state: WindowState,
   state: &mut WmState,
-) -> anyhow::Result<WindowContainer> {
+) -> anyhow::Result<(WindowContainer, Option<Rect>)> {
   // A window can only be updated to a minimized state if it is
   // natively minimized.
   // TODO: Consider doing the same for maximized and fullscreen states.
+  let mut live_card_frame_rect = None;
+
   if target_state == WindowState::Minimized
     && !window.native_properties().is_minimized
   {
-    info!("No window state update. Minimizing window.");
+    // A live card is cloaked instead of minimized and converted right
+    // away: no OS minimize event will arrive for it. Cloaking the window
+    // keeps it compositing, so its card keeps updating. When the shell
+    // cannot cloak the window, it is minimized natively like before.
+    let is_live_card = live_card::plan_minimize(state, &window)
+      == live_card::MinimizePlan::LiveCard
+      && live_card::cloak(&window);
 
-    // TODO: Instead of doing the platform call directly here, instead add
-    // a `queue_state_change` method to `PendingSync`.
-    //
-    // The result is bound first: `native()` lends a `Ref` that lives for
-    // the whole `match`, and the cached properties below need a mutable
-    // borrow.
-    let minimized = window.native().minimize();
+    if !is_live_card {
+      info!("No window state update. Minimizing window.");
 
-    match minimized {
-      // The OS minimize is asynchronous: mark it pending now, so that the
-      // window leaves the layout at once and nothing (e.g. a z-order
-      // update, which shows the window) restores it before its event.
-      Ok(()) => mark_minimize_pending(&window, state),
-      Err(err) => warn!("Failed to minimize window: {}", err),
+      // TODO: Instead of doing the platform call directly here, instead
+      // add a `queue_state_change` method to `PendingSync`.
+      //
+      // The result is bound first: `native()` lends a `Ref` that lives for
+      // the whole `match`, and the cached properties below need a mutable
+      // borrow.
+      let minimized = window.native().minimize();
+
+      match minimized {
+        // The OS minimize is asynchronous: mark it pending now, so that
+        // the window leaves the layout at once and nothing (e.g. a z-order
+        // update, which shows the window) restores it before its event.
+        Ok(()) => {
+          mark_minimize_pending(&window, state);
+        }
+        Err(err) => warn!("Failed to minimize window: {}", err),
+      }
+
+      return Ok((window, None));
     }
 
-    return Ok(window);
+    info!("Cloaking window for a live card.");
+    // The conversion below ends the pending minimize, so the flight's
+    // frame rect is taken from the recording now.
+    live_card_frame_rect = Some(mark_minimize_pending(&window, state));
   }
 
   let workspace = window.workspace().context("No workspace.")?;
 
-  match window {
+  let updated = match window {
     WindowContainer::NonTilingWindow(window) => {
       let current_state = window.state();
 
@@ -200,7 +232,7 @@ fn set_non_tiling(
       window.set_state(target_state);
       state.pending_sync.queue_container_to_redraw(window.clone());
 
-      Ok(window.into())
+      window.into()
     }
     WindowContainer::TilingWindow(window) => {
       let parent = window.parent().context("No parent")?;
@@ -252,9 +284,11 @@ fn set_non_tiling(
         .queue_containers_to_redraw(workspace.tiling_children())
         .queue_workspace_to_reorder(workspace);
 
-      Ok(non_tiling_window.into())
+      non_tiling_window.into()
     }
-  }
+  };
+
+  Ok((updated, live_card_frame_rect))
 }
 
 /// Marks a minimize the OS accepted as pending
@@ -265,18 +299,19 @@ fn set_non_tiling(
 /// Its last frame rect is recorded — the flight into its card starts from
 /// it, since the native rect is gone once the OS minimized the window —
 /// and the tiling siblings of a tiling window are queued for a redraw, so
-/// they take its space at once instead of after the event.
+/// they take its space at once instead of after the event. Returns the
+/// recorded frame rect.
 pub(crate) fn mark_minimize_pending(
   window: &WindowContainer,
   state: &mut WmState,
-) {
+) -> Rect {
   let frame_rect = window_frame_rect(window).unwrap_or_else(|err| {
     warn!("Could not record the frame rect of {window}: {err}");
     window.native_properties().frame
   });
 
   window.update_native_properties(|properties| {
-    properties.note_minimize_requested(Instant::now(), frame_rect);
+    properties.note_minimize_requested(Instant::now(), frame_rect.clone());
   });
 
   // A floating or fullscreen window leaves the tiling layout unchanged.
@@ -287,6 +322,8 @@ pub(crate) fn mark_minimize_pending(
         .queue_containers_to_redraw(parent.tiling_children());
     }
   }
+
+  frame_rect
 }
 
 #[cfg(test)]
@@ -300,8 +337,11 @@ mod tests {
   use super::{mark_minimize_pending, update_window_state};
   use crate::{
     commands::container::attach_container,
-    models::{Monitor, RootContainer, TilingWindow, Workspace},
-    traits::WindowGetters,
+    models::{
+      Monitor, RootContainer, TilingWindow, WindowContainer, Workspace,
+    },
+    stage_manager::live_card,
+    traits::{CommonGetters, WindowGetters},
     user_config::UserConfig,
     wm_state::WmState,
   };
@@ -399,6 +439,39 @@ mod tests {
     )
     .unwrap();
 
+    assert!(!window.is_minimize_pending(Instant::now()));
+    assert!(!window.native_properties().is_minimized);
+    assert_eq!(window.state(), WindowState::Tiling);
+    assert_eq!(redraw_titles(&state), Vec::<String>::new());
+  }
+
+  /// With live cards on, a window of the displayed workspace is planned as
+  /// a live card; when the shell cannot cloak it (here: a mock handle),
+  /// the WM falls back to the native minimize of before, and when the OS
+  /// refuses that too, nothing is pending and no live card is recorded.
+  #[test]
+  fn uncloakable_window_falls_back_to_the_native_minimize() {
+    let (mut state, b, _c, config) = tiling_tree();
+    state.stage_manager.enable_live_cards(true);
+
+    let window: WindowContainer = b.clone().into();
+    assert_eq!(
+      live_card::plan_minimize(&state, &window),
+      live_card::MinimizePlan::LiveCard
+    );
+
+    let window = update_window_state(
+      window,
+      WindowState::Minimized,
+      &mut state,
+      &config,
+    )
+    .unwrap();
+
+    assert!(
+      !state.stage_manager.is_live_card(window.id()),
+      "a window that could not be cloaked is no live card"
+    );
     assert!(!window.is_minimize_pending(Instant::now()));
     assert!(!window.native_properties().is_minimized);
     assert_eq!(window.state(), WindowState::Tiling);

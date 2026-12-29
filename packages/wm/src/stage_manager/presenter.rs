@@ -632,6 +632,14 @@ impl Presenter {
     self.visible
   }
 
+  /// Applications of the hovered card (`CardSnapshot::app_keys`), if any.
+  ///
+  /// The strip refreshes the still of a hovered live card on every frame;
+  /// other live cards are throttled.
+  pub fn hovered_app_keys(&self) -> Option<&[String]> {
+    self.hovered.as_deref()
+  }
+
   /// Strip-local front layer rectangle of the card that shows the window,
   /// if a visible card does: the flight target of a window minimized into
   /// the card, and the flight source of a window restored from it.
