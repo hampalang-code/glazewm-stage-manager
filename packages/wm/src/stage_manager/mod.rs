@@ -38,6 +38,11 @@ use crate::{
 /// is forgotten.
 const SWITCH_MINIMIZE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Time after marking an entering window at which the WM thread re-checks
+/// whether the OS foreground moved to it without a foreground event (a
+/// taskbar restore); see `intent::recheck_entering_windows`.
+const ENTERING_RECHECK_DELAY: Duration = Duration::from_millis(150);
+
 /// Width reserved by the stage manager strip on a monitor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StripReservation {
@@ -85,6 +90,11 @@ pub struct StageManager {
   /// hidden, unmanaged or on another workspace).
   entering: HashSet<Uuid>,
 
+  /// When to re-check the entering windows against the OS foreground
+  /// (`intent::recheck_entering_windows`), `ENTERING_RECHECK_DELAY` after
+  /// the latest mark.
+  entering_recheck: Option<Instant>,
+
   /// Windows whose native restore is deferred until their flight from
   /// the card lands, mapped to the landing time (`flight::land_due`).
   in_flight: HashMap<Uuid, Instant>,
@@ -124,6 +134,7 @@ impl StageManager {
       groups: AppGroups::new(),
       switch_minimized: HashMap::new(),
       entering: HashSet::new(),
+      entering_recheck: None,
       in_flight: HashMap::new(),
       pending_flights: Vec::new(),
       intent_tx,
@@ -149,8 +160,18 @@ impl StageManager {
   /// Marks `window_id` as entering the stage: it just became visible on a
   /// displayed workspace and switches the stage to itself when it
   /// receives focus (`StageManager::take_entering`).
+  ///
+  /// Also schedules a re-check of the OS foreground
+  /// (`ENTERING_RECHECK_DELAY` from now): the OS can activate the window
+  /// without a foreground event reaching the WM.
   pub fn note_entering(&mut self, window_id: Uuid) {
     self.entering.insert(window_id);
+    self.entering_recheck = Some(Instant::now() + ENTERING_RECHECK_DELAY);
+  }
+
+  /// IDs of the windows currently marked as entering.
+  pub fn entering_windows(&self) -> impl Iterator<Item = Uuid> + '_ {
+    self.entering.iter().copied()
   }
 
   /// Consumes the entering mark of `window_id`, returning whether it had
@@ -163,6 +184,31 @@ impl StageManager {
   pub fn drop_entering(&mut self, window_ids: &[Uuid]) {
     for window_id in window_ids {
       self.entering.remove(window_id);
+    }
+  }
+
+  /// Deadline of the next foreground re-check of entering windows, or
+  /// `None` while no window is marked.
+  pub fn next_entering_recheck(&self) -> Option<Instant> {
+    self.entering_recheck
+  }
+
+  /// Takes the pending re-check when it is due at `now`; a re-check that
+  /// found nothing is rescheduled by the next mark.
+  pub fn take_entering_recheck(&mut self, now: Instant) -> bool {
+    match self.entering_recheck {
+      Some(deadline) if deadline <= now => {
+        self.entering_recheck = None;
+        true
+      }
+      _ => false,
+    }
+  }
+
+  /// Drops the pending re-check together with the last entering mark.
+  pub(crate) fn drop_entering_recheck(&mut self) {
+    if self.entering.is_empty() {
+      self.entering_recheck = None;
     }
   }
 
@@ -421,6 +467,7 @@ impl StageManager {
         // Entering marks and unsent flights belong to the stopped strips;
         // deferred restores still land (see `flight::land_due`).
         self.entering.clear();
+        self.entering_recheck = None;
         self.pending_flights.clear();
       }
 
@@ -496,8 +543,10 @@ impl StageManager {
       self
         .entering
         .retain(|window_id| entering.contains(window_id));
+      self.drop_entering_recheck();
     } else {
       self.entering.clear();
+      self.entering_recheck = None;
     }
 
     // A switch minimize that never happened must not protect the window's
@@ -1051,6 +1100,38 @@ mod tests {
         },
       ]
     );
+  }
+
+  /// Marking an entering window schedules a re-check of the OS foreground
+  /// shortly after: a taskbar restore activates the window without a
+  /// foreground event reaching the WM, so the mark would otherwise wait
+  /// forever. The re-check is due `ENTERING_RECHECK_DELAY` after the last
+  /// mark, is taken once, and is dropped with the last mark.
+  #[test]
+  fn entering_mark_schedules_a_foreground_recheck() {
+    let mut state = StageManager::new();
+    let id = Uuid::new_v4();
+    assert!(state.next_entering_recheck().is_none());
+
+    state.note_entering(id);
+
+    let deadline = state.next_entering_recheck().unwrap();
+    let just_before =
+      deadline.checked_sub(Duration::from_millis(1)).unwrap();
+    assert!(!state.take_entering_recheck(just_before));
+    assert!(state.take_entering_recheck(deadline));
+    assert!(state.next_entering_recheck().is_none());
+    assert!(
+      state.entering.contains(&id),
+      "the mark itself stays until it is consumed"
+    );
+
+    // Dropping the last mark drops the pending re-check with it.
+    state.note_entering(id);
+    assert!(state.next_entering_recheck().is_some());
+    assert!(state.take_entering(id));
+    state.drop_entering_recheck();
+    assert!(state.next_entering_recheck().is_none());
   }
 
   /// A window's entering mark is consumed by the first

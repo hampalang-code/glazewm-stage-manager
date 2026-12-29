@@ -291,11 +291,17 @@ A spring's duration is its 2 % settling time.
   pending, minimized and hidden windows are skipped, and the focus override
   is restarted like for a card click (`intent::windows_to_minimize_for`
   plans it). Focus stays on the entering window. An OS-initiated restore
-  (taskbar, Alt+Tab) activates the window before its `MinimizeEnded` event
-  arrives, so its accepted focus event has already run when
-  `intent::window_restored` marks it: a restored window that already is the
-  focused container switches the stage right there instead of waiting for a
-  later focus event. A mark is dropped by
+  (taskbar, Alt+Tab) activates the window without a foreground event necessarily
+  reaching the WM (a taskbar restore was observed to deliver only its
+  `MinimizeEnded` event, and at that moment the activation may not even have
+  happened yet). `intent::window_restored` therefore switches the stage right
+  away when the restored window already is the focused container or holds the
+  OS foreground (taking the WM focus in the latter case,
+  `focus_restored_window`), and otherwise stores the mark together with a
+  re-check deadline (`ENTERING_RECHECK_DELAY`, 150 ms). The WM loop runs
+  `intent::recheck_entering_windows` at that deadline: every marked window that
+  then is the focused container or the OS foreground takes the focus and
+  switches the stage, exactly like a focus event would have. A mark is dropped by
   `StageManager::sync` once its window is not a visible tiling or fullscreen
   window of a displayed workspace anymore (minimized, hidden, unmanaged, on
   another workspace, or the stage manager disabled), so a stale mark can
@@ -388,7 +394,7 @@ using `move --workspace …`.
 | --- | --- | --- |
 | `wm-common::parsed_config` | `StageManagerConfig`, `StripSide`, validation | none |
 | `wm::stage_manager::{snapshot, groups, layout, spring, intent, presenter, flight}` | Pure rules and geometry described above: snapshots and groups, intent planning (`commands_for`), the entering predicate and the automatic switch plan (`is_entering`, `windows_to_minimize_for`), flight motion (`flight::pose`, `FLIGHT_DURATION`), drag/hover state machine | none (the presenter holds only its own animation and drag state) |
-| `wm::stage_manager::StageManager` (on `WmState`) | Facade used by the WM thread: records minimizes (`record_minimized`) and the windows a stage switch minimizes (`note_switch_minimized`), keeps the entering marks (`note_entering`, consumed by `take_entering`, dropped by `sync`), detaches minimized applications from their groups (`window_minimized`), keeps the app groups (`group` / `ungroup`, pruned and recordings expired on `sync`), reports flights (`fly_to_card`, forwarded after the next snapshot; `fly_from_card`, forwarded at once), defers native restores (`defer_restore`, `is_in_flight`, `next_landing`, `take_due_landings`), applies config, builds snapshots, applies reservations, hands out the intent receiver | Minimize order, app groups, switch-minimize recordings, entering marks, in-flight restores, unsent flights, intent channel, runtime handle |
+| `wm::stage_manager::StageManager` (on `WmState`) | Facade used by the WM thread: records minimizes (`record_minimized`) and the windows a stage switch minimizes (`note_switch_minimized`), keeps the entering marks (`note_entering` with the foreground re-check deadline `next_entering_recheck` / `take_entering_recheck`, consumed by `take_entering`, dropped by `sync`), detaches minimized applications from their groups (`window_minimized`), keeps the app groups (`group` / `ungroup`, pruned and recordings expired on `sync`), reports flights (`fly_to_card`, forwarded after the next snapshot; `fly_from_card`, forwarded at once), defers native restores (`defer_restore`, `is_in_flight`, `next_landing`, `take_due_landings`), applies config, builds snapshots, applies reservations, hands out the intent receiver | Minimize order, app groups, switch-minimize recordings, entering marks, in-flight restores, unsent flights, intent channel, runtime handle |
 | `wm::stage_manager::flight` (WM thread part) | `land_due` / `land_all`: restore, focus and redraw the windows whose deferred restore landed | none |
 | `wm::stage_manager::runtime` (Windows only) | `StageRuntime` on the WM thread owns one strip thread per monitor and forwards flights (`StripCommand::Flight`); each thread owns its overlay window, canvas, presenter, captures and stills, draws the active flights above everything, enlarges the overlay window to the working area while a card is dragged or a window flies, polls the cursor while a card is dragged, and shows the card context menu | Threads; on each strip thread everything bound to it, including the active flights |
 | `wm-platform::stage_strip` (Windows only) | `StripWindow` (overlay window and message pump, hidden menu owner window), `StripWaker`, `StripComInit`, `StripInput`, `window_icon`, `cursor_position`, `is_left_button_down`, `wait_for_vsync` | Win32 windows on their thread |
@@ -435,6 +441,10 @@ window restored
        native restore to the layout rect, focus, redraw → platform_sync
 entering window focused
   → handle_window_focused: take_entering → switch_stage_to_entering
+entering window marked, no focus event (taskbar restore without one)
+  → tokio::select! arm at next_entering_recheck (150 ms after the mark)
+  → intent::recheck_entering_windows: window is the OS foreground →
+       take_entering, focus_restored_window, switch_stage_to_entering
        note_switch_minimized, SetMinimized the other applications' windows
   → platform_sync
 ```
@@ -449,7 +459,10 @@ entering window focused
   still natively minimized) additionally defers the native restore until the flight
   lands, and the WM event loop lands it (`flight::land_due`) when the earliest
   landing time elapses. An entering window's accepted focus event switches the stage
-  to it. `StageManager::sync` runs
+  to it; when the OS activated it without a foreground event, the loop's second
+  timer arm (`next_entering_recheck`, 150 ms after the mark) runs
+  `intent::recheck_entering_windows`, which switches for a marked window that is
+  the OS foreground. `StageManager::sync` runs
   inside `platform_sync`, which only runs while `PendingSync` has changes. Events that
   change the snapshot without a redraw or focus change therefore request one explicitly
   (`PendingSync::queue_stage_sync`): a window leaving the tree (`unmanage_window`, e.g. a

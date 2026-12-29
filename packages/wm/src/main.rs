@@ -38,7 +38,7 @@ use crate::{
   ipc_server::IpcServer,
   stage_manager::{
     flight,
-    intent::{apply_intent, StageIntent},
+    intent::{apply_intent, recheck_entering_windows, StageIntent},
   },
   sys_tray::SystemTray,
   user_config::UserConfig,
@@ -217,6 +217,11 @@ async fn start_wm(
     // land on this thread when their flight is over.
     let landing_at = wm.state.stage_manager.next_landing();
 
+    // Entering windows are re-checked against the OS foreground shortly
+    // after they were marked (a taskbar restore may activate a window
+    // without a foreground event).
+    let recheck_at = wm.state.stage_manager.next_entering_recheck();
+
     let res = tokio::select! {
       _ = signal::ctrl_c() => {
         tracing::info!("Received SIGINT signal.");
@@ -319,8 +324,19 @@ async fn start_wm(
 
         apply_intent(&intent, &mut wm, &mut config)
       },
-      () = wait_for_landing(landing_at) => {
+      () = wait_until(landing_at) => {
         flight::land_due(&mut wm.state, &config)
+      },
+      () = wait_until(recheck_at) => {
+        if wm
+          .state
+          .stage_manager
+          .take_entering_recheck(Instant::now())
+        {
+          recheck_entering_windows(&mut wm.state, &config);
+        }
+
+        Ok(())
       },
     };
 
@@ -336,15 +352,15 @@ async fn start_wm(
   Ok(())
 }
 
-/// Waits until the earliest deferred native restore lands, or forever
-/// while none is in flight.
+/// Waits until the given deadline (the earliest deferred native restore,
+/// or the next entering re-check), or forever while there is none.
 ///
 /// The deadline is recomputed before every `tokio::select!` iteration, so
 /// a restore deferred while another arm runs is waited for from the next
 /// iteration on; `sleep_until` takes the absolute deadline, so recreating
 /// the future never delays a landing.
-async fn wait_for_landing(landing_at: Option<Instant>) {
-  match landing_at {
+async fn wait_until(deadline: Option<Instant>) {
+  match deadline {
     Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
     None => std::future::pending().await,
   }

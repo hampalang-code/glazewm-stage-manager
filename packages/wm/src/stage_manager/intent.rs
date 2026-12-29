@@ -5,11 +5,12 @@ use tracing::warn;
 use uuid::Uuid;
 use wm_common::{
   DisplayState, InvokeCommand, InvokeFocusCommand, StageManagerConfig,
-  WindowState,
+  WindowState, WmEvent,
 };
 
 use crate::{
   commands::{
+    container::set_focused_descendant,
     general::{platform_sync, window_frame_rect},
     window::update_window_state,
   },
@@ -342,10 +343,13 @@ pub fn switch_stage_to_entering(
 /// Records a window that was restored from `Minimized` on the WM thread.
 ///
 /// - The window enters the stage when it qualifies ([`is_entering`]). An
-///   OS-initiated restore (taskbar, Alt+Tab) activates the window before
-///   its `MinimizeEnded` event arrives, so its accepted focus event has
-///   already run by now: when the window already is the focused container
-///   the stage switches here, otherwise its next focus event switches it.
+///   OS-initiated restore (taskbar, Alt+Tab) activates the window in the
+///   OS before its `MinimizeEnded` event arrives, and the foreground event
+///   does not always reach the WM (a taskbar restore was observed to
+///   deliver only `MinimizeEnded`): when the window already is the focused
+///   container or holds the OS foreground it takes the focus (if needed)
+///   and the stage switches here, otherwise its next focus event switches
+///   it.
 /// - On a displayed workspace its picture flies out of its card
 ///   ([`StageManager::fly_from_card`]). A WM-initiated restore (the window
 ///   is still natively minimized) additionally defers the native restore
@@ -357,12 +361,41 @@ pub fn window_restored(
   state: &mut WmState,
   config: &UserConfig,
 ) {
+  #[cfg(target_os = "windows")]
+  let foreground = state.dispatcher.focused_window().ok();
+  #[cfg(not(target_os = "windows"))]
+  let foreground: Option<wm_platform::NativeWindow> = None;
+
+  window_restored_with_foreground(
+    window,
+    state,
+    config,
+    foreground.as_ref(),
+  );
+}
+
+/// [`window_restored`] with the OS foreground window passed in, so the
+/// decision can be tested without a real desktop.
+pub(crate) fn window_restored_with_foreground(
+  window: &WindowContainer,
+  state: &mut WmState,
+  config: &UserConfig,
+  foreground: Option<&wm_platform::NativeWindow>,
+) {
   if is_entering(state, window, &config.value.stage_manager) {
     let is_focused = state
       .focused_container()
       .is_some_and(|focused| focused.id() == window.id());
+    // `native()` lends a `Ref`; compare through a borrowed temporary so
+    // nothing below holds it.
+    let is_foreground =
+      foreground.is_some_and(|foreground| *foreground == *window.native());
 
-    if is_focused {
+    if is_focused || is_foreground {
+      if !is_focused {
+        focus_restored_window(window, state);
+      }
+
       if let Err(err) = switch_stage_to_entering(state, window, config) {
         warn!("Could not switch the stage to {window}: {err}");
       }
@@ -404,6 +437,88 @@ pub fn window_restored(
   state
     .stage_manager
     .fly_from_card(&device_name, window.id(), to_rect);
+}
+
+/// Re-checks the entering windows against the OS foreground, run by the
+/// WM loop `ENTERING_RECHECK_DELAY` after a mark was stored.
+///
+/// The OS can activate a restored window (a taskbar click) without a
+/// foreground event reaching the WM — observed on the real desktop: the
+/// foreground moved, only `MinimizeEnded` was delivered — and at the time
+/// of that event the activation may not have happened yet. Every marked
+/// window that now is the focused container or the OS foreground takes
+/// the focus (if needed) and switches the stage; the other marks keep
+/// waiting for their focus event.
+pub fn recheck_entering_windows(state: &mut WmState, config: &UserConfig) {
+  #[cfg(target_os = "windows")]
+  let foreground = state.dispatcher.focused_window().ok();
+  #[cfg(not(target_os = "windows"))]
+  let foreground: Option<wm_platform::NativeWindow> = None;
+
+  recheck_entering_windows_with_foreground(
+    state,
+    config,
+    foreground.as_ref(),
+  );
+}
+
+/// [`recheck_entering_windows`] with the OS foreground window passed in,
+/// so the decision can be tested without a real desktop.
+pub(crate) fn recheck_entering_windows_with_foreground(
+  state: &mut WmState,
+  config: &UserConfig,
+  foreground: Option<&wm_platform::NativeWindow>,
+) {
+  for window_id in
+    state.stage_manager.entering_windows().collect::<Vec<_>>()
+  {
+    let Some(window) = state
+      .container_by_id(window_id)
+      .and_then(|container| container.as_window_container().ok())
+    else {
+      continue;
+    };
+
+    let is_focused = state
+      .focused_container()
+      .is_some_and(|focused| focused.id() == window_id);
+    let is_foreground =
+      foreground.is_some_and(|foreground| *foreground == *window.native());
+
+    if !(is_focused || is_foreground) {
+      continue;
+    }
+
+    state.stage_manager.take_entering(window_id);
+
+    if !is_focused {
+      focus_restored_window(&window, state);
+    }
+
+    if let Err(err) = switch_stage_to_entering(state, &window, config) {
+      warn!("Could not switch the stage to {window}: {err}");
+    }
+  }
+
+  state.stage_manager.drop_entering_recheck();
+}
+
+/// Makes a restored window the WM's focused container after the OS
+/// activated it without a foreground event reaching the WM: mirrors the
+/// manual-focus path of `handle_window_focused` (focus state and sync,
+/// focus effects, workspace z-order, `FocusChanged` event).
+fn focus_restored_window(window: &WindowContainer, state: &mut WmState) {
+  set_focused_descendant(&window.clone().into(), None);
+  state.is_focus_synced = true;
+  state.pending_sync.queue_focused_effect_update();
+
+  if let Some(workspace) = window.workspace() {
+    state.pending_sync.queue_workspace_to_reorder(workspace);
+  }
+
+  if let Ok(focused_container) = window.to_dto() {
+    state.emit_event(WmEvent::FocusChanged { focused_container });
+  }
 }
 
 /// Runs a strip intent on the WM thread.
@@ -511,7 +626,7 @@ mod tests {
     DisplayState, InvokeCommand, InvokeFocusCommand, StageManagerConfig,
     WindowState,
   };
-  use wm_platform::Dispatcher;
+  use wm_platform::{Dispatcher, NativeWindow, NativeWindowWindowsExt};
 
   use crate::{
     commands::container::{attach_container, set_focused_descendant},
@@ -519,7 +634,8 @@ mod tests {
       Monitor, NonTilingWindow, RootContainer, TilingWindow, Workspace,
     },
     stage_manager::intent::{
-      commands_for, is_entering, stage_group_keys, window_restored,
+      commands_for, is_entering, recheck_entering_windows_with_foreground,
+      stage_group_keys, window_restored, window_restored_with_foreground,
       windows_to_minimize_for, StageIntent,
     },
     traits::{CommonGetters, WindowGetters},
@@ -1230,6 +1346,7 @@ mod tests {
     let alpha = TilingWindow::mock()
       .title("alpha".to_string())
       .process_name("alpha".to_string())
+      .native(NativeWindow::from_handle(42))
       .call();
     let beta = TilingWindow::mock()
       .title("beta".to_string())
@@ -1302,5 +1419,96 @@ mod tests {
       "no switch before the restored window is focused"
     );
     assert!(state.stage_manager.take_entering(alpha.id()));
+  }
+
+  /// A taskbar restore activates the window in the OS, but no foreground
+  /// event reaches the WM (observed on the real desktop: only
+  /// `MinimizeEnded` arrived, the WM's focus container stayed on the other
+  /// window). When the restored window holds the OS foreground it takes
+  /// the WM focus and switches the stage right there.
+  #[test]
+  fn restored_window_holding_the_os_foreground_takes_focus_and_switches() {
+    let (mut state, alpha, beta, _gamma, config) = restored_tree();
+    set_focused_descendant(&beta.clone().into(), None);
+    let foreground = NativeWindow::from_handle(42);
+
+    window_restored_with_foreground(
+      &alpha.clone().into(),
+      &mut state,
+      &config,
+      Some(&foreground),
+    );
+
+    assert_eq!(
+      state.focused_container().unwrap().id(),
+      alpha.id(),
+      "the restored window takes the WM focus"
+    );
+    assert!(
+      state.unmanaged_or_minimized_timestamp.is_some(),
+      "the stage switch ran and restarted the focus override"
+    );
+    assert!(!state.stage_manager.take_entering(alpha.id()));
+  }
+
+  /// When the restored window is neither the focused container nor the OS
+  /// foreground window, nothing happens until its focus event; the
+  /// entering mark waits for it.
+  #[test]
+  fn restored_window_that_is_neither_focused_nor_foreground_waits() {
+    let (mut state, alpha, beta, _gamma, config) = restored_tree();
+    set_focused_descendant(&beta.clone().into(), None);
+    let other = NativeWindow::from_handle(43);
+
+    window_restored_with_foreground(
+      &alpha.clone().into(),
+      &mut state,
+      &config,
+      Some(&other),
+    );
+
+    assert_eq!(state.focused_container().unwrap().id(), beta.id());
+    assert!(state.unmanaged_or_minimized_timestamp.is_none());
+    assert!(state.stage_manager.take_entering(alpha.id()));
+  }
+
+  /// The re-check finds a marked window that became the OS foreground
+  /// after its restore (a taskbar activation without a foreground event):
+  /// it takes the WM focus and the stage switches; a marked window that is
+  /// not the foreground keeps its mark and the focus stays put.
+  #[test]
+  fn foreground_recheck_switches_marked_windows_that_became_foreground() {
+    let (mut state, alpha, beta, _gamma, config) = restored_tree();
+    set_focused_descendant(&beta.clone().into(), None);
+    let other = NativeWindow::from_handle(43);
+
+    // At restore time the OS had not activated alpha yet: only the mark.
+    window_restored_with_foreground(
+      &alpha.clone().into(),
+      &mut state,
+      &config,
+      Some(&other),
+    );
+    assert!(state.unmanaged_or_minimized_timestamp.is_none());
+
+    // Not foreground yet: the re-check leaves everything alone.
+    recheck_entering_windows_with_foreground(
+      &mut state,
+      &config,
+      Some(&other),
+    );
+    assert_eq!(state.focused_container().unwrap().id(), beta.id());
+    assert!(state.unmanaged_or_minimized_timestamp.is_none());
+
+    // Foreground now: the re-check focuses alpha and switches the stage.
+    let foreground = NativeWindow::from_handle(42);
+    recheck_entering_windows_with_foreground(
+      &mut state,
+      &config,
+      Some(&foreground),
+    );
+    assert_eq!(state.focused_container().unwrap().id(), alpha.id());
+    assert!(state.unmanaged_or_minimized_timestamp.is_some());
+    assert!(!state.stage_manager.take_entering(alpha.id()));
   }
 }
