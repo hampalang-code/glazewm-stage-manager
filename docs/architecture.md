@@ -488,7 +488,11 @@ entering window focused
   (`GetAsyncKeyState`) every iteration and feeds the cursor to the presenter, so a drag
   can start from a polled position too — Windows coalesces a quick movement out of the
   235 px window into one move that is never delivered; a release ends the press or drag
-  and emits the intent.
+  and emits the intent. The polled cursor is in screen coordinates and is converted by
+  the strip rect's origin (`strip_local_cursor`), not by the overlay window's input
+  offset: that offset is zero for a left-docked strip even on a monitor above or left of
+  the primary one, and with it every press on such a monitor looked like a drag far
+  outside the strip, so clicks on its cards never switched the stage.
 - **Overlay window during a drag or a flight.** While the presenter reports a drag,
   or while at least one flight is active (`StripState::sync_window_rect`), the strip
   thread resizes the overlay window and its canvas to the monitor's whole working area

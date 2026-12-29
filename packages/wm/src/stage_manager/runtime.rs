@@ -1177,13 +1177,16 @@ impl StripState {
       return;
     }
 
-    let (offset_x, offset_y) = self.strip_offset();
+    // The polled cursor is in screen coordinates; the presenter works in
+    // strip-local ones (origin at the strip rect's top-left), which on a
+    // monitor that does not start at (0, 0) differ from the overlay
+    // window's input offset.
+    let strip = window_rect(&self.config, &self.strip);
 
     match cursor_position() {
       Ok(cursor) => {
-        self
-          .presenter
-          .on_cursor_move(cursor.x - offset_x, cursor.y - offset_y);
+        let (x, y) = strip_local_cursor(&cursor, &strip);
+        self.presenter.on_cursor_move(x, y);
       }
       Err(err) => debug!(
         "Stage strip for monitor {}: cursor position unavailable: {err}",
@@ -1829,6 +1832,15 @@ fn rebuild_after_device_loss(
   })
 }
 
+/// Converts a screen position (e.g. the polled cursor) to the strip's
+/// local coordinates, whose origin is the strip rect's top-left. The
+/// overlay window's input offset (`StripState::strip_offset`) must not be
+/// used for this: it is zero for a left-docked strip even when the monitor
+/// lies above or left of the primary one.
+fn strip_local_cursor(cursor: &Point, strip: &Rect) -> (i32, i32) {
+  (cursor.x - strip.x(), cursor.y - strip.y())
+}
+
 /// Screen rect of the strip (the reserved strip at the screen edge).
 ///
 /// The overlay window covers this rect, except while a card is dragged:
@@ -2269,6 +2281,7 @@ mod tests {
     Dispatcher, NativeWindow, NativeWindowWindowsExt, Point, Rect,
   };
 
+  use super::strip_local_cursor;
   use crate::{
     commands::container::attach_container,
     models::{
@@ -2290,6 +2303,29 @@ mod tests {
     user_config::UserConfig,
     wm_state::WmState,
   };
+
+  /// The polled cursor is in screen coordinates and has to be converted
+  /// by the strip rect's origin. On a monitor that does not start at
+  /// (0, 0) — e.g. the secondary monitor above the primary, at y = -1080 —
+  /// the overlay window's input offset is (0, 0); using it made every
+  /// press look like a drag far outside the strip, so clicks on that
+  /// monitor's cards never switched the stage.
+  #[test]
+  fn polled_cursor_is_converted_by_the_strip_origin() {
+    let secondary = Rect::from_xy(0, -1080, 235, 1080);
+    assert_eq!(
+      strip_local_cursor(&Point { x: 112, y: -611 }, &secondary),
+      (112, 469),
+      "a click on the first card of a two-card strip (slot y 392..546) \
+       must land on that card, not 1080 px above the strip"
+    );
+
+    let primary = Rect::from_xy(0, 0, 235, 1038);
+    assert_eq!(
+      strip_local_cursor(&Point { x: 112, y: 116 }, &primary),
+      (112, 116)
+    );
+  }
 
   /// Windows `CREATE_NO_WINDOW` process creation flag, so helper
   /// processes never pop up a console window.
