@@ -217,7 +217,10 @@ card layer, excluded from the tiling layout, in the minimize order, a
   it (`handle_window_shown`) takes the mark, uncloaks, and converts the
   window to its previous state (`live_card::restore_activated`); the
   entering rule then applies through the state change as for any restored
-  window, and the flight plays over the visible window.
+  window, and the flight plays over the visible window. The conversion
+  replaces the minimized container, so `handle_window_focused` looks the
+  window and the focused container up again by the native handle afterwards
+  (the stale container is detached and has no workspace).
 - *Guards.* A live card is never minimized, repositioned, brought to front
   or focused by the WM: `windows_to_update` and
   `windows_to_bring_to_front` skip it, `reposition_window` keeps a

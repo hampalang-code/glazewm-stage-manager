@@ -332,11 +332,12 @@ mod tests {
 
   use tokio::sync::mpsc;
   use wm_common::WindowState;
-  use wm_platform::Dispatcher;
+  use wm_platform::{Dispatcher, NativeWindow, NativeWindowWindowsExt};
 
   use super::{
     card_frame_due, live_cards_to_minimize, plan_minimize,
-    windows_to_revive, MinimizePlan, LIVE_CARD_FRAME_INTERVAL,
+    restore_activated, windows_to_revive, MinimizePlan,
+    LIVE_CARD_FRAME_INTERVAL,
   };
   use crate::{
     commands::container::attach_container,
@@ -345,6 +346,7 @@ mod tests {
     },
     stage_manager::live_card::minimize_live_cards,
     traits::{CommonGetters, WindowGetters},
+    user_config::UserConfig,
     wm_state::WmState,
   };
 
@@ -367,6 +369,7 @@ mod tests {
     let c = NonTilingWindow::mock()
       .title("c".to_string())
       .state(WindowState::Minimized)
+      .native(NativeWindow::from_handle(7))
       .call();
     let d = TilingWindow::mock().title("d".to_string()).call();
     d.set_state(WindowState::Minimized);
@@ -529,5 +532,57 @@ mod tests {
       WindowState::Minimized,
       "the WM state of a converted card is untouched"
     );
+  }
+
+  /// Activating a live card restores it and replaces its container: the
+  /// focus handler must look the window up again by its native handle,
+  /// because the old minimized container is detached and has no workspace
+  /// (using it made the handler fail with "No workspace" and opened the
+  /// blocking error dialog).
+  #[test]
+  fn restore_activated_replaces_the_container_with_a_window_in_the_workspace(
+  ) {
+    let mut tree = tree();
+    let c_id = tree.c.id();
+    tree.state.stage_manager.enable_live_cards(true);
+    tree.state.stage_manager.mark_live_card(c_id);
+
+    let config_path = std::env::temp_dir().join(format!(
+      "glazewm-live-card-test-{}.yaml",
+      uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&config_path, "stage_manager:\n  enabled: true\n")
+      .unwrap();
+    let config = UserConfig::new(Some(config_path.clone())).unwrap();
+    let _ = std::fs::remove_file(&config_path);
+
+    restore_activated(&tree.c.clone().into(), &mut tree.state, &config)
+      .unwrap();
+
+    assert!(!tree.state.stage_manager.is_live_card(c_id));
+    let restored = tree
+      .state
+      .container_by_id(c_id)
+      .unwrap()
+      .as_window_container()
+      .unwrap();
+    assert_eq!(restored.state(), WindowState::Tiling);
+    assert!(
+      restored.workspace().is_some(),
+      "the restored container still has its workspace"
+    );
+    assert!(
+      tree.c.workspace().is_none(),
+      "the replaced container is detached; handlers must not use it"
+    );
+
+    // The refreshed lookup the focus handler now performs yields the
+    // restored window.
+    let refreshed = tree
+      .state
+      .window_from_native(&tree.c.native())
+      .expect("window found by native handle");
+    assert_eq!(refreshed.id(), c_id);
+    assert_eq!(refreshed.state(), WindowState::Tiling);
   }
 }

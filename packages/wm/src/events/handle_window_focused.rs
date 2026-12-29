@@ -20,8 +20,8 @@ pub fn handle_window_focused(
   state: &mut WmState,
   config: &mut UserConfig,
 ) -> anyhow::Result<()> {
-  let found_window = state.window_from_native(native_window);
-  let focused_container =
+  let mut found_window = state.window_from_native(native_window);
+  let mut focused_container =
     state.focused_container().context("No focused container.")?;
 
   // WinEvents are delivered asynchronously, and the WM thread can be busy
@@ -53,6 +53,14 @@ pub fn handle_window_focused(
   if let Some(window) = &found_window {
     if state.stage_manager.is_live_card(window.id()) {
       live_card::restore_activated(window, state, config)?;
+
+      // The restore replaced the minimized container (the window's WM
+      // state changed) and may have moved the WM focus to the window:
+      // look both up again, the stale container is detached and has no
+      // workspace anymore.
+      found_window = state.window_from_native(native_window);
+      focused_container =
+        state.focused_container().context("No focused container.")?;
     }
   }
 
