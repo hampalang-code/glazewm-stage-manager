@@ -10,6 +10,29 @@ function ExitOnError() {
   }
 }
 
+function Test-SigningAvailable() {
+  if (!(Get-Command "azuresigntool" -ErrorAction SilentlyContinue)) {
+    Return $false
+  }
+
+  $secrets = @(
+    "AZ_VAULT_URL",
+    "AZ_CERT_NAME",
+    "AZ_CLIENT_ID",
+    "AZ_CLIENT_SECRET",
+    "AZ_TENANT_ID",
+    "RFC3161_TIMESTAMP_URL"
+  )
+
+  foreach ($secret in $secrets) {
+    if (!(Test-Path "env:$secret")) {
+      Return $false
+    }
+  }
+
+  Return $true
+}
+
 function SignFiles() {
   param(
     [Parameter(Mandatory)]
@@ -77,6 +100,21 @@ function BuildExes() {
   # Set the version number as an environment variable for `cargo build`.
   $env:VERSION_NUMBER = $VersionNumber
 
+  # UIAccess is only honoured for a signed binary installed in a secure
+  # location. An unsigned build that requests it is refused before it even
+  # starts where the UAC policy "only elevate signed and validated
+  # executables" is enabled ("A referral was returned from the server"),
+  # so the feature is requested only when the package is going to be
+  # signed.
+  $featureArgs = @()
+  if (Test-SigningAvailable) {
+    $featureArgs = @("--features", "ui_access")
+    Write-Output "Signing is available: building with UIAccess."
+  }
+  else {
+    Write-Output "Signing is not available: building without UIAccess."
+  }
+
   foreach ($target in $rustTargets) {
     $outDir = if ($target -eq "x86_64-pc-windows-msvc") { "out/x64" } else { "out/arm64" }
     $sourceDir = "target/$target/release"
@@ -84,11 +122,13 @@ function BuildExes() {
     $requiredExes = @("glazewm.exe", "glazewm-cli.exe", "glazewm-watcher.exe")
     $sourcePaths = $requiredExes | ForEach-Object { "$sourceDir/$_" }
 
-    # Build for the target if the executables do not exist.
+    # Build for the target if the executables do not exist. The whole
+    # workspace is built because `glazewm-watcher.exe` is not a default
+    # member.
     if (($sourcePaths | Where-Object { !(Test-Path $_) }).Count -gt 0) {
       Write-Output "Build artifact not found for target '$target'. Building now..."
 
-      cargo build --locked --release --target $target --features ui_access
+      cargo build --locked --release --target $target --workspace @featureArgs
       ExitOnError
 
       Write-Output "Build completed successfully for target '$target'."
