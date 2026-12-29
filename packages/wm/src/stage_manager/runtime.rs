@@ -2002,14 +2002,6 @@ impl FramePainter<'_> {
             )?;
           }
         }
-        DrawOp::Label {
-          text,
-          rect,
-          opacity,
-          align_right,
-        } => {
-          self.draw_label(canvas, text, rect, *opacity, *align_right)?;
-        }
         DrawOp::CloseButton { rect, opacity } => {
           draw_close_button(canvas, self.canvas_rect(rect), *opacity)?;
         }
@@ -2134,31 +2126,6 @@ impl FramePainter<'_> {
     }
 
     Ok(())
-  }
-
-  /// Draws a card label.
-  fn draw_label(
-    &self,
-    canvas: &mut Canvas<'_>,
-    text: &str,
-    rect: &Rect,
-    opacity: f32,
-    align_right: bool,
-  ) -> Result<(), Error> {
-    let font_size = visuals::LABEL_FONT_SIZE * self.unit;
-    let alignment = if align_right {
-      CanvasTextAlign::Right
-    } else {
-      CanvasTextAlign::Left
-    };
-
-    canvas.draw_text(
-      text,
-      &text_rect(self.canvas_rect(rect), font_size),
-      font_size,
-      white(opacity),
-      alignment,
-    )
   }
 }
 
@@ -3221,7 +3188,7 @@ Set-Content -Path "$dir\flight_done" -Value "done"
   /// Fraction of pixels of a color in the center of a card's slot rect
   /// (the card is tilted, so only its center is sampled). The slot rect
   /// is physically scaled already; its width is the card width and its
-  /// height includes the label zone below the card.
+  /// height includes the hit margin below the card.
   fn color_fraction(shot: &RgbImage, card: &Rect, color: Color) -> f64 {
     let card_width = card.width();
     let card_height = card_width * 112 / 176;

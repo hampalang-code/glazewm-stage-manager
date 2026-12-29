@@ -30,7 +30,8 @@ pub struct CardPlacement {
   /// Index of the card into `MonitorStrip.cards`.
   pub index: usize,
 
-  /// Rest bounding box of the card stack, including its label zone.
+  /// Rest bounding box of the card stack: its hit rect, the slot box plus
+  /// the [`visuals::HIT_MARGIN`] below it.
   pub rect: Rect,
 
   /// Whether the card is visible in the strip.
@@ -122,12 +123,12 @@ impl StripLayout {
   /// Slot model: each slot box holds the three-layer stack, i.e. the card
   /// height plus two stack steps ([`visuals::CARD_HEIGHT`] * (1 + 2 *
   /// [`visuals::STACK_STEP_RATIO`])), and each box is followed by a gap of
-  /// [`visuals::CARD_PITCH`]. The label of a card is drawn inside the
-  /// first [`visuals::LABEL_HEIGHT`] pixels of that gap, directly below
-  /// its stack (the presenter is a child module of `stage_manager` and can
-  /// use `visuals` directly), leaving `CARD_PITCH - LABEL_HEIGHT` px
-  /// clear between boxes. A card's rest/hit rect includes its label zone,
-  /// so clicking a label selects the card.
+  /// [`visuals::CARD_PITCH`]. The first [`visuals::HIT_MARGIN`] pixels of
+  /// that gap, directly below the stack, are blank but still belong to the
+  /// card above: a card's rest/hit rect is its slot box plus that margin,
+  /// leaving `CARD_PITCH - HIT_MARGIN` px clear between the hit rects of
+  /// adjacent cards. Clicking the blank margin therefore selects the card
+  /// above it.
   ///
   /// Every length is scaled by the design unit (see
   /// [`super::design_unit`]), so the layout scales proportionally with
@@ -140,7 +141,7 @@ impl StripLayout {
   /// the default `max_cards` of 6. The visible page is vertically
   /// centered: content height = 6 * 130 + 5 * 36 = 960 px, so the first
   /// slot starts at y = (1050 - 960) / 2 = 45 px; slot y positions are
-  /// 45, 211, 377, 543, 709, 875. Each slot rect spans from its slot y to
+  /// 45, 211, 377, 543, 709, 875. Each hit rect spans from its slot y to
   /// y + 130 + 24 = 154 px, and is 176 px wide.
   // LINT: Card counts, slot indices, and pixel values are small; the
   // casts here are bounded and safe.
@@ -159,7 +160,7 @@ impl StripLayout {
   ) -> Self {
     let unit = design_unit(config, scale_factor);
     let slot_box = slot_box(unit);
-    let label_zone = scaled(visuals::LABEL_HEIGHT, unit);
+    let hit_margin = scaled(visuals::HIT_MARGIN, unit);
     let pitch = scaled(visuals::CARD_PITCH, unit);
     let margin = scaled(visuals::EDGE_MARGIN, unit);
 
@@ -197,13 +198,13 @@ impl StripLayout {
 
         CardPlacement {
           index,
-          // The rest/hit rect spans the slot box plus the label zone
-          // below it, so clicking a label selects the card.
+          // The rest/hit rect spans the slot box plus the blank hit margin
+          // below it, so clicking just below the stack selects the card.
           rect: Rect::from_xy(
             margin,
             y,
             card_width,
-            slot_box + label_zone,
+            slot_box + hit_margin,
           ),
           visible: slot < visible,
           edge_fade: edge_fade(slot, visible, card_count),
@@ -352,9 +353,9 @@ mod tests {
       .collect();
     assert_eq!(ys, vec![45, 211, 377, 543, 709, 875]);
 
-    // Every slot box fits the three-layer stack (130 px) plus the label
-    // zone (24 px): edge margin 24 px, card width 176 px, box height
-    // 130 px + 24 px = 154 px.
+    // A hit rect spans the three-layer stack's slot box (130 px) plus the
+    // hit margin below it (24 px): edge margin 24 px, card width 176 px,
+    // height 130 px + 24 px = 154 px.
     let first = &layout.cards[0].rect;
     assert_eq!(first, &Rect::from_xy(24, 45, 176, 130 + 24));
   }
@@ -395,10 +396,10 @@ mod tests {
   }
 
   /// Worked example (defaults, scale factor 1.0, 1050 px strip, 7
-  /// cards): card rects span x 24..200; slot 0 spans y 45..199, slot 3
+  /// cards): card hit rects span x 24..200; slot 0 spans y 45..199, slot 3
   /// spans y 543..697, slot 4 starts at y 709. Between slots 3 and 4
-  /// there is a 12 px clear zone (the pitch's 36 px minus the 24 px
-  /// label zone).
+  /// there is a 12 px clear zone (the pitch's 36 px minus the 24 px hit
+  /// margin).
   #[test]
   fn card_at_returns_card_under_point() {
     let layout =

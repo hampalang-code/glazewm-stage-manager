@@ -47,7 +47,6 @@ fn translate_ops(ops: &mut [DrawOp], dx: i32, dy: i32) {
     match op {
       DrawOp::Card { rect, .. }
       | DrawOp::AppIcon { rect, .. }
-      | DrawOp::Label { rect, .. }
       | DrawOp::CloseButton { rect, .. } => translate(rect),
       // The stage outline is never part of a card's ops.
       DrawOp::StageHighlight { .. } => {}
@@ -144,8 +143,8 @@ struct CardState {
   /// the strip.
   edge_fade: f32,
 
-  /// Rest bounding box of the card in the strip, including its label
-  /// zone. Its top edge is animated via `y`.
+  /// Rest bounding box of the card in the strip: its hit rect, the slot
+  /// box plus the hit margin below it. Its top edge is animated via `y`.
   slot_rect: Rect,
 
   /// Animated top edge of the card, in pixels.
@@ -319,21 +318,6 @@ pub enum DrawOp {
 
     /// Opacity (0..=1), following the card's appear/leave and edge fade.
     opacity: f32,
-  },
-
-  /// The label below a card, showing the front window's title.
-  Label {
-    /// Text of the label.
-    text: String,
-
-    /// Rectangle to draw the label in.
-    rect: Rect,
-
-    /// Opacity (0..=1).
-    opacity: f32,
-
-    /// Whether to right-align the text (strips docked to the right).
-    align_right: bool,
   },
 
   /// The close button of a hovered card.
@@ -1163,16 +1147,16 @@ impl Presenter {
   ///
   /// Emits the card's layers from the back layer to the front layer,
   /// then the app icon overlays (one per application, the first one on
-  /// top), the label, and (while hovered) the close button. Cards at a
-  /// clipped edge of the strip are blurred and dimmed, except the hovered
-  /// card; the app icons follow the opacity but are never blurred.
+  /// top), and (while hovered) the close button. Cards at a clipped edge
+  /// of the strip are blurred and dimmed, except the hovered card; the
+  /// app icons follow the opacity but are never blurred.
   ///
   /// A dragged card is drawn in the drag pose: upright and scaled by
   /// [`visuals::DRAG_SCALE`], without a close button.
   fn card_ops(&self, card: &CardState, pose: Pose) -> Vec<DrawOp> {
-    let Some(front_window) = card.data.windows.first() else {
+    if card.data.windows.is_empty() {
       return Vec::new();
-    };
+    }
 
     let is_hovered = pose == Pose::Rest
       && self.hovered.as_deref() == Some(card.data.app_keys.as_slice());
@@ -1242,13 +1226,6 @@ impl Presenter {
       });
     }
 
-    ops.push(DrawOp::Label {
-      text: front_window.title.clone(),
-      rect: self.mirrored(self.label_rect(card, icon_windows.len())),
-      opacity,
-      align_right: self.is_right_docked(),
-    });
-
     if is_hovered {
       ops.push(DrawOp::CloseButton {
         rect: self.mirrored(self.close_button_rect(card)),
@@ -1259,9 +1236,9 @@ impl Presenter {
     ops
   }
 
-  /// Height of the card's slot box (its slot rect minus the label zone).
+  /// Height of the card's slot box (its slot rect minus the hit margin).
   fn box_height(&self, card: &CardState) -> i32 {
-    card.slot_rect.height() - scaled(visuals::LABEL_HEIGHT, self.unit())
+    card.slot_rect.height() - scaled(visuals::HIT_MARGIN, self.unit())
   }
 
   /// Width and height of a card at rest, in physical pixels.
@@ -1271,41 +1248,6 @@ impl Presenter {
     let width = self.config.card_width as f32 * self.geometry.scale_factor;
 
     (width, width * visuals::CARD_ASPECT)
-  }
-
-  /// Rectangle of the card's label zone, below the slot box.
-  ///
-  /// The label is indented by the part of the app icons that overlaps the
-  /// label zone plus a small gap, so the text starts to the right of the
-  /// icons: the first icon overhangs the card's left edge by
-  /// `APP_ICON_LEFT_OVERHANG`, and each further icon of a group card
-  /// (`icon_count` in total) extends the row by the non-overlapping part
-  /// of its width.
-  // LINT: Pixel values are bounded; rounding happens once per rect.
-  #[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-  )]
-  fn label_rect(&self, card: &CardState, icon_count: usize) -> Rect {
-    let unit = self.unit();
-    let label_height = scaled(visuals::LABEL_HEIGHT, unit);
-    let icon_size = visuals::APP_ICON_SIZE * unit;
-    let indent = (1.0 - visuals::APP_ICON_LEFT_OVERHANG) * icon_size
-      + icon_count.saturating_sub(1) as f32
-        * (1.0 - visuals::APP_ICON_OVERLAP)
-        * icon_size
-      + visuals::APP_ICON_LABEL_GAP * unit;
-    let (card_width, _) = self.card_size();
-
-    let top = card.y.value + self.box_height(card) as f32;
-
-    rounded_rect(
-      card.slot_rect.x() as f32 + indent,
-      top,
-      card_width - indent,
-      label_height as f32,
-    )
   }
 
   /// Rectangle of the app icon `index` of a card in left-docked space.
@@ -1617,25 +1559,6 @@ mod tests {
         _ => None,
       })
       .unwrap_or_else(|| panic!("expected an app icon op"))
-  }
-
-  /// Finds the label op showing the given text.
-  fn label(frame: &Frame, text: &str) -> (Rect, f32, bool) {
-    frame
-      .ops
-      .iter()
-      .find_map(|op| match op {
-        DrawOp::Label {
-          text: label_text,
-          rect,
-          opacity,
-          align_right,
-        } if label_text == text => {
-          Some((rect.clone(), *opacity, *align_right))
-        }
-        _ => None,
-      })
-      .unwrap_or_else(|| panic!("expected a label op"))
   }
 
   /// The front layer rect of the card showing a window (the flight
@@ -1980,9 +1903,8 @@ mod tests {
   /// with slot ys 63, 395, 727. The front card is 352 x 224 and sits at
   /// the bottom of the slot box: (48, 99, 352 x 224).
   ///
-  /// The label is indented past the app icon and scales with the same
-  /// unit: (115, 323, 285 x 48). The close button is 40 x 40, inset 8 px
-  /// at (352, 107). The hovered app icon is (20, 273, 81 x 81).
+  /// The close button is 40 x 40, inset 8 px at (352, 107). The hovered
+  /// app icon is (20, 273, 81 x 81).
   #[test]
   fn card_width_scales_presenter_proportionally() {
     let (mut cards, ids) = cards_with_titles(4);
@@ -2004,7 +1926,7 @@ mod tests {
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
 
-    // Hover card 0 (slot rect 48, 63, 352 x 308).
+    // Hover card 0 (hit rect 48, 63, 352 x 308).
     presenter.on_cursor_move(224, 217);
     settle(&mut presenter);
     let frame = presenter.frame(0.0);
@@ -2013,11 +1935,6 @@ mod tests {
     assert_eq!(front, Rect::from_xy(48, 99, 352, 224));
     assert_eq!(front.bottom, 99 + 224);
     assert!(front.bottom <= 395);
-
-    let (label_rect, label_opacity, label_align) = label(&frame, "Work");
-    assert_eq!(label_rect, Rect::from_xy(115, 323, 285, 48));
-    assert_eq!(label_opacity, 1.0);
-    assert!(!label_align);
 
     let buttons: Vec<Rect> = frame
       .ops
@@ -2088,17 +2005,17 @@ mod tests {
     assert_eq!(layer_order(&hovered), vec![ids[1], ids[0], ids[2]]);
   }
 
-  /// The front card sits at the bottom of its slot box and the label is
-  /// indented past the app icon, directly below the stack.
+  /// The front card sits at the bottom of its slot box, directly above
+  /// the blank hit margin; the app icon overhangs the card's bottom-left
+  /// corner.
   ///
   /// Worked example (defaults, scale factor 1.0, card 0 on slot y 35):
   /// the slot box is 130 px tall, so the front card is (24, 53, 176 x
-  /// 112). The label zone starts at y = 165; the app icon indents the
-  /// label by 0.78 * 38 + 4 = 33.64 px, so the label is (58, 165, 142 x
-  /// 24). The resting app icon overhangs the card's bottom-left corner:
+  /// 112); the hit margin spans y 165..189 and the hit rect ends at y
+  /// 189. The resting app icon overhangs the card's bottom-left corner:
   /// (16, 138, 38 x 38).
   #[test]
-  fn card_rect_and_label_match_worked_example() {
+  fn card_rect_and_app_icon_match_worked_example() {
     let (mut cards, ids) = cards_with_titles(6);
     cards[0] = single_card("work", ids[0], "Work");
 
@@ -2109,11 +2026,6 @@ mod tests {
     let frame = presenter.frame(0.0);
 
     assert_eq!(card_rect(&frame, ids[0]), Rect::from_xy(24, 53, 176, 112));
-
-    let (label_rect, label_opacity, align_right) = label(&frame, "Work");
-    assert_eq!(label_rect, Rect::from_xy(58, 165, 142, 24));
-    assert_eq!(label_opacity, 1.0);
-    assert!(!align_right);
 
     let (icon_rect, icon_opacity) = app_icon(&frame, ids[0]);
     assert_eq!(icon_rect, Rect::from_xy(16, 138, 38, 38));
@@ -2130,8 +2042,7 @@ mod tests {
   /// - depth 1: (45, 50, 158 x 101) [(124.544 - 79.2, 100.04 - 50.4)]
   /// - depth 2: (67, 46, 141 x 90) [(137.088 - 70.4, 91.08 - 44.8)]
   ///
-  /// The label shows the front window's title; the app icon uses the
-  /// front window's ID.
+  /// The app icon uses the front window's ID.
   #[test]
   fn stacked_layers_are_drawn_back_to_front_with_reference_geometry() {
     let front = Uuid::new_v4();
@@ -2194,9 +2105,6 @@ mod tests {
     assert_eq!(back_layer.opacity, 1.0);
     assert!(!back_layer.blur);
 
-    let (label_rect, _, _) = label(&frame, "front-title");
-    assert_eq!(label_rect, Rect::from_xy(58, 165, 142, 24));
-
     let (icon_rect, _) = app_icon(&frame, front);
     assert_eq!(icon_rect, Rect::from_xy(16, 138, 38, 38));
 
@@ -2204,10 +2112,9 @@ mod tests {
   }
 
   /// A group card stacks the windows of all its applications in the order
-  /// they were minimized, shows the front window's title and draws an app
-  /// icon for the front window.
+  /// they were minimized and draws an app icon for the front window.
   #[test]
-  fn group_card_draws_all_windows_with_front_title() {
+  fn group_card_draws_all_windows_in_minimize_order() {
     let a1 = Uuid::new_v4();
     let a2 = Uuid::new_v4();
     let b1 = Uuid::new_v4();
@@ -2232,17 +2139,12 @@ mod tests {
     assert!(front_layer.is_front);
     assert_eq!(front_layer.rect, Rect::from_xy(24, 468, 176, 112));
 
-    let (label_rect, _, _) = label(&frame, "a2");
-    // Two app icons indent the label by 33.64 + 14.44 = 48.08 px.
-    assert_eq!(label_rect, Rect::from_xy(72, 580, 128, 24));
-
     let (icon_rect, _) = app_icon(&frame, a2);
     assert_eq!(icon_rect, Rect::from_xy(16, 553, 38, 38));
   }
 
   /// A card draws at most three layers; windows beyond the front three
-  /// produce no ops, and the label and app icon still use the front
-  /// window.
+  /// produce no ops, and the app icon still uses the front window.
   #[test]
   fn card_draws_at_most_three_layers() {
     let ids: Vec<Uuid> = (0..5).map(|_| Uuid::new_v4()).collect();
@@ -2264,10 +2166,6 @@ mod tests {
     assert!(front_layer.is_front);
     let (icon_rect, _) = app_icon(&frame, ids[0]);
     assert_eq!(icon_rect, Rect::from_xy(16, 553, 38, 38));
-
-    let (label_rect, _, _) = label(&frame, "title-0");
-    // The single card is centered: slot y 450, label top 450 + 130.
-    assert_eq!(label_rect, Rect::from_xy(58, 580, 142, 24));
   }
 
   /// The resting app icon overhangs the front card's bottom-left corner
@@ -2398,7 +2296,7 @@ mod tests {
   /// grab point is (112, 112), i.e. 88 px right of and 59 px below the
   /// card's origin. Moving 8 px right translates the card to (32, 53);
   /// moving on to (60, 300) puts its origin at (60 - 88, 300 - 59) =
-  /// (-28, 241), its label and app icon move by the same delta.
+  /// (-28, 241), its app icon moves by the same delta.
   #[test]
   fn dragging_moves_the_card_under_the_cursor_in_hover_pose() {
     let (cards, ids) = cards_with_titles(6);
@@ -2441,9 +2339,6 @@ mod tests {
       card_rect(&frame, ids[0]),
       Rect::from_xy(-28, 241, 176, 112)
     );
-    let (label_rect, _, _) = label(&frame, "1");
-    // Resting label (58, 165) shifted by (-52, 188).
-    assert_eq!(label_rect, Rect::from_xy(6, 353, 142, 24));
     let (icon_rect, _) = app_icon(&frame, ids[0]);
     // The icon scales with the drag pose (1.08): untranslated it is
     // (8, 141, 41 x 41) instead of the resting (16, 138, 38 x 38); shifted
@@ -2453,16 +2348,15 @@ mod tests {
 
   /// The dragged card follows the cursor wherever it goes on the monitor:
   /// beyond the strip's width the card keeps its grab offset under the
-  /// cursor, keeps its label and icon, and the frame outlines the stage
+  /// cursor, keeps its icon, and the frame outlines the stage
   /// (the working area minus the strip rect) behind everything; back over
   /// the strip the outline disappears.
   ///
   /// Worked example (6 cards, slot 0 at y 35, front card (24, 53), grab
   /// point (112, 112)): moving to (700, 300) puts the card at (700 - 88,
-  /// 300 - 59) = (612, 241), its label at (58 + 588, 165 + 188) and its
-  /// icon at (8 + 588, 141 + 188). The stage is the 1920 x 1030 working
-  /// area minus the 235 px strip, inset by half the 2 px outline: (236, 1,
-  /// 1683 x 1028).
+  /// 300 - 59) = (612, 241) and its icon at (8 + 588, 141 + 188). The
+  /// stage is the 1920 x 1030 working area minus the 235 px strip, inset
+  /// by half the 2 px outline: (236, 1, 1683 x 1028).
   #[test]
   fn dragging_beyond_the_strip_follows_the_cursor_and_highlights_the_stage(
   ) {
@@ -2486,8 +2380,6 @@ mod tests {
       card_rect(&frame, ids[0]),
       Rect::from_xy(612, 241, 176, 112)
     );
-    let (label_rect, _, _) = label(&frame, "1");
-    assert_eq!(label_rect, Rect::from_xy(646, 353, 142, 24));
     let (icon_rect, _) = app_icon(&frame, ids[0]);
     assert_eq!(icon_rect, Rect::from_xy(596, 329, 41, 41));
     assert!(stage_highlighted(&frame));
@@ -2659,13 +2551,11 @@ mod tests {
   /// has minimized windows, at the front window of each application: the
   /// first application's icon at the corner and each following one
   /// overlapped by 62% towards the stage, with the later ones drawn first
-  /// so the first application is on top. The label is indented past the
-  /// icons.
+  /// so the first application is on top.
   ///
   /// Worked example (single card, slot y 450, front card (24, 468), rest
   /// icon size 38): the corner icon is (16, 553); each next icon steps
-  /// 0.38 * 38 = 14.44 px right: (30, 553), (45, 553). The label indent
-  /// is 33.64 + 2 * 14.44 = 62.52 → the label starts at x = 86.52 → 87.
+  /// 0.38 * 38 = 14.44 px right: (30, 553), (45, 553).
   #[test]
   fn group_card_draws_up_to_three_overlapping_app_icons() {
     let ids: Vec<Uuid> = (0..4).map(|_| Uuid::new_v4()).collect();
@@ -2698,9 +2588,6 @@ mod tests {
       app_icon_rects(&frame, ids[2]),
       vec![Rect::from_xy(45, 553, 38, 38)]
     );
-
-    let (label_rect, _, _) = label(&frame, "w0");
-    assert_eq!(label_rect, Rect::from_xy(87, 580, 113, 24));
   }
 
   /// A group card draws icons only for the applications that have
@@ -2749,7 +2636,7 @@ mod tests {
       presenter.context_menu_target(112, 112),
       Some((vec!["app-1".to_string()], vec![ids[0]]))
     );
-    // The label zone below the stack belongs to the card.
+    // The blank hit margin below the stack belongs to the card.
     assert_eq!(
       presenter.context_menu_target(112, 178),
       Some((vec!["app-1".to_string()], vec![ids[0]]))
@@ -2915,7 +2802,7 @@ mod tests {
   }
 
   /// Cards at a clipped edge of the strip are emitted blurred with 0.6
-  /// opacity (layers and app icon; labels too), and the hovered card is
+  /// opacity (layers and app icon), and the hovered card is
   /// never faded.
   ///
   /// With 7 cards on a capacity of 6, the first and last visible slots
@@ -2992,11 +2879,10 @@ mod tests {
   }
 
   /// A right-docked strip mirrors every rectangle horizontally (x' =
-  /// width - x - w), negates the tilt sign, and right-aligns labels.
+  /// width - x - w) and negates the tilt sign.
   ///
   /// Worked example (defaults, scale factor 1.0, 235 px strip): front
   /// card 0 (24, 53, 176 x 112) mirrors to (35, 53) with tilt -32 deg,
-  /// the indented label zone (58, 165, 142 x 24) mirrors to (35, 165),
   /// and the app icon (16, 138, 38 x 38) mirrors to (181, 138).
   #[test]
   fn right_docked_strip_mirrors_x_and_negates_tilt() {
@@ -3004,8 +2890,7 @@ mod tests {
       side: StripSide::Right,
       ..config()
     };
-    let (mut cards, ids) = cards_with_titles(6);
-    cards[0] = single_card("work", ids[0], "Work");
+    let (cards, ids) = cards_with_titles(6);
     let mut presenter = Presenter::new(config, geometry());
     presenter.apply_snapshot(strip(cards));
     settle(&mut presenter);
@@ -3016,10 +2901,6 @@ mod tests {
 
     let (tilt, _) = tilt_scale(&frame, ids[0]);
     assert_eq!(tilt, -32.0);
-
-    let (label_rect, _, align_right) = label(&frame, "Work");
-    assert_eq!(label_rect, Rect::from_xy(35, 165, 142, 24));
-    assert!(align_right);
 
     let (icon_rect, icon_opacity) = app_icon(&frame, ids[0]);
     assert_eq!(icon_rect, Rect::from_xy(181, 138, 38, 38));

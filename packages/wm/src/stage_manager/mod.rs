@@ -682,6 +682,11 @@ mod visuals {
   /// Gap between the bounding boxes of adjacent cards in the strip.
   pub const CARD_PITCH: f32 = 36.0;
 
+  /// Blank margin below a card's slot box that still belongs to the
+  /// card's hit rect, in logical pixels: the first `HIT_MARGIN` pixels of
+  /// the gap after a slot box select the card above them when clicked.
+  pub const HIT_MARGIN: f32 = 24.0;
+
   /// Margin between the screen edge and the cards, and between the cards
   /// and tiled windows.
   pub const EDGE_MARGIN: f32 = 24.0;
@@ -709,12 +714,6 @@ mod visuals {
   /// tiled windows.
   pub const INNER_MARGIN: f32 = 24.0;
 
-  /// Height of the label shown below a card.
-  pub const LABEL_HEIGHT: f32 = 24.0;
-
-  /// Font size of card labels.
-  pub const LABEL_FONT_SIZE: f32 = 12.0;
-
   /// Size of a card's close button.
   pub const CLOSE_BUTTON_SIZE: f32 = 20.0;
 
@@ -740,9 +739,6 @@ mod visuals {
   /// Fraction of the app icon's size that hangs below the card's bottom
   /// edge.
   pub const APP_ICON_BOTTOM_OVERHANG: f32 = 0.30;
-
-  /// Gap between the label text and the app icon's right edge.
-  pub const APP_ICON_LABEL_GAP: f32 = 4.0;
 
   /// Fraction of an app icon's width that the next app icon of a group
   /// card overlaps it by, towards the stage.
