@@ -509,7 +509,8 @@ impl StageManager {
   /// # Platform-specific
   ///
   /// - **Windows**: Strips run when the stage manager is enabled and
-  ///   window capture is supported (Windows 11 or newer).
+  ///   window capture is supported (Windows 10 version 2004, build 19041,
+  ///   or newer).
   /// - **macOS**: A warning is logged when the stage manager is enabled.
   #[cfg_attr(not(target_os = "windows"), allow(clippy::unused_self))]
   pub fn apply_config(&mut self, config: &ParsedConfig) {
@@ -542,7 +543,8 @@ impl StageManager {
 
       if !stage_capture::is_supported() {
         warn!(
-          "The Stage Manager requires Windows 11 or newer; the strip is \
+          "The Stage Manager requires Windows 10 version 2004 (build \
+           19041) or newer with Windows Graphics Capture; the strip is \
            disabled."
         );
         self.enable_live_cards(false);
@@ -562,7 +564,10 @@ impl StageManager {
       self.enable_live_cards(false);
 
       if config.stage_manager.enabled {
-        warn!("The Stage Manager is only supported on Windows 11.");
+        warn!(
+          "The Stage Manager is only supported on Windows 10 version 2004 \
+           or newer."
+        );
       }
     }
   }

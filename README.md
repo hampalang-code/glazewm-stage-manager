@@ -33,7 +33,7 @@ GlazeWM lets you easily organize windows and adjust their layout on the fly by u
 - Customizable rules for specific windows
 - Easy one-click installation
 - Integration with [Zebar](https://github.com/glzr-io/zebar) as a status bar
-- Stage Manager: minimized windows as a strip of app cards with stage switching (Windows 11, opt-in)
+- Stage Manager: minimized windows as a strip of app cards with stage switching (Windows 10 2004+ and Windows 11, opt-in)
 
 ## Installation
 
@@ -333,7 +333,7 @@ window_behavior:
 
 ### Config: Stage Manager
 
-The Stage Manager shows the minimized windows of the workspace currently displayed on each monitor as a strip of app cards at a screen edge. It is opt-in and exclusive to Windows 11 (build 22000 or newer); on other platforms the config is parsed but the feature stays off and a warning explains why.
+The Stage Manager shows the minimized windows of the workspace currently displayed on each monitor as a strip of app cards at a screen edge. It is opt-in and requires Windows 10 version 2004 (build 19041) or newer (Windows 10 and Windows 11); on older Windows builds and on macOS the config is parsed but the feature stays off and a warning explains why.
 
 ```yaml
 stage_manager:

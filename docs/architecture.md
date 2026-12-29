@@ -61,9 +61,17 @@ leaving the keyboard-driven tiling model.
   frame on the stage and its card: into the card when the window is minimized, out
   of the card when it is restored (§3, *Flights*).
 
-The feature is **opt-in** (`stage_manager.enabled`, default `false`) and **Windows 11
-only** (build 22000 or newer). On Windows 10 and macOS the config is parsed but the
-feature stays off, nothing is reserved, and a warning explains why.
+The feature is **opt-in** (`stage_manager.enabled`, default `false`) and requires
+**Windows 10 version 2004 (build 19041) or newer** (Windows 10 and Windows 11). On
+older Windows builds and on macOS the config is parsed but the feature stays off,
+nothing is reserved, and a warning explains why. The gate is
+`stage_capture::is_supported`: the registry build number (`CurrentBuildNumber`) must
+be 19041 or newer and, where WinRT is available on the calling thread,
+`GraphicsCaptureSession::IsSupported` must agree (it cannot be queried on the WM
+thread, which has no COM apartment, so the build number alone decides there).
+Build 19041 is the first with borderless capture (`GraphicsCaptureAccess` /
+`SetIsBorderRequired`) and `WDA_EXCLUDEFROMCAPTURE`; Windows Graphics Capture itself
+exists since Windows 10 1803. Windows 10 has not been verified on hardware (§9).
 
 Besides showing the minimized windows, the stage manager makes the stage follow the
 user: a window that enters the stage becomes it (the other applications' windows are
@@ -869,6 +877,17 @@ concurrent 1080p capture sessions add 24 MB of GPU memory and keep rendering at 
 
 These were established by hands-on probes on Windows 11 and are load-bearing:
 
+- **Windows versions.** The gate accepts build 19041 (Windows 10 version 2004) and
+  newer (§2). On Windows 10 the feature relies on Windows Graphics Capture (1803+),
+  borderless capture (`GraphicsCaptureAccess::RequestAccessAsync`,
+  `SetIsBorderRequired`) and `WDA_EXCLUDEFROMCAPTURE` (both 19041+): when the
+  borderless request fails it is warned once and capture keeps the yellow indicator
+  border; when `SetWindowDisplayAffinity` fails it is warned once and the strip
+  merely shows in screenshots. The Windows 11-only DWM attributes
+  (`DWMWA_WINDOW_CORNER_PREFERENCE`, `DWMWA_BORDER_COLOR`) fail on Windows 10 and
+  their errors are discarded (`_ =`); `DWMWA_TRANSITIONS_FORCEDISABLED`, the shell
+  cloak (`IApplicationView::SetCloak`), DirectComposition and Direct2D exist on
+  Windows 10. None of this has been run on Windows 10 hardware (§9).
 - Cloaked windows keep producing capture frames; hidden (`SW_HIDE`), off-screen, fully
   occluded and minimized windows produce none. Measured with a `Windows.Graphics.Capture`
   session per window (3 s before and 3 s while cloaked, frames delivered to
@@ -1142,7 +1161,9 @@ windows and minimizes others at once), the OS's own minimize/restore animation b
 really suppressed by `DWMWA_TRANSITIONS_FORCEDISABLED` on real applications,
 visual flicker of the overlay window when it is enlarged and shrunk around a drag or a
 flight, other
-Windows 11 builds (including stable 24H2/25H2), multi-monitor behaviour (a release on
+Windows 10 (version 2004, build 19041+, is accepted by the gate; every measurement and
+smoke run was on Windows 11 build 28000), Windows 11 builds (including stable
+24H2/25H2), multi-monitor behaviour (a release on
 another monitor), the GPU-device-loss recovery path, right-docked strips (the enlarged
 window's leftward growth and the negative-x translation are covered by unit tests only),
 the capture border being disabled on a non-borderless-capable machine, elevated windows

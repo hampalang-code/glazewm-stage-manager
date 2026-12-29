@@ -43,7 +43,7 @@ general:
 # Optional stage manager side strip. Shows the minimized windows of the
 # workspace currently displayed on each monitor, grouped into one card
 # per application, as a strip of stacked app cards.
-# ** Exclusive to Windows 11 due to API limitations.
+# ** Requires Windows 10 version 2004 (build 19041) or newer.
 # stage_manager:
 #   # Whether the stage manager strip is enabled.
 #   enabled: false

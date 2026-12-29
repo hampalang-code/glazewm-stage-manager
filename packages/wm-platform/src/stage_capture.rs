@@ -3,8 +3,8 @@
 //! Public facades over the Windows-only `platform_impl` implementation.
 use crate::{platform_impl, PictureBitmap};
 
-/// Whether Windows Graphics Capture is available on this OS (Windows 11 or
-/// newer, build 22000+).
+/// Whether Windows Graphics Capture is available on this OS (Windows 10
+/// version 2004, build 19041, or newer).
 ///
 /// # Platform-specific
 ///

@@ -34,18 +34,32 @@ use super::stage_canvas::{
 };
 use crate::Error;
 
-/// The first Windows build with Windows Graphics Capture (Windows 11).
-const MINIMUM_CAPTURE_BUILD: u32 = 22000;
+/// The oldest Windows build the strip supports: Windows 10 version 2004
+/// (19041), the first build with borderless window capture and
+/// `WDA_EXCLUDEFROMCAPTURE`. Windows Graphics Capture itself exists since
+/// Windows 10 1803 (17134); its availability is checked at runtime too
+/// (`GraphicsCaptureSession::IsSupported`).
+const MINIMUM_CAPTURE_BUILD: u32 = 19041;
+
+/// Whether the OS build number is supported by the strip
+/// ([`MINIMUM_CAPTURE_BUILD`]).
+pub(crate) fn is_supported_build(build_number: u32) -> bool {
+  build_number >= MINIMUM_CAPTURE_BUILD
+}
 
 /// The registry path holding the real OS build number.
 const CURRENT_VERSION_KEY: &str =
   "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
 
-/// Whether Windows Graphics Capture is available on this OS (Windows 11,
-/// build 22000 or newer).
+/// Whether Windows Graphics Capture is available on this OS: Windows 10
+/// version 2004 (build 19041) or newer, and the OS reports capture as
+/// supported (`GraphicsCaptureSession::IsSupported`).
 ///
 /// The build number is read from the registry: the version APIs report
 /// faked values to binaries without an OS-version manifest.
+/// `IsSupported` needs `WinRT` on the calling thread; where it cannot be
+/// queried (the WM thread has no COM apartment), the build number alone
+/// decides.
 ///
 /// # Platform-specific
 ///
@@ -90,7 +104,8 @@ pub(crate) fn is_supported() -> bool {
     return false;
   };
 
-  build_number >= MINIMUM_CAPTURE_BUILD
+  is_supported_build(build_number)
+    && GraphicsCaptureSession::IsSupported().unwrap_or(true)
 }
 
 /// Requests borderless (yellow-border-free) window capture permission.
@@ -414,4 +429,20 @@ fn frame_texture(
 
   // SAFETY: `access` is a valid interop interface wrapping the surface.
   unsafe { access.GetInterface::<ID3D11Texture2D>() }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::is_supported_build;
+
+  /// The strip supports Windows 10 version 2004 (build 19041) and newer,
+  /// including Windows 11.
+  #[test]
+  fn supported_builds_start_at_windows_10_2004() {
+    assert!(!is_supported_build(18362));
+    assert!(!is_supported_build(19040));
+    assert!(is_supported_build(19041));
+    assert!(is_supported_build(22000));
+    assert!(is_supported_build(28000));
+  }
 }
