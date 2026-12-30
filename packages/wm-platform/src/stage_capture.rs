@@ -14,17 +14,37 @@ pub fn is_supported() -> bool {
   platform_impl::is_supported()
 }
 
+/// Whether borderless (yellow-border-free) window capture exists on this
+/// OS build.
+///
+/// Borderless capture (`GraphicsCaptureAccess` /
+/// `SetIsBorderRequired`) requires build 20348 (Windows 10 version 2104,
+/// i.e. Windows Server 2022 / Windows 11) or newer. Consumer Windows 10
+/// (builds 19041–19045) has no such API, so a capture session there
+/// always draws the yellow indicator border.
+///
+/// # Platform-specific
+///
+/// This function is only available on Windows.
+#[must_use]
+pub fn borderless_supported() -> bool {
+  platform_impl::borderless_supported()
+}
+
 /// Requests borderless (yellow-border-free) window capture permission.
 ///
 /// Requires COM to be initialized on the calling thread (e.g. via
 /// `StripComInit` on the strip thread).
 ///
-/// Logs a warning when borderless capture was not allowed.
+/// Returns whether borderless capture is available: `true` when the
+/// request was granted; `false` when the OS has no borderless capture
+/// (consumer Windows 10) or the user denied it. A warning is logged when
+/// borderless capture is not available.
 ///
 /// # Platform-specific
 ///
 /// This function is only available on Windows.
-pub fn request_borderless() -> crate::Result<()> {
+pub fn request_borderless() -> crate::Result<bool> {
   platform_impl::request_borderless()
 }
 
@@ -38,11 +58,15 @@ pub fn request_borderless() -> crate::Result<()> {
 /// without blocking. Closing (`close` or `Drop`) removes the handler and
 /// stops the session in bounded time.
 ///
-/// Each session disables the Windows Graphics Capture indicator border
-/// with `SetIsBorderRequired(false)` before it starts, after the
-/// once-per-process borderless capability request (`request_borderless`);
-/// when disabling fails, a warning is logged once and the session keeps
-/// capturing with the border visible.
+/// Each session started with `borderless` disables the Windows Graphics
+/// Capture indicator border with `SetIsBorderRequired(false)` before it
+/// starts, after the once-per-process borderless capability request
+/// (`request_borderless`); when disabling fails, a warning is logged
+/// once and the session keeps capturing with the border visible. Without
+/// borderless capture (consumer Windows 10) the caller only captures
+/// cloaked live cards, whose indicator border is not visible on screen,
+/// and passes `borderless = false` so the session does not attempt to
+/// disable it.
 ///
 /// Note: `Windows.Graphics.Capture` cannot capture windows with
 /// `WS_EX_TOOLWINDOW` or `WS_EX_NOACTIVATE` styles;
@@ -69,10 +93,13 @@ impl WindowCaptureSession {
   /// available; it should be cheap (e.g. post a message to the strip
   /// window) and must not call back into this session.
   ///
-  /// The capture indicator border is disabled for the session before it
-  /// starts; the borderless capability itself is requested once per
-  /// process elsewhere. If disabling the border fails, a warning is
-  /// logged once and capture continues with the border visible.
+  /// When `borderless` is true the capture indicator border is disabled
+  /// for the session before it starts; the borderless capability itself
+  /// is requested once per process elsewhere. If disabling the border
+  /// fails, a warning is logged once and capture continues with the
+  /// border visible. When `borderless` is false (consumer Windows 10),
+  /// the caller must only capture cloaked windows and the session leaves
+  /// the border alone.
   ///
   /// # Errors
   ///
@@ -83,12 +110,14 @@ impl WindowCaptureSession {
     hwnd: isize,
     device: &crate::StageD3DDevice,
     on_frame: Box<dyn Fn() + Send + Sync>,
+    borderless: bool,
   ) -> crate::Result<Self> {
     Ok(Self {
       inner: platform_impl::WindowCaptureSession::start(
         hwnd,
         &device.inner,
         on_frame,
+        borderless,
       )?,
       _marker: std::marker::PhantomData,
     })

@@ -632,6 +632,34 @@ impl Presenter {
     self.visible
   }
 
+  /// Whether the strip has anything to draw: a card, or a card that is
+  /// fading out. The overlay window is hidden when it has neither (and
+  /// nothing is dragged or flying).
+  pub fn has_content(&self) -> bool {
+    !self.cards.is_empty() || !self.leaving.is_empty()
+  }
+
+  /// Strip-local hit rectangles of the visible cards: the areas of the
+  /// overlay window that receive mouse input.
+  ///
+  /// The rectangles are the slots used by hover and click hit testing
+  /// (`layout::StripLayout::card_at`), including the hit margin below
+  /// each card, mirrored for right-docked strips. Every point outside
+  /// them passes clicks through to the window underneath; leaving cards,
+  /// cards off the visible page, and cards of a hidden strip get none.
+  pub fn interactive_rects(&self) -> Vec<Rect> {
+    if !self.visible {
+      return Vec::new();
+    }
+
+    self
+      .cards
+      .iter()
+      .filter(|card| card.visible)
+      .map(|card| self.mirrored(card.slot_rect.clone()))
+      .collect()
+  }
+
   /// Applications of the hovered card (`CardSnapshot::app_keys`), if any.
   ///
   /// The strip refreshes the still of a hovered live card on every frame;
@@ -1614,6 +1642,66 @@ mod tests {
     let frame = presenter.frame(0.016);
 
     assert!(!frame.is_animating);
+  }
+
+  /// The interactive rectangles are the hit rectangles of the visible
+  /// cards — the slot box plus the hit margin, mirrored into strip-local
+  /// space for right-docked strips. These are the only parts of the
+  /// overlay window that keep receiving mouse input.
+  #[test]
+  fn interactive_rects_are_the_visible_cards_hit_rects() {
+    let mut presenter = Presenter::new(config(), geometry());
+    presenter
+      .apply_snapshot(strip(vec![single_card("app", Uuid::new_v4())]));
+
+    assert_eq!(
+      presenter.interactive_rects(),
+      vec![Rect::from_xy(24, 450, 176, 154)],
+      "one centered card on a 1030 px strip: slot y = (1030 - 130) / 2"
+    );
+
+    let right_config = StageManagerConfig {
+      side: StripSide::Right,
+      ..config()
+    };
+    let mut right = Presenter::new(right_config, geometry());
+    right.apply_snapshot(strip(vec![single_card("app", Uuid::new_v4())]));
+
+    assert_eq!(
+      right.interactive_rects(),
+      vec![Rect::from_xy(35, 450, 176, 154)],
+      "a right-docked strip mirrors the slot: 235 - 24 - 176 = 35"
+    );
+  }
+
+  /// A card that is not on the visible page is not interactive, and a
+  /// card that is only fading out stops being interactive as soon as it
+  /// leaves the snapshot.
+  #[test]
+  fn interactive_rects_exclude_off_page_and_leaving_cards() {
+    let one_card = StageManagerConfig {
+      max_cards: Some(1),
+      ..config()
+    };
+    let mut presenter = Presenter::new(one_card, geometry());
+    presenter.apply_snapshot(strip(vec![
+      single_card("a", Uuid::new_v4()),
+      single_card("b", Uuid::new_v4()),
+    ]));
+
+    assert_eq!(
+      presenter.interactive_rects(),
+      vec![Rect::from_xy(24, 450, 176, 154)],
+      "only the first of two cards is on the one-card page"
+    );
+
+    presenter.apply_snapshot(strip(Vec::new()));
+    presenter.frame(0.05);
+
+    assert!(
+      presenter.interactive_rects().is_empty(),
+      "a fading-out card no longer receives input"
+    );
   }
 
   /// A new card starts the appear spring at opacity 0 and scale 0.9 and

@@ -227,6 +227,10 @@ async fn start_wm(
     // a hung window is laid out again instead of being excluded forever.
     let pending_minimize_at = wm.state.pending_minimize_expiry();
 
+    // A stage switch holds the strips' snapshots while it runs; a hold
+    // nothing released (the switch never came) ends here at the latest.
+    let snapshot_hold_at = wm.state.stage_manager.next_snapshot_release();
+
     let res = tokio::select! {
       _ = signal::ctrl_c() => {
         tracing::info!("Received SIGINT signal.");
@@ -339,7 +343,14 @@ async fn start_wm(
           .take_entering_recheck(Instant::now())
         {
           recheck_entering_windows(&mut wm.state, &config);
+          platform_sync(&mut wm.state, &config)?;
         }
+
+        Ok(())
+      },
+      () = wait_until(snapshot_hold_at) => {
+        wm.state.stage_manager.release_snapshots();
+        platform_sync(&mut wm.state, &config)?;
 
         Ok(())
       },

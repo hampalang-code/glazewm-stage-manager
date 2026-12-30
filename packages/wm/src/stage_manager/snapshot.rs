@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Instant};
 
 use uuid::Uuid;
 use wm_common::{StageManagerConfig, WindowState};
@@ -48,7 +48,7 @@ impl MinimizeOrder {
   /// Position of the window in the minimize order.
   ///
   /// Returns `None` if the window has never been recorded.
-  fn position_of(&self, window_id: Uuid) -> Option<usize> {
+  pub fn position_of(&self, window_id: Uuid) -> Option<usize> {
     self.window_ids.iter().position(|id| *id == window_id)
   }
 }
@@ -82,7 +82,7 @@ pub struct MonitorStrip {
   pub is_visible: bool,
 
   /// Minimized windows of the displayed workspace grouped into cards,
-  /// ordered by the most recently minimized window of each card.
+  /// in the strip's slot order (see [`super::card_order::CardOrder`]).
   pub cards: Vec<CardSnapshot>,
 
   /// Non-minimized windows of the displayed workspace, in focus order,
@@ -99,7 +99,8 @@ pub struct MonitorStrip {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CardSnapshot {
   /// Applications of the card that have minimized windows in the
-  /// displayed workspace, sorted; identifies the card across snapshots.
+  /// displayed workspace, sorted; the presenter keys a card across
+  /// snapshots by this list.
   ///
   /// A card without groups has a single entry (its application's process
   /// name); a group card lists every application of the group that
@@ -112,7 +113,9 @@ pub struct CardSnapshot {
   ///
   /// A stage switch keeps the visible windows of these applications and
   /// minimizes the others; the card menu offers `Ungroup` while there are
-  /// at least two.
+  /// at least two. The card's slot is keyed by this list
+  /// ([`super::card_order::CardKey`]), so a group card keeps it while its
+  /// `app_keys` change.
   pub stage_app_keys: Vec<String>,
 
   /// Minimized windows of the card in the displayed workspace, most
@@ -155,10 +158,15 @@ pub struct LiveWindowSnapshot {
 /// it stays in `live_windows` too, so its capture session keeps its still
 /// updating.
 ///
+/// The cards of a strip are ordered by `card_order` (the slots the cards
+/// keep; see [`super::card_order::CardOrder`]), which is brought up to
+/// date here.
+///
 /// Returns a snapshot without monitors if the stage manager is disabled.
 pub fn build_snapshot(
   root: &RootContainer,
   order: &MinimizeOrder,
+  card_order: &mut super::card_order::CardOrder,
   groups: &AppGroups,
   live_cards: &HashSet<Uuid>,
   config: &StageManagerConfig,
@@ -172,7 +180,9 @@ pub fn build_snapshot(
   let monitors = root
     .monitors()
     .iter()
-    .map(|monitor| monitor_strip(monitor, order, groups, live_cards))
+    .map(|monitor| {
+      monitor_strip(monitor, order, card_order, groups, live_cards)
+    })
     .collect();
 
   StageSnapshot { monitors }
@@ -183,6 +193,7 @@ pub fn build_snapshot(
 fn monitor_strip(
   monitor: &crate::models::Monitor,
   order: &MinimizeOrder,
+  card_order: &mut super::card_order::CardOrder,
   groups: &AppGroups,
   live_cards: &HashSet<Uuid>,
 ) -> MonitorStrip {
@@ -213,7 +224,13 @@ fn monitor_strip(
     .filter(|window| window.state() == WindowState::Minimized)
     .collect();
 
-  let cards = cards_of(&minimized, order, groups);
+  let mut cards = cards_of(&minimized, order, groups);
+  card_order.arrange(
+    &native_properties.device_name,
+    &mut cards,
+    order,
+    Instant::now(),
+  );
 
   MonitorStrip {
     device_name: native_properties.device_name,
@@ -231,9 +248,9 @@ fn monitor_strip(
 /// Windows are ordered most recently minimized first (unrecorded windows
 /// keep focus order behind recorded ones). Applications that share a group
 /// form one card together, all other applications form a card of their
-/// own; a card keeps the position of its first (most recently minimized)
-/// window, and its `app_keys` list only the applications that currently
-/// have minimized windows in it.
+/// own; the cards come out in that minimize order and `app_keys` lists
+/// only the applications that currently have minimized windows in them.
+/// [`super::card_order::CardOrder::arrange`] then puts them in slot order.
 fn cards_of(
   minimized: &[&crate::models::WindowContainer],
   order: &MinimizeOrder,
@@ -320,7 +337,7 @@ mod tests {
     }
   }
 
-  /// Builds a snapshot without any app groups.
+  /// Builds a snapshot without any app groups, from fresh card slots.
   fn snapshot_of(
     root: &RootContainer,
     order: &MinimizeOrder,
@@ -328,6 +345,7 @@ mod tests {
     build_snapshot(
       root,
       order,
+      &mut crate::stage_manager::card_order::CardOrder::new(),
       &AppGroups::new(),
       &HashSet::new(),
       &enabled_config(),
@@ -394,6 +412,7 @@ mod tests {
     let snapshot = build_snapshot(
       &root,
       &order,
+      &mut crate::stage_manager::card_order::CardOrder::new(),
       &AppGroups::new(),
       &HashSet::new(),
       &config,
@@ -526,17 +545,17 @@ mod tests {
     assert_eq!(live_ids, vec![live.id()]);
   }
 
-  /// Minimized windows of the same application form one card, and cards
-  /// are ordered by the most recently minimized window of each
-  /// application; windows inside a card are ordered most recently
-  /// minimized first.
+  /// Minimized windows of the same application form one card; new cards
+  /// are appended in the order they were created in (windows minimized
+  /// before anything was recorded first, in focus order), and the windows
+  /// inside a card are ordered most recently minimized first.
   ///
   /// The windows are attached (and thus focused) in the order a1, b1,
-  /// a2, c1. Minimizing a1, then b1, then a2 puts a2 first, so app
-  /// `alpha` (a2, a1) leads, followed by `beta` (b1) and `gamma` (c1,
-  /// never recorded).
+  /// a2, c1. Minimizing a1, then b1, then a2 creates `alpha` before
+  /// `beta`; `gamma` (c1, never recorded) is the oldest. So `gamma` (c1)
+  /// leads, followed by `alpha` (a2, a1) and `beta` (b1).
   #[test]
-  fn cards_group_by_app_and_order_apps_by_most_recent_minimize() {
+  fn cards_group_by_app_in_creation_order_with_layers_in_minimize_order() {
     let a1 = minimized_window_with_app("a1", "alpha");
     let b1 = minimized_window_with_app("b1", "beta");
     let a2 = minimized_window_with_app("a2", "alpha");
@@ -562,20 +581,20 @@ mod tests {
     let snapshot = snapshot_of(&root, &order);
     let strip = &snapshot.monitors[0];
 
-    assert_eq!(card_apps(strip), vec!["alpha", "beta", "gamma"]);
-    assert_eq!(window_ids(&strip.cards[0]), vec![a2.id(), a1.id()]);
-    assert_eq!(window_ids(&strip.cards[1]), vec![b1.id()]);
-    assert_eq!(window_ids(&strip.cards[2]), vec![c1.id()]);
+    assert_eq!(card_apps(strip), vec!["gamma", "alpha", "beta"]);
+    assert_eq!(window_ids(&strip.cards[0]), vec![c1.id()]);
+    assert_eq!(window_ids(&strip.cards[1]), vec![a2.id(), a1.id()]);
+    assert_eq!(window_ids(&strip.cards[2]), vec![b1.id()]);
   }
 
   /// Applications that share a group form one card: the card lists their
-  /// keys sorted, keeps their windows in minimize order regardless of
-  /// application, and sits at the position of the group's most recently
-  /// minimized window. Applications outside the group keep their own card.
+  /// keys sorted and keeps their windows in minimize order regardless of
+  /// application; the cards are appended in creation order. Applications
+  /// outside the group keep their own card.
   ///
   /// The windows are attached in the order a1, b1, a2, c1. Minimizing a1,
-  /// then b1, then a2 puts a2 first, so the `alpha`+`beta` group card
-  /// (a2, b1, a1) leads, followed by `gamma` (c1, never recorded).
+  /// then b1, then a2 creates the `alpha`+`beta` group card (a2, b1, a1)
+  /// after `gamma` (c1, never recorded, hence the oldest).
   #[test]
   fn grouped_apps_form_one_card_in_minimize_order() {
     let a1 = minimized_window_with_app("a1", "alpha");
@@ -606,6 +625,7 @@ mod tests {
     let snapshot = build_snapshot(
       &root,
       &order,
+      &mut crate::stage_manager::card_order::CardOrder::new(),
       &groups,
       &HashSet::new(),
       &enabled_config(),
@@ -613,23 +633,23 @@ mod tests {
     let strip = &snapshot.monitors[0];
 
     assert_eq!(strip.cards.len(), 2);
+    assert_eq!(strip.cards[0].app_keys, vec!["gamma".to_string()]);
+    assert_eq!(window_ids(&strip.cards[0]), vec![c1.id()]);
+
     assert_eq!(
-      strip.cards[0].app_keys,
+      strip.cards[1].app_keys,
       vec!["alpha".to_string(), "beta".to_string()]
     );
     assert_eq!(
-      window_ids(&strip.cards[0]),
+      window_ids(&strip.cards[1]),
       vec![a2.id(), b1.id(), a1.id()]
     );
-    let group_window_apps: Vec<String> = strip.cards[0]
+    let group_window_apps: Vec<String> = strip.cards[1]
       .windows
       .iter()
       .map(|window| window.app_key.clone())
       .collect();
     assert_eq!(group_window_apps, vec!["alpha", "beta", "alpha"]);
-
-    assert_eq!(strip.cards[1].app_keys, vec!["gamma".to_string()]);
-    assert_eq!(window_ids(&strip.cards[1]), vec![c1.id()]);
   }
 
   /// A group card lists only the applications of the group that currently
@@ -657,6 +677,7 @@ mod tests {
     let snapshot = build_snapshot(
       &root,
       &MinimizeOrder::new(),
+      &mut crate::stage_manager::card_order::CardOrder::new(),
       &groups,
       &HashSet::new(),
       &enabled_config(),
@@ -840,6 +861,7 @@ mod tests {
     let snapshot = build_snapshot(
       &root,
       &MinimizeOrder::new(),
+      &mut crate::stage_manager::card_order::CardOrder::new(),
       &AppGroups::new(),
       &live_cards,
       &enabled_config(),

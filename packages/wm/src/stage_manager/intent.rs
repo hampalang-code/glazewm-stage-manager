@@ -15,6 +15,7 @@ use crate::{
     window::update_window_state,
   },
   models::{RootContainer, WindowContainer},
+  stage_manager::StageManager,
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
   wm::WindowManager,
@@ -158,6 +159,32 @@ fn card_windows_in_tree(
     .filter_map(|window_id| state.container_by_id(*window_id))
     .filter_map(|container| container.as_window_container().ok())
     .collect()
+}
+
+/// The strip the card with the windows `window_ids` is shown on: the
+/// monitor of its first window that is still in the tree.
+fn card_strip(
+  root: &RootContainer,
+  window_ids: &[Uuid],
+) -> Option<String> {
+  front_window(root, window_ids)
+    .and_then(|window| StageManager::strip_of(&window))
+}
+
+/// The strip the card of the applications `app_keys` is shown on: the
+/// monitor of its first minimized window in the tree.
+fn card_strip_of_apps(
+  root: &RootContainer,
+  app_keys: &[String],
+) -> Option<String> {
+  root
+    .descendants()
+    .filter_map(|container| container.as_window_container().ok())
+    .filter(|window| window.state() == WindowState::Minimized)
+    .find(|window| {
+      app_keys.contains(&window.native_properties().process_name)
+    })
+    .and_then(|window| StageManager::strip_of(&window))
 }
 
 /// Plans the restore half of a stage switch: the card's windows are
@@ -317,8 +344,12 @@ pub fn windows_to_minimize_for(
 ///
 /// The minimized windows are recorded beforehand
 /// ([`StageManager::note_switch_minimized`](crate::stage_manager::StageManager::note_switch_minimized)),
-/// so their minimize keeps their applications in their groups. Focus stays
-/// on the entering window. The caller syncs the WM afterwards.
+/// so their minimize keeps their applications in their groups, and the
+/// cards they create take the slot of the card the entering window came
+/// from, when it did ([`StageManager::expect_card_swap`]). The strips see
+/// the switch in one snapshot
+/// ([`StageManager::hold_snapshots`](crate::stage_manager::StageManager::hold_snapshots)).
+/// Focus stays on the entering window. The caller syncs the WM afterwards.
 pub fn switch_stage_to_entering(
   state: &mut WmState,
   window: &WindowContainer,
@@ -327,16 +358,21 @@ pub fn switch_stage_to_entering(
   let to_minimize = windows_to_minimize_for(state, window);
 
   if to_minimize.is_empty() {
+    state.stage_manager.release_snapshots();
     return Ok(());
   }
 
   let window_ids: Vec<Uuid> =
     to_minimize.iter().map(WindowContainer::id).collect();
   state.stage_manager.note_switch_minimized(&window_ids);
+  state.stage_manager.hold_snapshots();
+  state.stage_manager.expect_card_swap(&to_minimize);
 
   for other in to_minimize {
     update_window_state(other, WindowState::Minimized, state, config)?;
   }
+
+  state.stage_manager.release_snapshots();
 
   state.unmanaged_or_minimized_timestamp = Some(Instant::now());
 
@@ -456,6 +492,16 @@ pub(crate) fn window_restored_with_foreground(
   // The window stops being a card here, whatever happens below.
   let was_live_card = state.stage_manager.take_live_card(window.id());
 
+  // A card whose last minimized window returns to the stage hands its
+  // slot to the applications the switch minimizes; the strips see the
+  // exchange in one snapshot.
+  if is_entering(state, window, &config.value.stage_manager)
+    && card_leaves_with(state, window)
+  {
+    state.stage_manager.vacate_window_card(window);
+    state.stage_manager.hold_snapshots();
+  }
+
   enter_stage(window, state, config, foreground);
 
   let Some(workspace) = window.workspace() else {
@@ -492,6 +538,33 @@ pub(crate) fn window_restored_with_foreground(
   state
     .stage_manager
     .fly_from_card(&device_name, window.id(), to_rect);
+}
+
+/// Whether the card leaves the strip with `window`: `window` is already
+/// visible, and no other window of the card's stage applications is
+/// minimized on its workspace. A card whose other windows are still
+/// minimized keeps its slot.
+fn card_leaves_with(state: &WmState, window: &WindowContainer) -> bool {
+  let Some(workspace) = window.workspace() else {
+    return false;
+  };
+
+  let key = state
+    .stage_manager
+    .card_key_of(&window.native_properties().process_name);
+
+  let other_minimized = workspace
+    .descendant_focus_order()
+    .filter_map(|container| container.as_window_container().ok())
+    .filter(|other| other.state() == WindowState::Minimized)
+    .any(|other| {
+      state
+        .stage_manager
+        .card_key_of(&other.native_properties().process_name)
+        == key
+    });
+
+  !other_minimized
 }
 
 /// Re-checks the entering windows against the OS foreground, run by the
@@ -604,6 +677,17 @@ pub fn apply_intent(
 ) -> Result<()> {
   match intent {
     StageIntent::UngroupCard { app_keys } => {
+      // The group card splits in place: the cards of its applications
+      // take its slot, in the order their windows were minimized.
+      if let Some(strip) =
+        card_strip_of_apps(&wm.state.root_container, app_keys)
+      {
+        wm.state.stage_manager.vacate_card_slot(&strip, app_keys);
+        let split: Vec<Vec<String>> =
+          app_keys.iter().map(|key| vec![key.clone()]).collect();
+        wm.state.stage_manager.expect_card_keys(&strip, split);
+      }
+
       wm.state.stage_manager.ungroup(app_keys);
       sync_strips(wm, config)
     }
@@ -613,7 +697,19 @@ pub fn apply_intent(
     } => {
       let visible_apps =
         stage_group_keys(&wm.state.root_container, window_ids);
-      wm.state.stage_manager.group(app_keys, &visible_apps);
+      // The grouped card takes the dragged card's slot.
+      if let Some(strip) = card_strip(&wm.state.root_container, window_ids)
+      {
+        wm.state.stage_manager.vacate_card_slot(&strip, app_keys);
+        wm.state.stage_manager.group(app_keys, &visible_apps);
+        let group_key = wm.state.stage_manager.card_key_of(&app_keys[0]);
+        wm.state
+          .stage_manager
+          .expect_card_keys(&strip, vec![group_key]);
+      } else {
+        wm.state.stage_manager.group(app_keys, &visible_apps);
+      }
+
       run_commands(intent, wm, config)?;
       sync_strips(wm, config)
     }
@@ -628,10 +724,14 @@ pub fn apply_intent(
 /// A switch first records the windows its planned `SetMinimized`
 /// commands will minimize, so their minimize events keep their
 /// applications in their groups (see
-/// `StageManager::window_minimized`), and afterwards restarts the focus
-/// override. The windows a switch or an add-to-stage restores form the
-/// stage themselves, so their entering marks are dropped: their focus
-/// events never switch the stage again.
+/// `StageManager::window_minimized`), hands the clicked card's slot to
+/// the cards the switch creates (see
+/// `StageManager::vacate_card_slot`/`expect_card_swap`), and afterwards
+/// restarts the focus override. The strips see the exchange in one
+/// snapshot: the switch holds them while its windows are still a card
+/// and releases them here. The windows a switch or an add-to-stage
+/// restore form the stage themselves, so their entering marks are
+/// dropped: their focus events never switch the stage again.
 fn run_commands(
   intent: &StageIntent,
   wm: &mut WindowManager,
@@ -656,6 +756,26 @@ fn run_commands(
       .collect();
 
     wm.state.stage_manager.note_switch_minimized(&minimized);
+    wm.state.stage_manager.hold_snapshots();
+
+    if let StageIntent::SwitchToCard {
+      app_keys,
+      window_ids,
+    } = intent
+    {
+      if let Some(strip) = card_strip(&wm.state.root_container, window_ids)
+      {
+        wm.state.stage_manager.vacate_card_slot(&strip, app_keys);
+      }
+    }
+
+    let windows: Vec<WindowContainer> = minimized
+      .iter()
+      .filter_map(|window_id| wm.state.container_by_id(*window_id))
+      .filter_map(|container| container.as_window_container().ok())
+      .collect();
+
+    wm.state.stage_manager.expect_card_swap(&windows);
   }
 
   for (command, subject_container_id) in commands {
@@ -666,6 +786,8 @@ fn run_commands(
 
   if is_switch {
     wm.state.unmanaged_or_minimized_timestamp = Some(Instant::now());
+    wm.state.stage_manager.release_snapshots();
+    sync_strips(wm, config)?;
   }
 
   Ok(())
@@ -694,7 +816,8 @@ mod tests {
   use crate::{
     commands::container::{attach_container, set_focused_descendant},
     models::{
-      Monitor, NonTilingWindow, RootContainer, TilingWindow, Workspace,
+      Monitor, NonTilingWindow, RootContainer, TilingWindow,
+      WindowContainer, Workspace,
     },
     stage_manager::intent::{
       commands_for, enter_stage, is_entering,
@@ -1538,6 +1661,120 @@ mod tests {
     assert_eq!(state.focused_container().unwrap().id(), beta.id());
     assert!(state.unmanaged_or_minimized_timestamp.is_none());
     assert!(state.stage_manager.take_entering(alpha.id()));
+  }
+
+  /// Stage applications of the cards of the first strip, in slot order.
+  fn card_apps_of(
+    state: &mut WmState,
+    config: &UserConfig,
+  ) -> Vec<String> {
+    state
+      .stage_manager
+      .snapshot_of(&state.root_container, &config.value.stage_manager)
+      .monitors[0]
+      .cards
+      .iter()
+      .map(|card| card.stage_app_keys.join("+"))
+      .collect()
+  }
+
+  /// A restored card hands its slot to the cards the stage switch
+  /// creates: `delta` and `alpha` are cards, `alpha` returns to the stage
+  /// and the switch minimizes `beta` (tiling) and `gamma` (floating),
+  /// whose cards take `alpha`'s slot in the order they were minimized.
+  #[test]
+  fn restored_card_hands_its_slot_to_the_switches_new_cards() {
+    let (mut state, alpha, beta, gamma, config) = restored_tree();
+    let delta = TilingWindow::mock()
+      .title("delta".to_string())
+      .process_name("delta".to_string())
+      .call();
+    let workspace = alpha.workspace().expect("workspace");
+    attach_container(&delta.clone().into(), &workspace.into(), None)
+      .unwrap();
+
+    delta.set_state(WindowState::Minimized);
+    state.stage_manager.record_minimized(delta.id());
+    alpha.set_state(WindowState::Minimized);
+    state.stage_manager.record_minimized(alpha.id());
+    state
+      .stage_manager
+      .sync(&state.root_container, &config.value.stage_manager);
+    assert_eq!(card_apps_of(&mut state, &config), vec!["delta", "alpha"]);
+
+    // `alpha` is restored and focused: the switch runs right away and
+    // requests the minimizes (a mock handle cannot be minimized natively,
+    // so the OS events are simulated).
+    alpha.set_state(WindowState::Tiling);
+    set_focused_descendant(&alpha.clone().into(), None);
+    window_restored(&alpha.clone().into(), &mut state, &config);
+    assert!(state.unmanaged_or_minimized_timestamp.is_some());
+
+    for window in
+      [beta.clone().into(), gamma.clone().into()] as [WindowContainer; 2]
+    {
+      window.set_state(WindowState::Minimized);
+      state.stage_manager.record_minimized(window.id());
+    }
+
+    assert_eq!(
+      card_apps_of(&mut state, &config),
+      vec!["delta", "beta", "gamma"],
+      "the switch's cards take the restored card's slot"
+    );
+  }
+
+  /// A card whose other windows are still minimized keeps its slot when
+  /// one of its windows returns to the stage: the switch's cards are
+  /// appended.
+  #[test]
+  fn card_with_other_minimized_windows_keeps_its_slot() {
+    let (mut state, alpha, beta, gamma, config) = restored_tree();
+    let delta = TilingWindow::mock()
+      .title("delta".to_string())
+      .process_name("delta".to_string())
+      .call();
+    let alpha2 = TilingWindow::mock()
+      .title("alpha2".to_string())
+      .process_name("alpha".to_string())
+      .call();
+    let workspace = alpha.workspace().expect("workspace");
+    attach_container(
+      &delta.clone().into(),
+      &workspace.clone().into(),
+      None,
+    )
+    .unwrap();
+    attach_container(&alpha2.clone().into(), &workspace.into(), None)
+      .unwrap();
+
+    delta.set_state(WindowState::Minimized);
+    state.stage_manager.record_minimized(delta.id());
+    alpha.set_state(WindowState::Minimized);
+    state.stage_manager.record_minimized(alpha.id());
+    alpha2.set_state(WindowState::Minimized);
+    state.stage_manager.record_minimized(alpha2.id());
+    state
+      .stage_manager
+      .sync(&state.root_container, &config.value.stage_manager);
+    assert_eq!(card_apps_of(&mut state, &config), vec!["delta", "alpha"]);
+
+    alpha.set_state(WindowState::Tiling);
+    set_focused_descendant(&alpha.clone().into(), None);
+    window_restored(&alpha.clone().into(), &mut state, &config);
+
+    for window in
+      [beta.clone().into(), gamma.clone().into()] as [WindowContainer; 2]
+    {
+      window.set_state(WindowState::Minimized);
+      state.stage_manager.record_minimized(window.id());
+    }
+
+    assert_eq!(
+      card_apps_of(&mut state, &config),
+      vec!["delta", "alpha", "beta", "gamma"],
+      "the card stays, the switch's cards are appended"
+    );
   }
 
   /// A newly managed window that enters the stage switches the stage at

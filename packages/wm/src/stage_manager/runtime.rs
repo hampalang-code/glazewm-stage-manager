@@ -10,7 +10,7 @@ use std::{
   panic::{catch_unwind, AssertUnwindSafe},
   sync::{
     mpsc::{self, Receiver, Sender},
-    Arc, Once, OnceLock,
+    Arc, OnceLock,
   },
   thread::{self, JoinHandle},
   time::{Duration, Instant},
@@ -743,6 +743,12 @@ struct StripState {
   /// Live capture sessions per window.
   captures: HashMap<Uuid, WindowCaptureSession>,
 
+  /// Whether borderless (yellow-border-free) capture is available on this
+  /// OS. When false (consumer Windows 10), only cloaked live cards are
+  /// captured; visible windows get no session, because their capture
+  /// session would draw the yellow border around them.
+  borderless: bool,
+
   /// Still pictures per window.
   stills: HashMap<Uuid, Still>,
 
@@ -803,17 +809,21 @@ impl StripState {
     strip: MonitorStrip,
     waker: Arc<OnceLock<StripWaker>>,
   ) -> Result<Self, Error> {
-    static BORDERLESS: Once = Once::new();
+    static BORDERLESS: OnceLock<bool> = OnceLock::new();
 
     let surface = Surface::new(&config, &strip, &waker)?;
 
     // Borderless (yellow-border-free) capture is requested once per
     // process; the first strip thread to start does it on its own thread
-    // so the WM thread is never blocked.
-    BORDERLESS.call_once(|| {
-      if let Err(err) = stage_capture::request_borderless() {
+    // so the WM thread is never blocked. Without it (consumer Windows
+    // 10), the strip only captures cloaked live cards: their indicator
+    // border is not visible on screen, while a visible window's session
+    // would draw a yellow border around it.
+    let borderless = *BORDERLESS.get_or_init(|| {
+      stage_capture::request_borderless().unwrap_or_else(|err| {
         warn!("Failed to request borderless window capture: {err}");
-      }
+        false
+      })
     });
 
     let presenter =
@@ -823,6 +833,7 @@ impl StripState {
 
     let mut state = Self {
       captures: HashMap::new(),
+      borderless,
       stills: HashMap::new(),
       placeholder_card: None,
       icons: HashMap::new(),
@@ -930,6 +941,13 @@ impl StripState {
     };
 
     let card_rect = self.presenter.card_front_rect(request.window_id);
+
+    if !self.borderless && request.kind == FlightKind::OutOfCard {
+      // The window is about to be uncloaked. Close its cloaked live-card
+      // session first: an active session would draw the yellow capture
+      // border around the visible window.
+      self.captures.remove(&request.window_id);
+    }
 
     self.flights.push(Flight {
       window_id: request.window_id,
@@ -1427,14 +1445,14 @@ impl StripState {
     }
   }
 
-  /// Closes sessions of windows that are no longer live windows.
+  /// IDs of the windows that get a capture session.
+  fn capture_window_ids(&self) -> HashSet<Uuid> {
+    capture_window_ids(&self.strip, self.borderless)
+  }
+
+  /// Closes sessions of windows that are no longer captured.
   fn retarget_captures(&mut self) {
-    let live: HashSet<Uuid> = self
-      .strip
-      .live_windows
-      .iter()
-      .map(|window| window.window_id)
-      .collect();
+    let live = self.capture_window_ids();
 
     let closed: Vec<Uuid> = self
       .captures
@@ -1448,17 +1466,19 @@ impl StripState {
     }
   }
 
-  /// Starts the missing live capture sessions of live windows. Windows
-  /// backing off from a failed capture are skipped until their retry is
-  /// due.
+  /// Starts the missing live capture sessions of captured windows.
+  /// Windows backing off from a failed capture are skipped until their
+  /// retry is due.
   fn start_captures(&mut self) {
     let now = Instant::now();
+    let wanted = self.capture_window_ids();
 
     let live: Vec<Uuid> = self
       .strip
       .live_windows
       .iter()
       .map(|window| window.window_id)
+      .filter(|window_id| wanted.contains(window_id))
       .filter(|window_id| !self.captures.contains_key(window_id))
       .filter(|window_id| {
         self
@@ -1500,6 +1520,7 @@ impl StripState {
       hwnd,
       &self.surface.canvas.d3d_device(),
       on_frame,
+      self.borderless,
     );
 
     match started {
@@ -1643,6 +1664,8 @@ impl StripState {
     self.render.animating = frame.is_animating || !self.flights.is_empty();
 
     let (offset_x, offset_y) = self.strip_offset();
+    self.update_input_region(&ops, (offset_x, offset_y));
+
     let painter = FramePainter {
       stills: &self.stills,
       placeholder: self
@@ -1711,10 +1734,46 @@ impl StripState {
       .collect()
   }
 
-  /// Shows the overlay window once a frame was rendered, and hides it
-  /// while the strip is invisible or the WM is paused.
+  /// Applies the frame's input region to the overlay window.
+  ///
+  /// While a card is dragged, the whole (enlarged) window stays
+  /// interactive and has no region. Otherwise the region is the union of
+  /// the frame's drawn bounds and the visible cards' hit rectangles, so
+  /// every point outside them passes clicks through to the window
+  /// underneath (e.g. the desktop). The region is applied before the
+  /// frame is committed, because it clips drawing as well as input.
+  fn update_input_region(&self, ops: &[DrawOp], offset: (i32, i32)) {
+    let result = if self.presenter.is_dragging() {
+      self.surface.window.clear_input_region()
+    } else {
+      let rects = input_region_rects(
+        ops,
+        &self.presenter.interactive_rects(),
+        offset,
+      );
+
+      self.surface.window.set_input_region(&rects)
+    };
+
+    if let Err(err) = result {
+      warn!(
+        "Stage strip for monitor {}: could not update the input region: \
+         {err}",
+        self.device_name()
+      );
+    }
+  }
+
+  /// Shows the overlay window once a frame was rendered when the strip
+  /// has something to draw — cards, a card fading out, a dragged card, or
+  /// a flight — and hides it (clearing the input region) while the strip
+  /// is invisible, the WM is paused, or there is nothing to draw.
   fn update_visibility(&mut self) {
-    let want_visible = self.presenter.is_strip_visible() && !self.paused;
+    let has_content = self.presenter.has_content()
+      || self.presenter.is_dragging()
+      || !self.flights.is_empty();
+    let want_visible =
+      self.presenter.is_strip_visible() && !self.paused && has_content;
 
     if want_visible && !self.render.shown {
       if let Err(err) = self.surface.window.show() {
@@ -1728,6 +1787,15 @@ impl StripState {
       self.render.shown = true;
     } else if self.render.shown && !want_visible {
       self.surface.window.hide();
+
+      if let Err(err) = self.surface.window.clear_input_region() {
+        debug!(
+          "Stage strip for monitor {}: could not clear the input region: \
+           {err}",
+          self.device_name()
+        );
+      }
+
       self.render.shown = false;
     }
   }
@@ -1812,7 +1880,16 @@ fn store_still(
 fn rebuild_after_device_loss(
   state: StripState,
 ) -> Result<StripState, Error> {
-  let (mut presenter, config, strip, waker, paused, shown, surface) = {
+  let (
+    mut presenter,
+    config,
+    strip,
+    waker,
+    paused,
+    shown,
+    surface,
+    borderless,
+  ) = {
     let StripState {
       presenter,
       config,
@@ -1821,6 +1898,7 @@ fn rebuild_after_device_loss(
       paused,
       render,
       surface,
+      borderless,
       ..
     } = state;
 
@@ -1832,6 +1910,7 @@ fn rebuild_after_device_loss(
       paused,
       render.shown,
       surface,
+      borderless,
     )
   };
 
@@ -1853,6 +1932,7 @@ fn rebuild_after_device_loss(
 
   Ok(StripState {
     captures: HashMap::new(),
+    borderless,
     stills: HashMap::new(),
     placeholder_card: None,
     icons: HashMap::new(),
@@ -1902,6 +1982,76 @@ fn window_rect(config: &StageManagerConfig, strip: &MonitorStrip) -> Rect {
   };
 
   Rect::from_xy(x, working_area.top, width, working_area.height())
+}
+
+/// Padding of every input-region rectangle, in physical pixels, so the
+/// anti-aliased edges of drawn cards and icons are never clipped by the
+/// window region.
+const INPUT_REGION_PADDING: i32 = 1;
+
+/// Window-local rectangles that make up the strip window's input region
+/// for a frame with the given drawing instructions and interactive (card
+/// hit) rectangles, both in strip-local coordinates.
+///
+/// The region is the union of everything the frame draws — each card
+/// layer scaled about its center, app icons, and close buttons — and
+/// every visible card's hit rectangle, so nothing drawn is clipped (the
+/// window region clips drawing and input together) and every clickable
+/// card keeps receiving input regardless of its appear animation. The
+/// stage highlight is ignored: it is only drawn while a card is dragged,
+/// when the whole window stays interactive instead of being shaped.
+///
+/// The rectangles are translated by `offset` (the strip rect minus the
+/// window rect, non-zero for an enlarged right-docked strip) and padded
+/// by [`INPUT_REGION_PADDING`] on every side.
+fn input_region_rects(
+  ops: &[DrawOp],
+  hit_rects: &[Rect],
+  offset: (i32, i32),
+) -> Vec<Rect> {
+  let mut rects = Vec::with_capacity(ops.len() + hit_rects.len());
+
+  for op in ops {
+    match op {
+      DrawOp::Card { rect, scale, .. } => {
+        rects.push(scaled_bounds(rect, *scale));
+      }
+      DrawOp::AppIcon { rect, .. } | DrawOp::CloseButton { rect, .. } => {
+        rects.push(rect.clone());
+      }
+      DrawOp::StageHighlight { .. } => {}
+    }
+  }
+
+  rects.extend_from_slice(hit_rects);
+
+  rects
+    .into_iter()
+    .map(|rect| {
+      Rect::from_ltrb(
+        rect.left + offset.0 - INPUT_REGION_PADDING,
+        rect.top + offset.1 - INPUT_REGION_PADDING,
+        rect.right + offset.0 + INPUT_REGION_PADDING,
+        rect.bottom + offset.1 + INPUT_REGION_PADDING,
+      )
+    })
+    .collect()
+}
+
+/// Integer bounds of a card layer drawn with the given scale: the layer
+/// rectangle scaled about its center (the same scaling the renderer
+/// applies), rounded outwards to whole pixels.
+// LINT: Pixel coordinates fit in `f32`; the casts are bounded.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn scaled_bounds(rect: &Rect, scale: f32) -> Rect {
+  let scaled = scaled_rect(rect, scale);
+
+  Rect::from_ltrb(
+    scaled.left.floor() as i32,
+    scaled.top.floor() as i32,
+    scaled.right.ceil() as i32,
+    scaled.bottom.ceil() as i32,
+  )
 }
 
 /// Geometry of the strip: its reserved size and the monitor's working
@@ -2275,9 +2425,38 @@ fn dark_surface(opacity: f32) -> CanvasColor {
   CanvasColor::new(base.r, base.g, base.b, base.a * opacity)
 }
 
+/// IDs of the windows that get a capture session.
+///
+/// With borderless capture, every live window of the displayed workspace
+/// (non-minimized windows and live cards) is captured, so its still is
+/// fresh when it minimizes. Without borderless capture (consumer Windows
+/// 10), only live cards are captured: a visible window's session would
+/// draw the yellow capture border around it, while a cloaked live card's
+/// session draws no visible border.
+fn capture_window_ids(
+  strip: &MonitorStrip,
+  borderless: bool,
+) -> HashSet<Uuid> {
+  let live = strip.live_windows.iter().map(|window| window.window_id);
+
+  if borderless {
+    return live.collect();
+  }
+
+  let cards: HashSet<Uuid> = strip
+    .cards
+    .iter()
+    .flat_map(|card| card.windows.iter())
+    .map(|window| window.window_id)
+    .collect();
+
+  live.filter(|window_id| cards.contains(window_id)).collect()
+}
+
 #[cfg(test)]
 mod tests {
   use std::{
+    collections::HashSet,
     fs,
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
@@ -2292,9 +2471,12 @@ mod tests {
   use wm_common::{ParsedConfig, StageManagerConfig, WindowState};
   use wm_platform::{
     Dispatcher, NativeWindow, NativeWindowWindowsExt, Point, Rect,
+    WindowId,
   };
 
-  use super::strip_local_cursor;
+  use super::{
+    capture_window_ids, input_region_rects, strip_local_cursor,
+  };
   use crate::{
     commands::container::attach_container,
     models::{
@@ -2305,7 +2487,11 @@ mod tests {
       design_unit,
       intent::{self, StageIntent},
       layout::{Scroll, StripLayout},
+      presenter::DrawOp,
       reserved_width, scaled,
+      snapshot::{
+        CardSnapshot, CardWindowSnapshot, LiveWindowSnapshot, MonitorStrip,
+      },
       visuals::{
         CARD_HEIGHT, CLOSE_BUTTON_INSET, CLOSE_BUTTON_SIZE,
         STACK_STEP_RATIO, STAGE_HIGHLIGHT_WIDTH,
@@ -2337,6 +2523,170 @@ mod tests {
     assert_eq!(
       strip_local_cursor(&Point { x: 112, y: 116 }, &primary),
       (112, 116)
+    );
+  }
+
+  /// Whether any of the rectangles contains the point.
+  fn covers(rects: &[Rect], x: i32, y: i32) -> bool {
+    rects
+      .iter()
+      .any(|rect| rect.contains_point(&Point { x, y }))
+  }
+
+  /// A card layer op with the given rectangle and scale, otherwise at
+  /// rest.
+  fn card_op(rect: Rect, scale: f32) -> DrawOp {
+    DrawOp::Card {
+      window_id: uuid::Uuid::new_v4(),
+      rect,
+      tilt_deg: 0.0,
+      scale,
+      opacity: 1.0,
+      has_picture: true,
+      blur: false,
+      is_front: true,
+    }
+  }
+
+  /// The input region is the union of everything a frame draws (cards
+  /// scaled about their centre, app icons, close buttons) and the visible
+  /// cards' hit rectangles, so nothing drawn is clipped by the region and
+  /// every clickable card keeps receiving input.
+  #[test]
+  fn input_region_covers_drawn_bounds_and_hit_rects() {
+    let hit = Rect::from_xy(24, 45, 176, 154);
+    let ops = vec![
+      card_op(Rect::from_xy(24, 63, 176, 112), 1.06),
+      DrawOp::AppIcon {
+        window_id: uuid::Uuid::new_v4(),
+        rect: Rect::from_xy(16, 148, 38, 38),
+        opacity: 1.0,
+      },
+      DrawOp::CloseButton {
+        rect: Rect::from_xy(176, 67, 20, 20),
+        opacity: 1.0,
+      },
+    ];
+
+    let rects = input_region_rects(&ops, &[hit], (0, 0));
+
+    assert!(
+      covers(&rects, 100, 190),
+      "the hit margin below the card is interactive even where nothing \
+       is drawn"
+    );
+    assert!(
+      covers(&rects, 20, 100),
+      "a hovered card scaled 1.06 grows beyond its rest rect"
+    );
+    assert!(
+      covers(&rects, 18, 160),
+      "the app icon overhangs the card's left edge"
+    );
+    assert!(
+      !covers(&rects, 100, 40),
+      "blank strip area above the page is not part of the region"
+    );
+    assert!(
+      !covers(&rects, 100, 300),
+      "blank strip area below the page is not part of the region"
+    );
+  }
+
+  /// The input region is translated from strip-local into window-local
+  /// coordinates (the overlay window covers the working area while a
+  /// window flies), and every rectangle is padded by one pixel so
+  /// anti-aliased edges are never clipped.
+  #[test]
+  fn input_region_is_translated_and_padded() {
+    let ops = vec![card_op(Rect::from_xy(24, 63, 176, 112), 1.0)];
+
+    let rects = input_region_rects(&ops, &[], (1685, 0));
+
+    assert!(covers(&rects, 1685 + 24, 100));
+    assert!(
+      covers(&rects, 1685 + 23, 63),
+      "the region is padded by one pixel"
+    );
+    assert!(!covers(&rects, 1685 + 22, 63));
+    assert!(
+      !covers(&rects, 100, 100),
+      "left of the enlarged window's strip-local origin is not covered"
+    );
+  }
+
+  /// The stage highlight is ignored: it is only drawn while a card is
+  /// dragged, and a drag keeps the whole window interactive instead.
+  #[test]
+  fn input_region_ignores_the_stage_highlight() {
+    let ops = vec![DrawOp::StageHighlight {
+      rect: Rect::from_xy(235, 1, 1683, 1028),
+    }];
+
+    assert_eq!(input_region_rects(&ops, &[], (0, 0)), Vec::<Rect>::new());
+  }
+
+  /// A frame with nothing drawn and no cards has no input region: the
+  /// whole window passes clicks through until it is hidden.
+  #[test]
+  fn empty_frame_has_no_input_region() {
+    assert_eq!(input_region_rects(&[], &[], (0, 0)), Vec::<Rect>::new());
+  }
+
+  /// Without borderless capture (consumer Windows 10), only live cards
+  /// (windows that are both live windows and card windows) get a capture
+  /// session; visible windows do not, so their sessions cannot draw the
+  /// yellow capture border. With borderless capture every live window is
+  /// captured.
+  #[test]
+  fn capture_plan_without_borderless_capture_only_captures_live_cards() {
+    let visible = uuid::Uuid::new_v4();
+    let live_card = uuid::Uuid::new_v4();
+    let stowed_card = uuid::Uuid::new_v4();
+
+    let strip = MonitorStrip {
+      device_name: "\\\\.\\DISPLAY1".to_string(),
+      bounds: Rect::from_xy(0, 0, 1920, 1080),
+      working_area: Rect::from_xy(0, 0, 1920, 1040),
+      scale_factor: 1.0,
+      is_visible: true,
+      cards: vec![CardSnapshot {
+        app_keys: vec!["app".to_string()],
+        stage_app_keys: vec!["app".to_string()],
+        windows: vec![
+          CardWindowSnapshot {
+            window_id: live_card,
+            native_window_id: WindowId(1),
+            app_key: "app".to_string(),
+          },
+          CardWindowSnapshot {
+            window_id: stowed_card,
+            native_window_id: WindowId(2),
+            app_key: "app".to_string(),
+          },
+        ],
+      }],
+      live_windows: vec![
+        LiveWindowSnapshot {
+          window_id: visible,
+          native_window_id: WindowId(3),
+        },
+        LiveWindowSnapshot {
+          window_id: live_card,
+          native_window_id: WindowId(1),
+        },
+      ],
+    };
+
+    assert_eq!(
+      capture_window_ids(&strip, false),
+      HashSet::from([live_card]),
+      "without borderless capture only the live card is captured"
+    );
+    assert_eq!(
+      capture_window_ids(&strip, true),
+      HashSet::from([visible, live_card]),
+      "with borderless capture every live window is captured"
     );
   }
 
@@ -2577,6 +2927,7 @@ public static class Probe {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd, StringBuilder sb, int n);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
+  [DllImport("user32.dll")] public static extern int GetWindowRgnBox(IntPtr hwnd, out RECT r);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   public static uint ForegroundPid() {
     uint pid;
@@ -2586,6 +2937,13 @@ public static class Probe {
   public static string RectStr(IntPtr hwnd) {
     RECT r;
     GetWindowRect(hwnd, out r);
+    return r.Left + "," + r.Top + "," + (r.Right - r.Left) + "," + (r.Bottom - r.Top);
+  }
+  public static string RegionStr(IntPtr hwnd) {
+    RECT r;
+    int type = GetWindowRgnBox(hwnd, out r);
+    if (type == 0) return "none";
+    if (type == 1) return "empty";
     return r.Left + "," + r.Top + "," + (r.Right - r.Left) + "," + (r.Bottom - r.Top);
   }
   public static IntPtr Find(uint pid) {
@@ -2609,7 +2967,7 @@ while ($sw.Elapsed.TotalSeconds -lt $timeoutSec) {
   if ($h -ne [IntPtr]::Zero) {
     $visible = [Probe]::IsWindowVisible($h)
     if (($wantVisible -eq 1 -and $visible) -or ($wantVisible -eq 0 -and -not $visible)) {
-      "OK HWND=$h VISIBLE=$visible RECT=$([Probe]::RectStr($h)) FG=$([Probe]::GetForegroundWindow()) FG_OURS=$([Probe]::ForegroundPid() -eq [uint32]$targetPid)"
+      "OK HWND=$h VISIBLE=$visible RECT=$([Probe]::RectStr($h)) REGION=$([Probe]::RegionStr($h)) FG=$([Probe]::GetForegroundWindow()) FG_OURS=$([Probe]::ForegroundPid() -eq [uint32]$targetPid)"
       exit 0
     }
   }
@@ -3113,6 +3471,18 @@ Set-Content -Path "$dir\flight_done" -Value "done"
   fn probe_rect(dir: &Path) -> Rect {
     let output = probe(dir, Some(true));
     parse_rect(value_of(&output, "RECT"))
+  }
+
+  /// Bounding box of the visible strip window's input region (in
+  /// window-local coordinates), or `None` while the window has no region
+  /// (the whole window rectangle is interactive).
+  fn probe_region(dir: &Path) -> Option<Rect> {
+    let output = probe(dir, Some(true));
+
+    match value_of(&output, "REGION") {
+      "none" | "empty" => None,
+      values => Some(parse_rect(values)),
+    }
   }
 
   /// A drag whose helper process keeps the left button down until
@@ -3630,7 +4000,7 @@ Set-Content -Path "$dir\flight_done" -Value "done"
   }
 
   /// Strip-local front card rects the smoke test phases expect: the first
-  /// (PowerShell) and second (placeholder) card of the two-card page, and
+  /// (placeholder) and second (PowerShell) card of the two-card page, and
   /// the single card of the one-card page.
   ///
   /// The front card sits at the bottom of the slot box (which holds the
@@ -3749,7 +4119,10 @@ Set-Content -Path "$dir\flight_done" -Value "done"
     let strip_hwnd: isize =
       value_of(&probe_output, "HWND").parse().unwrap();
 
-    let (card_rect, placeholder_card_rect, group_card_rect) =
+    // The placeholder card (window C, minimized from the start) has the
+    // first slot; the PowerShell card is appended when its windows are
+    // minimized, so it gets the second one.
+    let (placeholder_card_rect, card_rect, group_card_rect) =
       expected_card_rects(
         &stage_config,
         &working_area,
@@ -3989,6 +4362,54 @@ Set-Content -Path "$dir\flight_done" -Value "done"
     );
   }
 
+  /// Verifies the click-through input region of the overlay window: with
+  /// cards on the strip, the window region covers only the drawn cards
+  /// and their hit rectangles — not the blank strip above and below the
+  /// page nor the side margins — so a hit test over the blank strip
+  /// reaches the window behind it (the desktop) while a card still
+  /// belongs to the strip.
+  fn verify_input_region(fixture: &mut Fixture) {
+    let dir = fixture.helper.dir.clone();
+    let strip_rect = fixture.strip_rect.clone();
+
+    let region =
+      probe_region(&dir).expect("the strip window should have a region");
+    println!("strip input region: {region:?}");
+
+    assert!(
+      region.height() < strip_rect.height(),
+      "the blank strip above and below the card page must be outside \
+       the input region, got {region:?} in strip {strip_rect:?}"
+    );
+    assert!(
+      region.width() < strip_rect.width(),
+      "the side margins must be outside the input region, got \
+       {region:?} in strip {strip_rect:?}"
+    );
+
+    let dispatcher = Dispatcher::mock();
+
+    let blank = Point {
+      x: strip_rect.x() + strip_rect.width() / 2,
+      y: strip_rect.y() + 4,
+    };
+    let over_blank = dispatcher.window_from_point(&blank).ok().flatten();
+    assert!(
+      over_blank
+        .is_none_or(|window| window.hwnd().0 != fixture.strip_hwnd),
+      "a hit test over the blank strip must not reach the strip window"
+    );
+
+    let card = card_body_point(fixture, &fixture.card_rect);
+    raise_strip_over(fixture.strip_hwnd, &card);
+    let over_card = dispatcher.window_from_point(&card).ok().flatten();
+    assert_eq!(
+      over_card.map(|window| window.hwnd().0),
+      Some(fixture.strip_hwnd),
+      "a hit test over a card must still reach the strip window"
+    );
+  }
+
   /// Verifies drag to stage: a drag released inside the strip emits
   /// nothing and leaves the overlay window at the strip rect; a drag
   /// released outside the working area (on the taskbar, so only the cursor
@@ -4059,6 +4480,10 @@ Set-Content -Path "$dir\flight_done" -Value "done"
       rect_during, working_area,
       "the overlay window must cover the working area while a card is \
        dragged"
+    );
+    assert!(
+      probe_region(&dir).is_none(),
+      "a dragged card keeps the whole enlarged window interactive"
     );
 
     // The stage outline runs along the stage's inner edge: the strip ends
@@ -4527,13 +4952,10 @@ Set-Content -Path "$dir\flight_done" -Value "done"
 
     // The window is both a card and a live window of the snapshot.
     fixture.sync();
-    let snapshot = crate::stage_manager::snapshot::build_snapshot(
-      &fixture.state.root_container,
-      fixture.state.stage_manager.minimize_order(),
-      fixture.state.stage_manager.groups(),
-      fixture.state.stage_manager.live_cards_set(),
-      &fixture.config,
-    );
+    let snapshot = fixture
+      .state
+      .stage_manager
+      .snapshot_of(&fixture.state.root_container, &fixture.config);
     let strip = &snapshot.monitors[0];
     assert!(
       strip
@@ -4644,11 +5066,117 @@ Set-Content -Path "$dir\flight_done" -Value "done"
     wait_until("window B to be uncloaked at the landing", || {
       !native_b.is_cloaked().unwrap_or(true)
     });
-    assert!(!native_b.is_minimized().unwrap());
+    // The native restore is asynchronous (`WPF_ASYNCWINDOWPLACEMENT`).
+    wait_until("window B to be natively restored at the landing", || {
+      !native_b.is_minimized().unwrap_or(true)
+    });
 
     if let WindowContainer::TilingWindow(window) = restored {
       fixture.window_b = window;
     }
+  }
+
+  /// Verifies the OS-initiated minimize of a window of the displayed
+  /// workspace (title bar, taskbar button): `handle_window_minimized`
+  /// converts the window to a live card by cloaking it and restoring it
+  /// natively — without activating it. An activating restore would make
+  /// the still-cloaked window the OS foreground window, and the
+  /// foreground event that follows is taken for an OS-initiated restore
+  /// by `handle_window_focused`: the card would come right back as a
+  /// window (observed on the real desktop: the card restored itself about
+  /// 12 ms after the minimize). The events the natively restored window
+  /// produces (minimize end, hidden, and a shown event while the window
+  /// is still cloaked) leave the live card alone.
+  fn verify_os_minimized_live_card(fixture: &mut Fixture) {
+    let _runtime_guard = fixture.runtime_handle.clone().enter();
+
+    let window_b: WindowContainer = fixture.window_b.clone().into();
+    let window_id = window_b.id();
+    let native_b = NativeWindow::from_handle(fixture.windows.hwnd_b);
+    assert!(!native_b.is_cloaked().unwrap());
+
+    // The OS minimizes window B natively, like a title-bar minimize does.
+    native_b.minimize().unwrap();
+    wait_until("window B to be minimized natively", || {
+      native_b.is_minimized().unwrap_or(false)
+    });
+
+    // The WM handles the OS minimize event.
+    crate::events::handle_window_minimized(
+      &native_b,
+      &mut fixture.state,
+      &fixture.user_config,
+    )
+    .unwrap();
+    fixture.sync();
+
+    // The native restore of the card must not activate the window: an
+    // activation makes the still-cloaked window the foreground window
+    // and fires the focus event `handle_window_focused` takes for an
+    // OS-initiated restore, which restores the card (observed on the real
+    // desktop). The foreground is sampled from the moment the conversion
+    // requested the restore, every 5 ms. Whether the OS lets the restore
+    // activate the window depends on the machine (on the real desktop it
+    // did; with the smoke test's helper it refuses the cloaked window),
+    // so this check is not always red for an activating restore — the
+    // follow-up events below are.
+    let mut became_foreground = false;
+    let deadline = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < deadline {
+      became_foreground |= fixture.state.dispatcher.focused_window().ok()
+        == Some(native_b.clone());
+
+      thread::sleep(Duration::from_millis(5));
+    }
+
+    let card = fixture
+      .state
+      .container_by_id(window_id)
+      .unwrap()
+      .as_window_container()
+      .unwrap();
+    assert_eq!(card.state(), WindowState::Minimized);
+    assert!(
+      fixture.state.stage_manager.is_live_card(window_id),
+      "an OS-initiated minimize becomes a live card"
+    );
+    wait_until("window B to be cloaked and restored natively", || {
+      native_b.is_cloaked().unwrap_or(false)
+        && !native_b.is_minimized().unwrap_or(true)
+    });
+    assert!(
+      !became_foreground,
+      "restoring the live card natively must not activate it"
+    );
+
+    // The events the natively restored window produces still arrive:
+    // none of them restores the card. A shown event for a still-cloaked
+    // live card is not an uncloak either.
+    crate::events::handle_window_minimize_ended(
+      &native_b,
+      &mut fixture.state,
+      &fixture.user_config,
+    )
+    .unwrap();
+    crate::events::handle_window_hidden(
+      &native_b,
+      &mut fixture.state,
+      &fixture.user_config,
+    )
+    .unwrap();
+    crate::events::handle_window_shown(
+      native_b.clone(),
+      &mut fixture.state,
+      &mut fixture.user_config,
+    )
+    .unwrap();
+    assert!(
+      fixture.state.stage_manager.is_live_card(window_id),
+      "follow-up events leave the live card alone"
+    );
+    assert_eq!(card.state(), WindowState::Minimized);
+
+    restore_live_card(fixture, window_id);
   }
 
   /// A running flight probe helper: it waits for a `go` file and then
@@ -5120,28 +5648,29 @@ Set-Content -Path "$dir\flight_done" -Value "done"
 
     assert_switched_states(fixture, &window_e, flight_window);
 
-    // The strip shows the switched window's card (its captured still, not
-    // a placeholder) first, ahead of the group card.
-    let snapshot = crate::stage_manager::snapshot::build_snapshot(
-      &fixture.state.root_container,
-      fixture.state.stage_manager.minimize_order(),
-      fixture.state.stage_manager.groups(),
-      fixture.state.stage_manager.live_cards_set(),
-      &fixture.config,
-    );
+    // The strip keeps the group card in its slot and appends the switched
+    // window's card after it (a new window entering minimizes without a
+    // card leaving); that card shows its captured still, not a
+    // placeholder.
+    let snapshot = fixture
+      .state
+      .stage_manager
+      .snapshot_of(&fixture.state.root_container, &fixture.config);
     let cards = &snapshot.monitors[0].cards;
-    assert_eq!(cards.len(), 2, "the flight card and the group card");
-    assert_eq!(cards[0].app_keys, vec!["flight-app".to_string()]);
-    assert_eq!(cards[0].windows[0].window_id, flight_window.id());
+    assert_eq!(cards.len(), 2, "the group card and the flight card");
     assert_eq!(
-      cards[1].app_keys,
+      cards[0].app_keys,
       vec!["placeholder-app".to_string(), "powershell".to_string()]
     );
+    assert_eq!(cards[1].app_keys, vec!["flight-app".to_string()]);
+    assert_eq!(cards[1].windows[0].window_id, flight_window.id());
 
     let shot = screenshot(&dir, &fixture.strip_rect);
-    let brightness =
-      mean_brightness(&shot, &placeholder_sample(&fixture.card_rect));
-    println!("automatic switch first card brightness: {brightness:.1}");
+    let brightness = mean_brightness(
+      &shot,
+      &placeholder_sample(&fixture.placeholder_card_rect),
+    );
+    println!("automatic switch second card brightness: {brightness:.1}");
     assert!(
       brightness > 70.0,
       "the switched window's card should show its captured still rather \
@@ -5359,8 +5888,12 @@ Set-Content -Path "$dir\flight_done" -Value "done"
   /// WM-initiated restore of a natively minimized window until its flight
   /// out of the card lands, switches the stage automatically when a new
   /// window appears and switches the other windows into live cards with
-  /// flights, and shuts down within budget leaving no helper process or
-  /// screenshots behind.
+  /// flights, keeps a window a live card through an OS-initiated minimize
+  /// (cloaked and restored natively without being activated; the follow-up
+  /// events change nothing), and shuts down within budget leaving no
+  /// helper process or screenshots behind. The OS-initiated minimize runs
+  /// last: like any user minimize it detaches its application from its
+  /// group, which the automatic switch still needs.
   #[test]
   #[ignore = "shows test windows on the desktop; run explicitly with --ignored"]
   fn stage_runtime_smoke() {
@@ -5374,6 +5907,7 @@ Set-Content -Path "$dir\flight_done" -Value "done"
     verify_pictures(&mut fixture);
     verify_card_intents(&mut fixture);
     verify_placeholder_card(&mut fixture);
+    verify_input_region(&mut fixture);
     verify_drag_to_stage(&mut fixture);
     verify_add_to_stage_keeps_the_group(&mut fixture);
     verify_context_menu(&mut fixture);
@@ -5383,6 +5917,7 @@ Set-Content -Path "$dir\flight_done" -Value "done"
     verify_flight_into_card(&mut fixture);
     let flight_window = verify_deferred_restore(&mut fixture);
     verify_automatic_switch(&mut fixture, &flight_window);
+    verify_os_minimized_live_card(&mut fixture);
     verify_shutdown(fixture);
   }
 }

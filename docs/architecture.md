@@ -31,7 +31,13 @@ leaving the keyboard-driven tiling model.
 - **Layer**: one minimized window drawn inside a card. Up to three layers are drawn, back
   to front; layer 0 is the front layer (the most recently minimized window).
 - **Minimize order**: the most-recently-minimized-first order of windows, kept in memory
-  only.
+  only. It orders the layers inside a card and the order in which several new
+  cards are created, not the cards themselves.
+- **Card slots**: the order of the cards in a strip, kept in memory per monitor
+  (`StageManager.card_order`, `stage_manager::card_order`). A card keeps its
+  slot: a stage switch exchanges a card with the stage (the cards it creates
+  take the vacated slot), any other new card is appended, and a card that leaves
+  without a successor is removed with the following cards moving up.
 - **Live window**: a non-minimized window of a monitor's displayed workspace
   whose capture session keeps its still picture fresh — or a **live card**.
 - **Live card**: a minimized window of a displayed workspace that is
@@ -40,6 +46,9 @@ leaving the keyboard-driven tiling model.
   `Minimized` like any card's; only the native side differs. Tracked by
   `StageManager` (`live_cards`), created by `stage_manager::live_card`.
 - **Strip**: the region reserved at a monitor's screen edge that shows the cards.
+  Only the visible cards' hit rectangles receive mouse input; every other point of
+  the strip's overlay window passes clicks through to the window underneath (§4,
+  *Input region*).
 - **Snapshot**: the immutable description of what every strip shows, built on the WM
   thread from the container tree.
 - **Intent**: a user action on a card (`SwitchToCard`, `CloseWindows`, `AddToStage` or
@@ -69,9 +78,15 @@ nothing is reserved, and a warning explains why. The gate is
 be 19041 or newer and, where WinRT is available on the calling thread,
 `GraphicsCaptureSession::IsSupported` must agree (it cannot be queried on the WM
 thread, which has no COM apartment, so the build number alone decides there).
-Build 19041 is the first with borderless capture (`GraphicsCaptureAccess` /
-`SetIsBorderRequired`) and `WDA_EXCLUDEFROMCAPTURE`; Windows Graphics Capture itself
-exists since Windows 10 1803. Windows 10 has not been verified on hardware (§9).
+Windows Graphics Capture itself exists since Windows 10 1803;
+`WDA_EXCLUDEFROMCAPTURE` since build 19041. Borderless capture
+(`GraphicsCaptureAccess` / `SetIsBorderRequired`) exists only from build 20348
+(Windows 10 version 2104, i.e. Windows Server 2022 / Windows 11): consumer
+Windows 10 (builds 19041–19045) cannot disable the yellow capture indicator
+border, so there the strip captures only cloaked live cards (whose border is not
+visible) and forces `live_cards` on (§6, §8). Verified by hand on Windows 10 22H2
+build 19045.6466: live cards keep updating while cloaked and show no border at
+their original position.
 
 Besides showing the minimized windows, the stage manager makes the stage follow the
 user: a window that enters the stage becomes it (the other applications' windows are
@@ -90,7 +105,7 @@ Top-level section of the user config (`ParsedConfig.stage_manager`), defined in
 | `side` | `left` \| `right` | `left` | — | Screen edge the strip is docked to. |
 | `card_width` | int | `176` | 64–1024 | Width of a card in logical pixels; all other dimensions scale with it. |
 | `max_cards` | int | unset | 1–20 | Maximum number of visible cards. When unset, as many cards as fit, at most 6. |
-| `live_cards` | bool | `true` | — | Minimized windows become live cards (cloaked, still rendering) instead of being minimized natively. `false` keeps everything as it is without live cards. |
+| `live_cards` | bool | `true` | — | Minimized windows become live cards (cloaked, still rendering) instead of being minimized natively. `false` keeps everything as it is without live cards. On Windows 10 (no borderless capture) this is forced on, because card previews require live cards. |
 
 Cards are applications: the minimized windows of a monitor's displayed workspace are
 grouped by the cached native process name (`process_name`). The only exception is a
@@ -117,10 +132,12 @@ window of all the group's applications forms one card together, regardless of th
 application. Each card is a `CardSnapshot { app_keys, stage_app_keys, windows }`:
 `app_keys` is the sorted list of the card's applications (one entry, the `process_name`,
 for a single application; the applications of the group that currently have minimized
-windows for a group card) and identifies the card across snapshots; `stage_app_keys` is
+windows for a group card) and identifies the card for the presenter across snapshots;
+`stage_app_keys` is
 the sorted list of the card's stage — the whole group of a group card, including
 applications whose windows are all visible, or the single application of a card that is
-not in a group; `windows` keeps every minimized window of the card, most recently
+not in a group — and identifies the card's slot (*Order*); `windows` keeps every
+minimized window of the card, most recently
 minimized first, and the first window is the front layer. Every `CardWindowSnapshot`
 carries the `app_key` of its own window.
 
@@ -132,7 +149,9 @@ card's workspace, computed before the restores run (existing groups that contain
 the applications are merged into it, so grouping is idempotent). An application **leaves
 its group when the user minimizes one of its windows while another application of the
 group has a non-minimized window in the same workspace** — the whole application, not just
-the window, so the window's card is a plain single-app card again; without such an
+the window, so the window's card is a plain single-app card again, and the group card
+splits in place (the cards of its applications that have minimized windows take its
+slot, *Order*); without such an
 application (e.g. a window restored from the taskbar and minimized again while the rest
 of its group is minimized) the group is kept. A minimize that belongs to a stage switch
 never detaches: the windows a switch minimizes are recorded beforehand
@@ -147,14 +166,38 @@ minimized windows in `app_keys` (so the presenter treats a card whose applicatio
 changed as a new card). Groups are not persisted: after a restart every card is a single
 application again. There is no card-on-card grouping and no reordering.
 
-**Order.** Most recently minimized first. The minimize order (`snapshot::MinimizeOrder`)
-lives in memory only (`WmState.stage_manager`), is updated whenever a window becomes
-minimized (`handle_window_minimized`), and is pruned on every sync to windows that are
-still `WindowState::Minimized`. Windows never recorded (e.g. already minimized at WM
-startup) come after recorded ones in focus order. After a restart the order falls back to
-focus order. Cards are ordered by the most recently minimized window of each card (first
-occurrence while walking the ordered minimized windows); windows inside a card follow the
-same order.
+**Order.** Cards keep their slots (`card_order::CardOrder`, per monitor, keyed by the
+card's `stage_app_keys` so a group card keeps its slot while its `app_keys`
+change):
+
+- **Swap.** A stage switch that exchanges a card with the stage — a card click, or
+  an OS-initiated restore of a card's window that switches the stage — hands the
+  card's slot to the cards the switch creates for the applications it minimizes:
+  the first one (in the order the switch minimizes them) into the slot, the others
+  right after it, the following cards moving down. The vacated slot is recorded
+  when the card's last minimized window returns to the stage
+  (`StageManager::vacate_window_card`, before the card leaves) and filled as the
+  new cards appear (`StageManager::expect_card_swap`; it stops waiting after
+  `CARD_SWAP_TIMEOUT`, 2 s). A group card that splits — ungrouped from the menu,
+  or an application minimized on its own (see *Groups*) — hands its slot to the
+  cards it splits into the same way; so does a card grouped by a drag to the
+  stage (the group card takes the dragged card's slot).
+- **Append.** Any other new card (a manual minimize, the switch of a newly opened
+  window) is appended at the end. Several cards created by one switch are
+  appended or inserted oldest minimize first, i.e. in the order the switch
+  minimized them; windows never recorded (e.g. already minimized at WM start) are
+  the oldest and keep the focus order.
+- **Compact.** A card that leaves without a successor (restored from the taskbar,
+  Alt+Tab or `toggle-minimized`, or all its windows closed) is removed and the
+  following cards move up.
+
+The minimize order (`snapshot::MinimizeOrder`) lives in memory only
+(`WmState.stage_manager`), is updated whenever a window becomes minimized
+(`handle_window_minimized`), and is pruned on every sync to windows that are
+still `WindowState::Minimized`; it orders the layers inside a card (most
+recently minimized first; never-recorded windows after recorded ones in focus
+order). The card slots live in memory only too: after a restart every card is
+new again and the cards are appended in the tree's focus order.
 
 **Card layers.** The presenter draws at most three layers per card (windows beyond the
 first three stay in the snapshot and count for restore/close, but produce no drawing
@@ -207,8 +250,14 @@ card layer, excluded from the tiling layout, in the minimize order, a
   order, group detach rule, flight from the recorded frame rect, focus
   reassignment) runs synchronously. An OS-initiated minimize (title bar or
   taskbar button): `handle_window_minimized` converts the window through its
-  event as before, then cloaks it and restores it natively (cloak first, so
-  nothing flashes). Windows already minimized when live cards start (WM
+  event as before, then cloaks it and restores it natively **without
+  activating it** (`NativeWindowWindowsExt::restore_without_activation`,
+  `SW_SHOWNOACTIVATE`; cloak first, so nothing flashes). The restore must
+  not activate the window: an activation made the still-cloaked window the
+  OS foreground window, and the foreground event it fired is what
+  `handle_window_focused` takes for an OS-initiated restore — on the real
+  desktop the card came back as a window about 12 ms after the minimize
+  (§8). Windows already minimized when live cards start (WM
   start, a config reload enabling them, unpause) are revived the same way,
   so every card behaves the same. Minimized windows of stowed workspaces are
   no cards and are minimized natively as before. When the shell cannot cloak
@@ -222,8 +271,11 @@ card layer, excluded from the tiling layout, in the minimize order, a
   content appears at the final rect the moment the flight ends. An
   OS-initiated restore uncloaks at once: a focus event on a live card
   (`handle_window_focused`: taskbar button, Alt+Tab) or the shell uncloaking
-  it (`handle_window_shown`) takes the mark, uncloaks, and converts the
-  window to its previous state (`live_card::restore_activated`); the
+  it (`handle_window_shown`, which restores a live card only once its cloak
+  is actually gone — a show event for a still-cloaked card, e.g. from the
+  card's own conversion, is not an uncloak) takes the mark, uncloaks, and
+  converts the window to its previous state (`live_card::restore_activated`);
+  the
   entering rule then applies through the state change as for any restored
   window, and the flight plays over the visible window. The conversion
   replaces the minimized container, so `handle_window_focused` looks the
@@ -261,10 +313,38 @@ card layer, excluded from the tiling layout, in the minimize order, a
 
 **Strip visibility.** A monitor's strip is hidden while any window of its displayed
 workspace is in `WindowState::Fullscreen` (which covers both maximized and true
-fullscreen), and while the window manager is paused.
+fullscreen), and while the window manager is paused. The overlay window itself is
+also hidden — and its input region cleared — while there is nothing to draw: no
+cards (including cards fading out), no flight and no dragged card. An empty strip
+therefore never stands in front of the desktop; the reservation stays unchanged.
+
+**Input region.** The overlay window is shaped with `SetWindowRgn`
+(`StripWindow::set_input_region` / `clear_input_region`): points outside the region
+are neither drawn nor hit-tested, and clicks there reach the window underneath —
+usually the desktop (icons, wallpaper context menu), or a floating window lying
+over the strip. On every rendered frame `StripState::render_frame` applies the
+region before the frame is committed (the region clips drawing as well as input):
+it is the union of the frame's drawn bounds — each `DrawOp::Card` scaled about its
+center, `DrawOp::AppIcon`, `DrawOp::CloseButton`, including a flying card — and the
+visible cards' hit rectangles (`Presenter::interactive_rects`: the same slots as
+hover and click, with the `HIT_MARGIN`, mirrored for right-docked strips;
+`runtime::input_region_rects`), translated to window-local coordinates and padded
+by 1 px for anti-aliased edges. Left, right and middle clicks outside every card
+hit rectangle — the side margins, the gaps between cards, the blank strip above
+and below the page, the whole strip when it is empty, and the rest of the working
+area while the window is enlarged for a flight — therefore pass through. While a
+card is dragged the region is cleared, so the enlarged window stays interactive
+everywhere (the release is seen by the cursor poll either way, §5). The hit test
+(`layout::StripLayout::card_at`) is unchanged: the few pixels by which a hovered
+card (scale 1.06) or the app icon extend beyond the hit rectangle stay inside the
+region (so the drawing is not clipped) but do not select the card. A failed
+`SetWindowRgn` is warned and leaves the previous region (worst case the whole
+window blocks input, as before). The wheel is not affected: raw-input wheel events
+are routed to the strip by the cursor position (§5), not by the region.
 
 **Reservation.** While a monitor's strip is visible it reserves the same width,
-regardless of how many cards are shown, so the tiling layout never shifts:
+regardless of how many cards are shown (a strip with no cards keeps its reservation
+even though its overlay window is hidden), so the tiling layout never shifts:
 
 ```
 reserved = edge margin (24) + on-screen width of a hovered card + inner margin (24)
@@ -274,8 +354,8 @@ in logical pixels, scaled by the design unit `scale_factor * card_width / 176`
 (`stage_manager::reserved_width`; the hovered card is upright at scale 1.06, so 24 +
 176 × 1.06 + 24 = 234.56 → 235 px at the default size and scale 1.0; 469 px at
 `card_width: 352` and scale 1.0, and at scale factor 2.0). A monitor whose strip is
-hidden, disabled or failed reserves nothing and the layout gets the full working area
-back. The reservation is stored on the monitor (`Monitor::set_strip_reservation`, type
+hidden (fullscreen or paused), disabled or failed reserves nothing and the layout gets
+the full working area back. The reservation is stored on the monitor (`Monitor::set_strip_reservation`, type
 `StripReservation`) and subtracted from the monitor's working area in exactly one place
 (`Monitor::reserved_working_area`), which both `Workspace::to_rect` and
 `Workspace::max_workspace_rect` derive from.
@@ -319,6 +399,9 @@ A spring's duration is its 2 % settling time.
 
 **Interaction** (`presenter::Presenter`):
 
+- A click outside every card's hit rectangle is not consumed by the strip: the
+  window region excludes it, so the click reaches the window underneath (the
+  desktop), see *Input region*.
 - Hovering a card straightens it upright (0°) and enlarges it (1.06) and shows a close
   button.
 - A click is a press and release on the same card without moving the cursor by 8 logical
@@ -368,7 +451,16 @@ A spring's duration is its 2 % settling time.
   entering marks (see *Automatic stage switch*), so their focus events never
   switch stages a second time. (The minimizes used to come last, to keep a
   redraw from re-showing the windows about to be minimized; the pending state
-  closed that gap, so they can now come first.)
+  closed that gap, so they can now come first.) The clicked card's slot goes to
+  the cards the switch creates (*Order*): `run_commands` records it before the
+  first command runs (`vacate_card_slot`) and the cards the planned `SetMinimized`
+  commands create fill it (`expect_card_swap`). While the switch runs, the
+  strips' snapshots and the flights into cards are held
+  (`StageManager::hold_snapshots`, released at the end of the switch or at the
+  latest `SNAPSHOT_HOLD`, 400 ms, later — the WM loop waits for that deadline),
+  so the strips show the exchange in one snapshot instead of the new card
+  appearing above the clicked card before it leaves; a flight out of the clicked
+  card is still sent at once.
 - **Automatic stage switch.** A window **enters the stage** when it becomes
   visible on its monitor's displayed workspace from outside the stage:
   (a) it is newly managed (`manage_window`, after its window rules decided
@@ -425,7 +517,14 @@ A spring's duration is its 2 % settling time.
   pending minimizes from the start, and the flight overlay masks the move.
   Consequently Alt+Tab to a minimized window, a taskbar click on a card's
   application and a newly opened window all switch stages; Alt+Tab or clicks
-  between windows of the current stage do nothing extra.
+  between windows of the current stage do nothing extra. The cards the switch
+  creates take the slot of the card the entering window came from (*Order*):
+  `window_restored` vacates it when the window enters and its card leaves with
+  it, and `switch_stage_to_entering` expects the cards of the windows it
+  minimizes in that slot; a newly opened window's switch appends them. Like a
+  card click, the switch holds the strips' snapshots while it runs (from the
+  restore when the window was a card, released when the switch ends or at the
+  latest `SNAPSHOT_HOLD` later).
 - **Flights.** Windows fly between the stage and their cards; the OS plays
   no transition of its own because every managed window gets
   `DWMWA_TRANSITIONS_FORCEDISABLED` (`NativeWindowWindowsExt::disable_transitions`,
@@ -478,10 +577,12 @@ A spring's duration is its 2 % settling time.
     window. `WindowManager::cleanup` lands every in-flight restore
     (`flight::land_all`) so no window is left minimized on exit.
   - While any flight is active the overlay window covers the working area
-    like during a drag and the strip renders at vblank until every flight
-    landed; several flights can run concurrently (a stage switch minimizes
-    several windows). Wheel and hover behaviour are unchanged. The existing
-    card appear/leave animations are unchanged.
+    like during a drag — but unlike a drag its input region covers only the
+    drawn cards and the flying card, so the rest of the working area passes
+    clicks through (§4, *Input region*) — and the strip renders at vblank
+    until every flight landed; several flights can run concurrently (a stage
+    switch minimizes several windows). Wheel and hover behaviour are
+    unchanged. The existing card appear/leave animations are unchanged.
 - **Drag to stage.** Moving the cursor 8 logical px or more while the left button is
   down on a card starts dragging it (`is_dragging`). The dragged card follows the cursor
   in its hover pose (upright, scale 1.08, no close button) keeping the grab offset, drawn
@@ -496,7 +597,8 @@ A spring's duration is its 2 % settling time.
   window in the card's workspace (`intent::stage_group_keys`, taken from the tree before
   the restores run), restores the card's windows back to front, focuses the front window,
   minimizes nothing, and then runs `platform_sync` so the strips rebuild even when no
-  command ran. Releasing inside the strip rect — on empty strip area or on another card —
+  command ran; the resulting group card takes the dragged card's slot (*Order*).
+  Releasing inside the strip rect — on empty strip area or on another card —
   emits nothing; releasing outside the working area (taskbar, another monitor) emits
   nothing. A card that leaves the snapshot during the drag, or the strip being hidden or
   paused, ends the drag without an intent (`Presenter::cancel_drag`). There is no
@@ -506,7 +608,8 @@ A spring's duration is its 2 % settling time.
   on the strip thread with `Ungroup` (enabled only while the card's `stage_app_keys` has
   at least two entries, i.e. the card belongs to a group) and `Close all windows`.
   Choosing an item reports `UngroupCard { app_keys }` with the card's `stage_app_keys`
-  (every application of the group leaves it, so the group dissolves) or `CloseWindows {
+  (every application of the group leaves it, so the group dissolves; the group card
+  splits in place, each application's card taking a slot at its position) or `CloseWindows {
   window_ids }`; Escape or a click outside dismisses the menu without an intent. The menu
   runs on a hidden, activatable owner window (§5).
 - The wheel scrolls by one card per 120 units of delta, accumulating touchpad deltas and
@@ -522,13 +625,14 @@ using `move --workspace …`.
 | --- | --- | --- |
 | `wm-common::parsed_config` | `StageManagerConfig`, `StripSide`, validation | none |
 | `wm::stage_manager::{snapshot, groups, layout, spring, intent, presenter, flight}` | Pure rules and geometry described above: snapshots and groups, intent planning (`commands_for`), the entering predicate and the automatic switch plan (`is_entering`, `windows_to_minimize_for`), flight motion (`flight::pose`, `FLIGHT_DURATION`), drag/hover state machine | none (the presenter holds only its own animation and drag state) |
-| `wm::stage_manager::live_card` | Live-card rules and transitions: the minimize plan (`plan_minimize`: cloak or native minimize), the still refresh throttle (`card_frame_due`, `LIVE_CARD_FRAME_INTERVAL`), the windows to revive or to minimize again (`windows_to_revive`, `live_cards_to_minimize`); the native side of live cards (cloak, cloak + restore, uncloak, minimize, the marker property) and the conversions between the WM state and the native side (`became_live_card`, `restore_activated`, `revive_minimized`, `minimize_live_cards`) | none |
-| `wm::stage_manager::StageManager` (on `WmState`) | Facade used by the WM thread: records minimizes (`record_minimized`) and the windows a stage switch minimizes (`note_switch_minimized`), keeps the entering marks (`note_entering` with the foreground re-check deadline `next_entering_recheck` / `take_entering_recheck`, consumed by `take_entering`, dropped by `sync`), detaches minimized applications from their groups (`window_minimized`), keeps the app groups (`group` / `ungroup`, pruned and recordings expired on `sync`), keeps the live cards (`is_live_card` / `live_cards`, marked by the live-card paths, taken by the restore path, pruned by `sync`; enabled by `apply_config` from `live_cards`), reports flights (`fly_to_card`, forwarded after the next snapshot; `fly_from_card`, forwarded at once), defers native restores (`defer_restore`, `is_in_flight`, `next_landing`, `take_due_landings`), applies config, builds snapshots, applies reservations, hands out the intent receiver | Minimize order, app groups, switch-minimize recordings, entering marks, live cards, in-flight restores, unsent flights, intent channel, runtime handle |
+| `wm::stage_manager::live_card` | Live-card rules and transitions: the minimize plan (`plan_minimize`: cloak or native minimize), the still refresh throttle (`card_frame_due`, `LIVE_CARD_FRAME_INTERVAL`), the windows to revive or to minimize again (`windows_to_revive`, `live_cards_to_minimize`); the native side of live cards (cloak, cloak + restore without activation, uncloak, minimize, the marker property) and the conversions between the WM state and the native side (`became_live_card`, `restore_activated`, `revive_minimized`, `minimize_live_cards`) | none |
+| `wm::stage_manager::StageManager` (on `WmState`) | Facade used by the WM thread: records minimizes (`record_minimized`) and the windows a stage switch minimizes (`note_switch_minimized`), keeps the entering marks (`note_entering` with the foreground re-check deadline `next_entering_recheck` / `take_entering_recheck`, consumed by `take_entering`, dropped by `sync`), detaches minimized applications from their groups (`window_minimized`), keeps the app groups (`group` / `ungroup`, pruned and recordings expired on `sync`), keeps the live cards (`is_live_card` / `live_cards`, marked by the live-card paths, taken by the restore path, pruned by `sync`; enabled by `apply_config` from `live_cards`), reports flights (`fly_to_card`, forwarded after the next snapshot; `fly_from_card`, forwarded at once), defers native restores (`defer_restore`, `is_in_flight`, `next_landing`, `take_due_landings`), keeps the card slots (`card_order::CardOrder` per strip; `vacate_card_slot` / `vacate_window_card` record the slot a stage switch vacates, `expect_card_swap` / `expect_card_keys` the cards that fill it), holds the strips' snapshots while a stage switch runs (`hold_snapshots`, `release_snapshots`, `next_snapshot_release`), applies config, builds snapshots (`snapshot_of`), applies reservations, hands out the intent receiver | Minimize order, card slots, app groups, switch-minimize recordings, entering marks, live cards, snapshot hold, in-flight restores, unsent flights, intent channel, runtime handle |
+| `wm::stage_manager::card_order` | `CardOrder`: the slot order of every strip's cards, keyed by the monitor's device name, and the slot a stage switch vacated (`vacate`, `expect`, consumed by `arrange` as the expected cards appear, expired after `CARD_SWAP_TIMEOUT`); cards keyed by `CardKey` (`CardSnapshot::stage_app_keys`); new cards in creation order (oldest minimize first, never-recorded windows first in focus order) take the vacated slot or are appended; cards that left are removed (`arrange`, called from `build_snapshot`) | Card slots per strip, pending swaps |
 | `wm::stage_manager::flight` (WM thread part) | `land_due` / `land_all`: restore, uncloak, focus and redraw the windows whose deferred restore landed | none |
-| `wm::stage_manager::runtime` (Windows only) | `StageRuntime` on the WM thread owns one strip thread per monitor and forwards flights (`StripCommand::Flight`); each thread owns its overlay window, canvas, presenter, captures and stills, draws the active flights above everything, enlarges the overlay window to the working area while a card is dragged or a window flies, polls the cursor while a card is dragged, and shows the card context menu | Threads; on each strip thread everything bound to it, including the active flights |
-| `wm-platform::native_window` (Windows) | `NativeWindowWindowsExt`: `set_cloaked` / `is_cloaked`, the live-card marker (`set_live_card_marker` / `is_live_card_marked`, a window property the watcher reads after a crash), minimize/restore, z-order, taskbar visibility, effects | none |
+| `wm::stage_manager::runtime` (Windows only) | `StageRuntime` on the WM thread owns one strip thread per monitor and forwards flights (`StripCommand::Flight`); each thread owns its overlay window, canvas, presenter, captures and stills, draws the active flights above everything, enlarges the overlay window to the working area while a card is dragged or a window flies, applies the window's input region (`input_region_rects`: the frame's drawn bounds ∪ the visible cards' hit rectangles, cleared while dragging) before committing each frame so the blank strip passes clicks through, hides the overlay window when it has nothing to draw, polls the cursor while a card is dragged, and shows the card context menu | Threads; on each strip thread everything bound to it, including the active flights |
+| `wm-platform::native_window` (Windows) | `NativeWindowWindowsExt`: `set_cloaked` / `is_cloaked`, the live-card marker (`set_live_card_marker` / `is_live_card_marked`, a window property the watcher reads after a crash), minimize, restore (`restore`, and `restore_without_activation` — `SW_SHOWNOACTIVATE` — for a live card's native restore, which must not activate the window), z-order, taskbar visibility, effects | none |
 | `wm-watcher` (Windows only, bin) | After a WM crash, uncloaks every managed window; a marked live card is minimized instead of shown, so the user gets the minimized windows they expect; taskbar visibility and effects are reset | managed handles (from `window_managed` / `window_unmanaged` events) |
-| `wm-platform::stage_strip` (Windows only) | `StripWindow` (overlay window and message pump, hidden menu owner window), `StripWaker`, `StripComInit`, `StripInput`, `window_icon`, `cursor_position`, `is_left_button_down`, `wait_for_vsync` | Win32 windows on their thread |
+| `wm-platform::stage_strip` (Windows only) | `StripWindow` (overlay window and message pump, input region via `SetWindowRgn` — `set_input_region` / `clear_input_region` — hidden menu owner window), `StripWaker`, `StripComInit`, `StripInput`, `window_icon`, `cursor_position`, `is_left_button_down`, `wait_for_vsync` | Win32 windows on their thread |
 | `wm-platform::stage_canvas` (Windows only) | `StageCanvas`, `Canvas`, `PictureBitmap`, `StageD3DDevice`: Direct3D11, Direct2D 1.1, DirectComposition, DirectWrite | GPU and COM objects on the strip thread |
 | `wm-platform::stage_capture` (Windows only) | `is_supported`, `request_borderless`, `WindowCaptureSession`, `CapturedFrame`: `Windows.Graphics.Capture` | Session on the strip thread |
 
@@ -549,20 +653,28 @@ window event / command
   → platform_sync
   → StageManager::sync
        prune minimize order, app groups, recordings, entering marks
-       build_snapshot
-       reservations on monitors  ──────────────────►  Presenter::apply_snapshot
-       StageRuntime::update (diff per monitor)           Presenter::frame(dt) → DrawOp list
+       build_snapshot (cards_of → CardOrder::arrange: slots updated, cards ordered)
+       reservations on monitors  ──────────────────►  (always applied)
+       StageRuntime::update (diff per monitor)  ──►  Presenter::apply_snapshot
        forward flights into cards                  ──►  Flight { window, card rect, started }
+                                                        (both skipped while a stage switch
+                                                        holds the snapshots; released with
+                                                        the switch or at SNAPSHOT_HOLD)
+                                                        Presenter::frame(dt) → DrawOp list
                                                         live captures → stills → StageCanvas
                                                     StripWindow::take_input → Presenter
                                                     poll cursor + left button while dragging
+                                                    input region (SetWindowRgn) before commit
                                                     overlay window = working area while dragging or flying
 StageIntent  ◄────────────────────────────────────── on_button_up / drop / context menu
   → tokio::select! arm → intent::apply_intent
        commands_for → process_commands (switch, close, add to stage)
-       switch: SetMinimized the other apps' windows first (pending at once,
-       siblings redrawn without them), then ToggleMinimized back to front, Focus
-       or StageManager::group / ungroup → platform_sync
+       switch: vacate the clicked card's slot, expect the switch's cards,
+       hold the snapshots; SetMinimized the other apps' windows first (pending
+       at once, siblings redrawn without them), then ToggleMinimized back to
+       front, Focus; release the snapshots → platform_sync
+       or StageManager::group / ungroup (the group card takes the dragged
+       card's slot / splits in place) → platform_sync
 window minimize requested (SetMinimized / toggle-minimized command, switch)
   → update_window_state: ShowWindowAsync(SW_MINIMIZE), PendingMinimize
        recorded (request time, last frame rect), siblings queued for redraw
@@ -579,6 +691,8 @@ window minimized into the strip with live cards on (WM-initiated)
 window restored
   → update_window_state → intent::window_restored
        mark entering (or switch at once when focused / OS foreground);
+       when the window enters and its card leaves with it: vacate the card's
+       slot and hold the snapshots (the switch that follows fills the slot);
        fly_from_card (before the snapshot); defer the native side when the
        window is still natively minimized or still cloaked (live card)
   → tokio::select! arm at next_landing → flight::land_due
@@ -587,6 +701,12 @@ window restored
 live card activated by the OS (taskbar button, Alt+Tab, shell uncloak)
   → handle_window_focused / handle_window_shown → live_card::restore_activated:
        uncloak, state → previous state; entering rule; flight over the window
+       (a focus event within the 100 ms focus override window after a minimize
+       is the WM's own — a stage switch focuses its windows — and is overridden
+       like any other, see §8)
+snapshot hold released by a switch, or expired
+  → tokio::select! arm at next_snapshot_release (SNAPSHOT_HOLD at the latest)
+       release_snapshots → platform_sync forwards the held snapshot and flights
 new window managed
   → manage_window → intent::window_managed: focused or OS foreground →
        switch_stage_to_entering (the others' minimizes pending before the first layout)
@@ -683,8 +803,10 @@ pending minimize expired without an OS event (hung window)
   window's buffered input, follows a drag by polling the cursor position and the left
   button state, matches the overlay window's rect to the drag and flight state, polls
   the captures, reconciles the capture plan, renders when something changed or an
-  animation or flight is running, and then waits for the next vblank while animating,
-  flying or dragging and up to 500 ms for input otherwise. It is woken by `StripWaker`
+  animation or flight is running — applying the input region before the frame is
+  committed and showing the window only while it has something to draw — and then waits
+  for the next vblank while animating, flying or dragging and up to 500 ms for input
+  otherwise. It is woken by `StripWaker`
   (a no-op window message) whenever the WM thread sends a command or a capture frame
   arrives. Frames of live cards drive the render loop: a hovered live card
   refreshes its still on every frame, any other live card at most once per
@@ -721,7 +843,11 @@ pending minimize expired without an OS event (hung window)
   one, whose window grows leftwards, so strip-local x is negative over the stage).
   Window-local input and the polled cursor position are converted to strip-local by
   subtracting the same offset (`StripState::strip_offset`, computed from the window's
-  current rect). The window shrinks back to the strip rect when the drag ends — through
+  current rect). The input region follows the enlargement: while a card is dragged the
+  window has none (the whole working area is interactive); while only flights are
+  active it covers the drawn cards and the flying card, so the blank working area
+  around them passes clicks through to the window underneath (§4, *Input region*).
+  The window shrinks back to the strip rect when the drag ends — through
   the input path (a `LeftButtonUp` inside the enlarged window, i.e. inside the working
   area) or the poll path (a release outside it: the taskbar or another monitor) — and
   when the drag is cancelled by a pause, a hidden strip, a geometry change or a rebuilt
@@ -752,7 +878,8 @@ pending minimize expired without an OS event (hung window)
 - **Platform event-loop thread.** Owns the process-wide raw input registration through
   `MouseListener`. Wheel input is delivered there as `MouseEvent::Wheel` and forwarded by
   the WM thread with `StageManager::forward_wheel`; a strip applies it only when the
-  cursor is inside its own window. The strip window never registers raw input itself,
+  cursor is inside its strip rect (independent of the input region). The strip window
+  never registers raw input itself,
   because the registration is a per-process singleton per device class.
 - **WGC threads.** `FrameArrived` callbacks only wake the strip thread.
 
@@ -784,23 +911,38 @@ frames, so nothing holds one.
 
 - **Borderless capture.** Once per process, the first strip thread to start calls
   `stage_capture::request_borderless` (`GraphicsCaptureAccess::RequestAccessAsync(
-  Borderless)`) on its own thread so the WM thread is never blocked. Each capture session
-  then disables the Windows Graphics Capture yellow indicator border with
-  `GraphicsCaptureSession::SetIsBorderRequired(false)` before `StartCapture`. If that
-  call fails (for example because the capability is denied), a warning is logged once and
-  the session keeps capturing with the border visible.
+  Borderless)`) on its own thread so the WM thread is never blocked. It returns
+  whether borderless capture is available: `true` when granted; `false` when the
+  OS has no borderless capture (consumer Windows 10, builds 19041–19045) or the
+  user denied it. With borderless capture, each capture session disables the
+  Windows Graphics Capture yellow indicator border with
+  `GraphicsCaptureSession::SetIsBorderRequired(false)` before `StartCapture`; if
+  that call fails (for example because the capability is denied), a warning is
+  logged once and the session keeps capturing with the border visible. Without
+  borderless capture, the strip captures only live cards (cloaked windows): a
+  visible window's session would draw the yellow border around it, while a
+  cloaked live card's session draws no visible border. On consumer Windows 10
+  `live_cards` is forced on (§7, *Lifecycle*), because card previews require
+  live cards; on a system where the borderless request is denied, previews
+  require `live_cards` on.
 - **Live sessions** run for every live window of the displayed workspace
   (`MonitorStrip::live_windows`), i.e. every non-minimized window of that
-  workspace and every live card. A
-  session is started when the window enters `live_windows` and closed when it leaves
-  (when the window is minimized natively, its workspace stops being displayed, or the
-  window is destroyed); each of its frames refreshes the window's still. A live card
-  keeps its session across its minimize (it stays in `live_windows`), so its card
-  shows what the window displays right now, throttled to about 15 fps unless
-  hovered (§5, *Strip thread*); a window minimized natively yields no capture
-  frames (§8), so its card layer shows the still captured while its window was
-  displayed. There are no one-shot or temporary still sessions. A session that
-  fails to start backs off (1 s, doubling, capped at 30 s).
+  workspace and every live card — except on systems without borderless capture,
+  where only live cards are captured (§ above). A
+  session is started when the window enters the captured set and closed when it
+  leaves it (when the window is minimized natively, its workspace stops being
+  displayed, the window is destroyed, or — without borderless capture — it is
+  restored and becomes visible); each of its frames refreshes the window's still.
+  A live card keeps its session across its minimize (it stays in
+  `live_windows`), so its card shows what the window displays right now,
+  throttled to about 15 fps unless hovered (§5, *Strip thread*); a window
+  minimized natively yields no capture frames (§8), so its card layer shows the
+  still captured while its window was displayed. There are no one-shot or
+  temporary still sessions. A session that fails to start backs off (1 s,
+  doubling, capped at 30 s). Without borderless capture, the first flight into a
+  card may start with a placeholder and pick up the cloaked session's first frame
+  while it flies; a flight out of a card closes the window's session before the
+  window is uncloaked, so no yellow border flashes around the restored window.
 - **Stills** are kept for every window referenced by a snapshot's card windows (all
   layers, including windows beyond the third) or `live_windows` and forgotten (together
   with the window's icon, backoff and picture availability) when it is in neither list.
@@ -867,8 +1009,8 @@ concurrent 1080p capture sessions add 24 MB of GPU memory and keep rendering at 
 
 | Event | Behaviour |
 | --- | --- |
-| Startup | `StageManager::apply_config` runs at the start of `WmState::populate`; windows that start minimized on displayed workspaces are revived as live cards (`live_card::revive_minimized`) before the first sync; strip threads start with the first `platform_sync`, once the initial windows are managed, and each overlay window is shown only after its first frame was rendered. |
-| Config reload | `apply_config` compares the `stage_manager` section with the running one. Unchanged: strips keep running. Changed: every strip thread is stopped and new ones start on the next sync, followed by a full redraw. `live_cards` turning off (or the stage manager being disabled) turns the cards that were live into natively minimized windows; turning it on revives the minimized windows of displayed workspaces as live cards. |
+| Startup | `StageManager::apply_config` runs at the start of `WmState::populate`; windows that start minimized on displayed workspaces are revived as live cards (`live_card::revive_minimized`) before the first sync; strip threads start with the first `platform_sync`, once the initial windows are managed, and each overlay window is shown only after its first frame was rendered — and only while there is something to draw (a card, a card fading out, a flight or a drag): an empty strip hides its window. |
+| Config reload | `apply_config` compares the `stage_manager` section with the running one. Unchanged: strips keep running. Changed: every strip thread is stopped and new ones start on the next sync, followed by a full redraw. `live_cards` turning off (or the stage manager being disabled) turns the cards that were live into natively minimized windows; turning it on revives the minimized windows of displayed workspaces as live cards. On Windows 10 (no borderless capture) `live_cards` is forced on, because the strip only captures cloaked live cards and previews require them. |
 | Pause (`WmTogglePause`) | Strips hide and a drag in progress ends without an intent (the overlay window shrinks back to the strip rect); every live card is uncloaked and natively minimized (the user sees ordinary minimized windows while the WM is paused). They reappear on resume, which revives the minimized windows of displayed workspaces as live cards again. The reservations stay, because nothing is re-laid out while paused. |
 | Display change | A strip follows its monitor's working area and scale factor (window moved, canvas resized, presenter geometry updated). A removed monitor's strip thread is stopped; a new monitor's is started. |
 | Exit | `WindowManager::cleanup` first lands every deferred restore (`flight::land_all`: windows whose flight out of a card had not landed yet are restored natively), then turns every live card into a natively minimized window (`live_card::minimize_live_cards`: uncloak, then minimize; `WmState::drop` does the same for a drop without cleanup), then calls `StageManager::shutdown`: every strip thread is stopped within the shutdown budget (dropping its overlay window and the hidden menu owner window), then all reservations are cleared so windows are restored to their unreserved rects. The strip never changes window state itself, so there is nothing else to restore. After a crash, the watcher (`wm-watcher`) uncloaks every managed window — this also shows the windows that were cloaked on stowed workspaces, which stayed invisible before — and minimizes the ones marked as live cards (`is_live_card_marked`) instead of showing them. |
@@ -878,16 +1020,22 @@ concurrent 1080p capture sessions add 24 MB of GPU memory and keep rendering at 
 These were established by hands-on probes on Windows 11 and are load-bearing:
 
 - **Windows versions.** The gate accepts build 19041 (Windows 10 version 2004) and
-  newer (§2). On Windows 10 the feature relies on Windows Graphics Capture (1803+),
-  borderless capture (`GraphicsCaptureAccess::RequestAccessAsync`,
-  `SetIsBorderRequired`) and `WDA_EXCLUDEFROMCAPTURE` (both 19041+): when the
-  borderless request fails it is warned once and capture keeps the yellow indicator
-  border; when `SetWindowDisplayAffinity` fails it is warned once and the strip
+  newer (§2). Windows Graphics Capture exists since Windows 10 1803;
+  `WDA_EXCLUDEFROMCAPTURE` since 19041. Borderless capture
+  (`GraphicsCaptureAccess::RequestAccessAsync`, `SetIsBorderRequired`) exists only
+  from build 20348 (Windows 10 version 2104, i.e. Windows Server 2022 / Windows
+  11): consumer Windows 10 (builds 19041–19045) cannot disable the yellow capture
+  indicator border. There the strip captures only cloaked live cards, whose border
+  is not visible, and gives visible windows no capture session; `live_cards` is
+  forced on. When `SetWindowDisplayAffinity` fails it is warned once and the strip
   merely shows in screenshots. The Windows 11-only DWM attributes
   (`DWMWA_WINDOW_CORNER_PREFERENCE`, `DWMWA_BORDER_COLOR`) fail on Windows 10 and
   their errors are discarded (`_ =`); `DWMWA_TRANSITIONS_FORCEDISABLED`, the shell
   cloak (`IApplicationView::SetCloak`), DirectComposition and Direct2D exist on
-  Windows 10. None of this has been run on Windows 10 hardware (§9).
+  Windows 10. Verified by hand on Windows 10 22H2 build 19045.6466: live cards
+  keep updating while cloaked and show no border at their original position; the
+  yellow border seen there is the one around visible windows, which the Windows 10
+  mode stops capturing.
 - Cloaked windows keep producing capture frames; hidden (`SW_HIDE`), off-screen, fully
   occluded and minimized windows produce none. Measured with a `Windows.Graphics.Capture`
   session per window (3 s before and 3 s while cloaked, frames delivered to
@@ -911,9 +1059,29 @@ These were established by hands-on probes on Windows 11 and are load-bearing:
   the stage), which would destroy every live card the moment it was
   created. `handle_window_shown` treats the uncloak of a live card as an
   OS-initiated restore.
-- A window cloaked while iconic and then restored natively (`ShowWindowAsync(
-  SW_RESTORE)`) stays cloaked and keeps rendering: the shell's cloak is
-  independent of the minimize state (`stage_runtime_smoke`, window D).
+- A window cloaked while iconic and then restored natively stays cloaked and
+  keeps rendering: the shell's cloak is independent of the minimize state
+  (`stage_runtime_smoke`, window B's OS-initiated minimize).
+- `ShowWindowAsync(SW_RESTORE)` restores a minimized window **and activates
+  it**: the window becomes the OS foreground window and
+  `EVENT_SYSTEM_FOREGROUND` follows. The live card conversion used it for
+  the cloaked, natively minimized window, so every OS-initiated minimize —
+  and every window revived at WM start — fired a focus event for its own
+  live card, which `handle_window_focused` took for an OS-initiated restore;
+  the focus override cannot catch it (the live-card check runs before it,
+  and the event is not stale: the cloaked window really was the foreground).
+  Observed on the real desktop: `Focused` 12.5 ms after the minimize event,
+  `Restoring activated live card` 10–14 ms after `Window minimized`, the
+  window back as a `Tiling` window. `ShowWindowAsync(SW_SHOWNOACTIVATE)`
+  restores the window without activating it (measured on a minimized form:
+  `IsIconic` false, foreground unchanged; and on the real desktop: no
+  `Focused` event after the minimize), so the conversion uses it
+  (`NativeWindowWindowsExt::restore_without_activation`). With the smoke
+  test's helper, which pumps messages every 40 ms, the OS did not activate
+  the cloaked window even for `SW_RESTORE` — presumably the shell's cloak
+  had landed by then and a cloaked window is not activated — so the smoke
+  test's activation check is not red for an activating restore; the
+  real-desktop repro is (§9).
 - Cloaked windows appear in Alt+Tab on the reference machine (Windows 11 build
   28000) with a live thumbnail, and keep their taskbar button; activating one
   from either is an OS-initiated restore (§3, *Live cards*).
@@ -925,7 +1093,10 @@ These were established by hands-on probes on Windows 11 and are load-bearing:
 - The Windows Graphics Capture yellow indicator border is disabled per session with
   `SetIsBorderRequired(false)`; this only succeeds when the once-per-process borderless
   access request (`RequestAccessAsync(Borderless)`) was granted. If disabling fails, the
-  session keeps capturing with the border visible and a warning is logged once.
+  session keeps capturing with the border visible and a warning is logged once. On
+  consumer Windows 10 (builds 19041–19045) the borderless API does not exist, so the
+  strip does not capture visible windows there: only cloaked live cards are captured,
+  whose indicator border is not visible on screen, and `live_cards` is forced on.
 - `FrameArrived` is the only safe moment to call `TryGetNextFrame`; with an empty pool the
   call blocks. `FramePool.Recreate` hangs while a handler is registered and is not needed:
   frame sizes follow window resizes automatically.
@@ -940,6 +1111,20 @@ These were established by hands-on probes on Windows 11 and are load-bearing:
   screenshots of it).
 - The strip window is `WS_POPUP` with `WS_EX_TOOLWINDOW | WS_EX_TOPMOST |
   WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE`; it never becomes the foreground window.
+- A `WS_EX_NOREDIRECTIONBITMAP` window composed through DirectComposition hit-tests
+  its whole rectangle uniformly, and neither `WS_EX_TRANSPARENT` nor `HTTRANSPARENT`
+  (documented to pass through only to windows of the same thread; the desktop is
+  explorer.exe) produces click-through on it — measured: the same click signed a
+  logon screen in with such an overlay moved aside and did nothing with it in place,
+  while `WindowFromPoint` reported pass-through (a hit test is not evidence here, a
+  real click is). The mechanism that does work is a window region (`SetWindowRgn`): it
+  clips the composed content and the input together, so outside the region the window
+  neither draws nor receives clicks (they reach the window underneath across
+  processes) and inside it both happen, even where pixels are transparent. The region
+  is therefore the frame's drawn bounds ∪ the card hit rectangles, applied before the
+  frame is committed and 1 px oversized for anti-aliased edges; while a card is
+  dragged it is cleared so the enlarged window is interactive everywhere (§4,
+  *Input region*). A failed `SetWindowRgn` is warned and leaves the previous region.
 - DirectComposition allows one target per window: a canvas whose device was lost must be
   released before a new one is created for the same window.
 - A panic or a forced exit while Direct3D/WinRT capture objects are alive can hang process
@@ -994,6 +1179,25 @@ These were established by hands-on probes on Windows 11 and are load-bearing:
   focus override (`unmanaged_or_minimized_timestamp`) after the switch: for 100 ms
   `handle_window_focused` reassesses focus events against the WM's focus container.
   The automatic switch of an entering window restarts it the same way.
+- The WM's own focus sync fires foreground events too, and they arrive late. Observed
+  on the real desktop (two applications on the stage, ZCode holding the foreground,
+  clicking another application's card): the first minimize's `platform_sync`
+  re-focused the WM's focus container (`Setting focus to window: ZCode`), the next
+  command minimized ZCode into a live card, and the foreground event the re-focus
+  had queued reached `handle_window_focused` 8 ms later — a live card was the
+  foreground window, which the handler took for an OS-initiated restore: ZCode came
+  back, its entering switch minimized the just-restored card's windows again, and the
+  click was undone. The live-card restore therefore runs **after** the focus
+  override check: within the 100 ms after a minimize a foreground event is the
+  WM's own and is overridden like any other; the OS-initiated restore of a live
+  card (taskbar, Alt+Tab) comes later and is unaffected
+  (`focus_event_for_a_live_card_within_the_override_window_keeps_it`).
+- The card slots are kept per monitor. A single list for all strips broke with two
+  displays: each monitor's `arrange` removed the cards that were not in *its*
+  snapshot, so the second monitor's snapshot forgot the first monitor's slots
+  (observed on the reference machine: `Card slots of \\.\DISPLAY1` then a
+  `\\.\DISPLAY2` list without them). A vacated slot is looked up on the window's
+  own strip (`StageManager::strip_of`).
 - The OS minimize/restore animation is a DWM transition. Setting
   `DWMWA_TRANSITIONS_FORCEDISABLED` to `TRUE` on the window (`DwmSetWindowAttribute`,
   `NativeWindowWindowsExt::disable_transitions`, from `manage_window`) turns it off,
@@ -1089,12 +1293,60 @@ neither repositions nor shows it early. The automatic switch's minimize
 becomes a live card inside `manage_window` (cloaked, `Minimized` at once, a
 later minimize event changes nothing, flight from the on-stage frame rect),
 and the strip shows its live card first (brightness 214).
+An OS-initiated minimize of window B (minimized natively with
+`ShowWindowAsync(SW_MINIMIZE)`, then `handle_window_minimized` like the
+WM's event loop runs it) cloaks it and restores it natively without
+activating it: a live card, WM state `Minimized`, `DWMWA_CLOAKED` set, not
+iconic, the foreground window unchanged, and the events the conversion
+produces (`handle_window_minimize_ended`, `handle_window_hidden`, and a
+`handle_window_shown` while the card is still cloaked) leave it a live
+card — the last check fails with an unconditional restore in
+`handle_window_shown`. The phase runs after the automatic switch because a
+user minimize detaches its application from its group. The foreground
+sample (every 5 ms for 600 ms) did not catch an activating restore with
+`SW_RESTORE` in this environment (§8), so the Focused path was verified on
+the real desktop instead: a title-bar minimize (`WM_SYSCOMMAND`,
+`SC_MINIMIZE`) of a WinForms window restored the card 10–14 ms after
+`Window minimized` with `SW_RESTORE` (3 of 3 runs: cloaked and iconic at
++22 ms, back as a visible, focused `Tiling` window at +40 ms), while with
+`SW_SHOWNOACTIVATE` the window stays a cloaked, unfocused live card with
+WM state `Minimized` (3 of 3; the WM log shows no `Focused` event after the
+minimize), and a WM start with minimized windows on the displayed workspace
+revives them without restoring any (no `Restoring activated live card` in
+the log, where the first revived window used to be restored).
+Card slots (`-v` logs `Card slots of <device>` on every change): in the smoke test the
+placeholder card (minimized from the start) takes the first slot and the PowerShell card
+is appended when its windows are minimized (`[placeholder-app]` →
+`[placeholder-app, powershell]`); grouping merges them in place, ungrouping splits the
+group card in place (`[placeholder-app, powershell]`), the automatic switch appends the
+flight card, and the OS-initiated minimize that detaches `powershell` from the group
+splits the card in place (`[placeholder-app, powershell, flight-app]`). On the real
+desktop, restoring a card's window through `toggle-minimized` compacted the strip
+(`[light-wings, rustyfiles, ZCode]` → `[light-wings, rustyfiles]`); clicking the
+first card with another application on the stage put the minimized application's
+card into the clicked slot while the clicked card was still there
+(`[ZCode, light-wings, rustyfiles, Weixin]`) and left it there once the card left
+(`[ZCode, rustyfiles, Weixin]`), with light-wings on the stage and no
+`Restoring activated live card` — before the focus override came first, that click
+undid itself through the late foreground event (§8). The manual-minimize repro and
+the windows it spawned were appended (`…, [light-wings], [WindowsTerminal],
+[powershell]`) and compacted again when they closed. Both displays kept their own
+slot lists.
 The smoke test raises its own strip above the machine's before every simulated
 click: a window manager running on the same machine with the Stage Manager on
 docks a topmost strip at the same edge. One built with the `ui_access` feature
 keeps it in the UIAccess band, which no window of a normal process can rise
 above — the smoke test then has to be built with `--features ui_access` as
 well (as on the reference machine, where the running WM has `uiAccess`).
+Run the smoke test with no window manager running on the machine and the
+strip area clear (exit the window manager first: its live cards become
+minimized windows, and the desktop behind the strip shows through where the
+strip is transparent, which the placeholder card's measurements rely on).
+A window manager running on the machine manages the test windows too and
+interferes: with the Stage Manager on it switches stages for them (the
+automatic switch phase then sees its windows minimized natively), and with
+live cards on it converts their OS-initiated minimizes itself before the
+test does.
 The menu owner pattern was first confirmed with a throwaway Win32 harness (hidden
 `WS_POPUP` owner: Escape returns 0, item clicks return the item ID, the foreground is
 restored, the next click is delivered). Hover, wheel paging, edge fade, stacking
@@ -1138,14 +1390,22 @@ duration with worked rectangles and tilts, the inner-edge fallback and its fades
 right-docked tilt sign, the 220 ms end time) and the presenter's flight targets
 (`card_front_rect`, `inner_edge_rect`) are covered by unit tests; the perspective
 transform's geometry by `wm-platform` unit tests, as is the menu owner window (hidden,
-activatable, destroyed with the strip).
+activatable, destroyed with the strip). The input region rule
+(`runtime::input_region_rects`, `Presenter::interactive_rects`) is covered by unit
+tests: drawn card bounds (scaled about the center), app icons, close buttons, the
+visible cards' hit rectangles, right-docked mirroring, the window-local translation and
+1 px padding, ignoring the stage highlight, and an empty frame having no region; the
+smoke test's `verify_input_region` phase probes the live window (`GetWindowRgnBox`
+region box smaller than the strip rect, `WindowFromPoint` over the blank strip not
+returning the strip window while a card still does, and no region while a drag is held).
 
 Not verified on real hardware: the automatic switch triggered by a real OS focus event
 (the smoke test manages the new window and the switch runs inside `manage_window`;
 `handle_window_focused` compares against the real foreground window, which the test
 must not take), live cards against real applications (a taskbar or Alt+Tab activation
 of a live card through `handle_window_focused` / `handle_window_shown`, the
-OS-initiated minimize path's cloak + restore on a real title-bar minimize, pause and
+OS-initiated minimize through a physical click on a title-bar minimize button
+(its `WM_SYSCOMMAND`/`SC_MINIMIZE` message is verified, see above), pause and
 exit turning live cards into minimized windows, the watcher's crash cleanup, and
 whether Tauri/WebView2 (light-wings, openidea) and GPUI (RustyFiles) windows keep
 rendering while cloaked — they were minimized and could not be measured), the stage
@@ -1159,14 +1419,20 @@ events, `AddToStage` applied by the real WM thread (the smoke test applies it in
 the flight deferral with several concurrent flights (a real card click restores several
 windows and minimizes others at once), the OS's own minimize/restore animation being
 really suppressed by `DWMWA_TRANSITIONS_FORCEDISABLED` on real applications,
+real desktop clicks through the blank strip (left-clicking desktop icons and
+right-clicking the wallpaper menu through the strip at rest and during a 220 ms flight;
+the region rule and probe are unit-tested and in the smoke test as above, but a real
+click through the strip onto the desktop has not been tried by hand yet),
 visual flicker of the overlay window when it is enlarged and shrunk around a drag or a
 flight, other
-Windows 10 (version 2004, build 19041+, is accepted by the gate; every measurement and
-smoke run was on Windows 11 build 28000), Windows 11 builds (including stable
+Windows 10 22H2 (build 19045.6466) is accepted by the gate and its live-card/capture
+behaviour was verified by hand (live cards update, no border at the cloaked window's
+original position), but every automated smoke run was on Windows 11 build 28000; the
+Windows 10 mode on other Windows 10 builds, Windows 11 builds (including stable
 24H2/25H2), multi-monitor behaviour (a release on
 another monitor), the GPU-device-loss recovery path, right-docked strips (the enlarged
 window's leftward growth and the negative-x translation are covered by unit tests only),
-the capture border being disabled on a non-borderless-capable machine, elevated windows
+elevated windows
 (shown as placeholders), the blank hit margin below a card and the absence of any card
 text on real hardware (no `DrawOp` exists for either; only the hit test is unit-tested),
 and the outline and menu item hit positions at scale factors other than 100 %. Missing
@@ -1179,5 +1445,5 @@ frames degrade to placeholders.
 | Sample config | `resources/assets/sample-config.yaml` (compiled into the binary) |
 | User config | `%USERPROFILE%\.glzr\glazewm\config.yaml` (or `--config` / `GLAZEWM_CONFIG_PATH`) |
 | Unit tests | `cargo test -p wm` |
-| End-to-end smoke test (shows test windows on the primary monitor) | `cargo test -p wm -- --ignored stage_runtime_smoke --nocapture`; add `--features ui_access` when a window manager built with `ui_access` (UIAccess) is running on the machine (§9) |
+| End-to-end smoke test (shows test windows on the primary monitor) | `cargo test -p wm -- --ignored stage_runtime_smoke --nocapture`; add `--features ui_access` when a window manager built with `ui_access` (UIAccess) is running on the machine (§9). Run it with no window manager running and the strip area clear (§9) |
 | Lint | `cargo fmt --check` and `cargo clippy --all-targets --all-features -- -D warnings` |

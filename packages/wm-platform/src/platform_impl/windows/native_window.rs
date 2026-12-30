@@ -35,8 +35,8 @@ use windows::{
         SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER,
         SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
         SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA,
-        WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-        WPF_ASYNCWINDOWPLACEMENT, WS_DLGFRAME, WS_EX_LAYERED,
+        SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_CLOSE, WPF_ASYNCWINDOWPLACEMENT, WS_DLGFRAME, WS_EX_LAYERED,
         WS_THICKFRAME,
       },
     },
@@ -483,6 +483,12 @@ impl NativeWindow {
         Ok(())
       }
     }
+  }
+
+  /// Implements [`NativeWindowWindowsExt::restore_without_activation`].
+  pub(crate) fn restore_without_activation(&self) -> crate::Result<()> {
+    unsafe { ShowWindowAsync(self.hwnd(), SW_SHOWNOACTIVATE) }.ok()?;
+    Ok(())
   }
 
   /// Implements [`NativeWindowWindowsExt::set_cloaked`].

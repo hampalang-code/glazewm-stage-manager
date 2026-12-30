@@ -1,3 +1,4 @@
+pub mod card_order;
 pub mod flight;
 pub mod groups;
 pub mod intent;
@@ -25,8 +26,9 @@ use wm_platform::stage_capture;
 use wm_platform::{Point, Rect};
 
 use crate::{
-  models::{Monitor, RootContainer},
+  models::{Monitor, RootContainer, WindowContainer},
   stage_manager::{
+    card_order::{CardKey, CardOrder},
     flight::{FlightKind, FlightRequest},
     groups::AppGroups,
     intent::{is_entering_window, StageIntent},
@@ -43,6 +45,11 @@ const SWITCH_MINIMIZE_TIMEOUT: Duration = Duration::from_secs(10);
 /// whether the OS foreground moved to it without a foreground event (a
 /// taskbar restore); see `intent::recheck_entering_windows`.
 const ENTERING_RECHECK_DELAY: Duration = Duration::from_millis(150);
+
+/// How long a held snapshot waits for the stage switch that releases it
+/// when nothing releases it earlier (an entering window restored from a
+/// card that never receives focus).
+pub const SNAPSHOT_HOLD: Duration = Duration::from_millis(400);
 
 /// Width reserved by the stage manager strip on a monitor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +77,11 @@ pub struct StageManager {
   /// Most to least recently minimized windows.
   minimize_order: MinimizeOrder,
 
+  /// Slot order of the strip's cards (`card_order::CardOrder`):
+  /// cards keep their slots; a stage switch swaps a card for the
+  /// applications it minimizes, any other card is appended.
+  card_order: CardOrder,
+
   /// Applications that share a card, held in memory until ungrouped,
   /// until an application is minimized on its own (see
   /// [`StageManager::window_minimized`]), or until an application has no
@@ -95,6 +107,14 @@ pub struct StageManager {
   /// (`intent::recheck_entering_windows`), `ENTERING_RECHECK_DELAY` after
   /// the latest mark.
   entering_recheck: Option<Instant>,
+
+  /// While set and in the future, [`StageManager::sync`] keeps snapshots
+  /// and flights into cards from the strips: a stage switch changes the
+  /// cards (the card whose windows return to the stage leaves, the cards
+  /// its minimizes create), and the strips show the result in one
+  /// snapshot instead of the intermediate reshuffle. Released when the
+  /// switch ends, at the latest at the deadline.
+  snapshot_hold: Option<Instant>,
 
   /// Windows whose native restore is deferred until their flight from
   /// the card lands, mapped to the landing time (`flight::land_due`).
@@ -142,10 +162,12 @@ impl StageManager {
 
     Self {
       minimize_order: MinimizeOrder::new(),
+      card_order: CardOrder::new(),
       groups: AppGroups::new(),
       switch_minimized: HashMap::new(),
       entering: HashSet::new(),
       entering_recheck: None,
+      snapshot_hold: None,
       in_flight: HashMap::new(),
       live_cards: HashSet::new(),
       live_cards_enabled: false,
@@ -453,31 +475,10 @@ impl StageManager {
     self.groups.group_of(app_key)
   }
 
-  /// Application groups, as used when building snapshots.
-  ///
-  /// Only for tests that build snapshots directly; the runtime is fed
-  /// through [`StageManager::sync`].
+  /// Application groups, for the tests of the grouping rules.
   #[cfg(test)]
   pub fn groups(&self) -> &AppGroups {
     &self.groups
-  }
-
-  /// Minimize order of windows, as used when building snapshots.
-  ///
-  /// Only for tests that build snapshots directly; the runtime is fed
-  /// through [`StageManager::sync`].
-  #[cfg(test)]
-  pub fn minimize_order(&self) -> &MinimizeOrder {
-    &self.minimize_order
-  }
-
-  /// Live cards, as used when building snapshots.
-  ///
-  /// Only for tests that build snapshots directly; the runtime is fed
-  /// through [`StageManager::sync`].
-  #[cfg(test)]
-  pub fn live_cards_set(&self) -> &HashSet<Uuid> {
-    &self.live_cards
   }
 
   /// Moves the recorded time of every switch-minimized window id `age`
@@ -529,11 +530,14 @@ impl StageManager {
       if let Some(runtime) = self.runtime.take() {
         info!("Stopping stage manager strips because the config changed.");
         runtime.shutdown();
-        // Entering marks and unsent flights belong to the stopped strips;
-        // deferred restores still land (see `flight::land_due`).
+        // Entering marks, unsent flights and the cards' slots belong to
+        // the stopped strips; deferred restores still land (see
+        // `flight::land_due`).
         self.entering.clear();
         self.entering_recheck = None;
         self.pending_flights.clear();
+        self.card_order = CardOrder::new();
+        self.snapshot_hold = None;
       }
 
       if !stage_manager.enabled {
@@ -552,7 +556,27 @@ impl StageManager {
       }
 
       info!("Starting stage manager strips.");
-      self.enable_live_cards(stage_manager.live_cards);
+
+      // Consumer Windows 10 has no borderless capture: the strip only
+      // captures cloaked live cards, so card previews require live cards.
+      let borderless_supported = stage_capture::borderless_supported();
+
+      if !stage_manager.live_cards && !borderless_supported {
+        static FORCE_LIVE_CARDS_WARNED: std::sync::Once =
+          std::sync::Once::new();
+
+        FORCE_LIVE_CARDS_WARNED.call_once(|| {
+          warn!(
+            "stage_manager.live_cards is forced on: Windows 10 has no \
+             borderless window capture, so previews require live cards."
+          );
+        });
+      }
+
+      self.enable_live_cards(effective_live_cards(
+        stage_manager.live_cards,
+        borderless_supported,
+      ));
       self.runtime = Some(runtime::StageRuntime::new(
         stage_manager.clone(),
         self.intent_tx.clone(),
@@ -650,24 +674,29 @@ impl StageManager {
 
     #[cfg(target_os = "windows")]
     {
-      let order = &self.minimize_order;
+      let snapshot = self.snapshot_of(root, config);
+
+      // While a stage switch is held, the strips keep showing the state
+      // before it and receive the result — the final cards and the
+      // flights into them — in one snapshot when the hold releases.
+      let held = self
+        .snapshot_hold
+        .is_some_and(|deadline| Instant::now() < deadline);
+      if !held {
+        self.snapshot_hold = None;
+      }
 
       let Some(runtime) = &mut self.runtime else {
         self.pending_flights.clear();
         return clear_reservations(root);
       };
 
-      let snapshot = build_snapshot(
-        root,
-        order,
-        &self.groups,
-        &self.live_cards,
-        config,
-      );
-      runtime.update(&snapshot);
+      if !held {
+        runtime.update(&snapshot);
 
-      for (device_name, request) in self.pending_flights.drain(..) {
-        runtime.flight(&device_name, request);
+        for (device_name, request) in self.pending_flights.drain(..) {
+          runtime.flight(&device_name, request);
+        }
       }
 
       apply_reservations(root, &snapshot, config, runtime)
@@ -678,6 +707,117 @@ impl StageManager {
       self.pending_flights.clear();
       clear_reservations(root)
     }
+  }
+
+  /// Builds the snapshot of all strips from `root`, bringing the card
+  /// slots up to date ([`CardOrder::arrange`]).
+  pub fn snapshot_of(
+    &mut self,
+    root: &RootContainer,
+    config: &StageManagerConfig,
+  ) -> StageSnapshot {
+    build_snapshot(
+      root,
+      &self.minimize_order,
+      &mut self.card_order,
+      &self.groups,
+      &self.live_cards,
+      config,
+    )
+  }
+
+  /// Key of the card an application's windows form: the sorted
+  /// applications of its group, or the application alone
+  /// (`snapshot::CardSnapshot::stage_app_keys`).
+  #[must_use]
+  pub fn card_key_of(&self, app_key: &str) -> CardKey {
+    self
+      .groups
+      .group_of(app_key)
+      .map_or_else(|| vec![app_key.to_string()], <[String]>::to_vec)
+  }
+
+  /// The strip (monitor device name) a window's card is shown on:
+  /// `None` for a window without a monitor.
+  #[must_use]
+  pub fn strip_of(window: &WindowContainer) -> Option<String> {
+    window
+      .monitor()
+      .map(|monitor| monitor.native_properties().device_name)
+  }
+
+  /// Records that the card of `key` on `strip` returns to the stage: the
+  /// cards the stage switch that follows creates take its slot
+  /// ([`StageManager::expect_card_swap`]).
+  pub fn vacate_card_slot(&mut self, strip: &str, key: &CardKey) {
+    self.card_order.vacate(strip, key, Instant::now());
+  }
+
+  /// [`StageManager::vacate_card_slot`] for the card of `window`'s
+  /// application on `window`'s strip.
+  pub fn vacate_window_card(&mut self, window: &WindowContainer) {
+    let Some(strip) = Self::strip_of(window) else {
+      return;
+    };
+
+    let key = self.card_key_of(&window.native_properties().process_name);
+    self.vacate_card_slot(&strip, &key);
+  }
+
+  /// The cards a stage switch is about to create (one per application of
+  /// `windows` that has no card yet) take the slot the switch vacated on
+  /// the windows' strip ([`StageManager::vacate_card_slot`]); without one
+  /// they are appended.
+  pub fn expect_card_swap(&mut self, windows: &[WindowContainer]) {
+    let Some(strip) = windows.first().and_then(Self::strip_of) else {
+      return;
+    };
+
+    let keys: Vec<CardKey> = windows
+      .iter()
+      .map(|window| {
+        self.card_key_of(&window.native_properties().process_name)
+      })
+      .collect();
+
+    self.expect_card_keys(&strip, keys);
+  }
+
+  /// [`StageManager::expect_card_swap`] for cards known by their keys on
+  /// `strip`; cards that already have a slot are left out.
+  pub fn expect_card_keys(&mut self, strip: &str, keys: Vec<CardKey>) {
+    let mut expected: Vec<CardKey> = Vec::new();
+
+    for key in keys {
+      if !self.card_order.contains(strip, &key) && !expected.contains(&key)
+      {
+        expected.push(key);
+      }
+    }
+
+    self.card_order.expect(strip, expected, Instant::now());
+  }
+
+  /// Holds the snapshots and the flights into cards from the strips
+  /// until [`StageManager::release_snapshots`] or [`SNAPSHOT_HOLD`]: a
+  /// stage switch then shows its result in one snapshot instead of the
+  /// intermediate reshuffle.
+  pub fn hold_snapshots(&mut self) {
+    self.snapshot_hold = Some(Instant::now() + SNAPSHOT_HOLD);
+  }
+
+  /// Lets the strips see the snapshot again: the next
+  /// [`StageManager::sync`] forwards it with the flights held back, and
+  /// the WM loop runs one when no switch does (`next_snapshot_release`
+  /// becomes due at once).
+  pub fn release_snapshots(&mut self) {
+    self.snapshot_hold = Some(Instant::now());
+  }
+
+  /// When the snapshot hold ends if nothing releases it earlier.
+  #[must_use]
+  pub fn next_snapshot_release(&self) -> Option<Instant> {
+    self.snapshot_hold
   }
 
   /// Hides the strips while the WM is paused and shows them again on
@@ -993,6 +1133,16 @@ pub fn reserved_width(
   reserved.round() as i32
 }
 
+/// Whether live cards are enabled for a stage manager config: the config
+/// value, except on systems without borderless capture, where the strip
+/// only captures cloaked live cards and card previews require them.
+fn effective_live_cards(
+  config_live_cards: bool,
+  borderless_supported: bool,
+) -> bool {
+  config_live_cards || !borderless_supported
+}
+
 #[cfg(test)]
 mod tests {
   use std::{
@@ -1009,8 +1159,8 @@ mod tests {
       Monitor, NonTilingWindow, RootContainer, TilingWindow, Workspace,
     },
     stage_manager::{
-      reserved_width,
-      snapshot::{build_snapshot, CardSnapshot, CardWindowSnapshot},
+      effective_live_cards, reserved_width,
+      snapshot::{CardSnapshot, CardWindowSnapshot},
       StageManager,
     },
     traits::{CommonGetters, WindowGetters},
@@ -1033,15 +1183,9 @@ mod tests {
   /// monitor's strip in a snapshot.
   fn card_front_apps(
     root: &RootContainer,
-    state: &StageManager,
+    state: &mut StageManager,
   ) -> Vec<String> {
-    let snapshot = build_snapshot(
-      root,
-      state.minimize_order(),
-      state.groups(),
-      state.live_cards_set(),
-      &enabled_config(),
-    );
+    let snapshot = state.snapshot_of(root, &enabled_config());
 
     snapshot.monitors[0]
       .cards
@@ -1088,11 +1232,12 @@ mod tests {
     assert_eq!(reserved_width(&config, 1.0), 469);
   }
 
-  /// `sync` prunes windows that are no longer minimized from the minimize
-  /// order, so a window that is minimized again without being recorded
-  /// falls back to focus order behind recorded windows.
+  /// `sync` keeps the cards in their slots: the order of the cards
+  /// follows the order they were created in, not the minimize order, so a
+  /// window restored and minimized again is a new card at the end, and
+  /// recording a minimize moves no card.
   #[test]
-  fn sync_prunes_restored_windows_from_minimize_order() {
+  fn sync_keeps_the_cards_in_their_slots() {
     let w1 = NonTilingWindow::mock()
       .title("w1".to_string())
       .process_name("app-w1".to_string())
@@ -1116,28 +1261,38 @@ mod tests {
     let config = enabled_config();
     let mut state = StageManager::new();
 
-    // w2 was minimized most recently, so it comes first.
+    // w1 was minimized first, so its card comes first whatever the
+    // minimize order says.
     state.record_minimized(w1.id());
     state.record_minimized(w2.id());
     state.sync(&root, &config);
-    assert_eq!(card_front_apps(&root, &state), vec!["app-w2", "app-w1"]);
+    assert_eq!(
+      card_front_apps(&root, &mut state),
+      vec!["app-w1", "app-w2"]
+    );
 
-    // w2 is restored; `sync` prunes it from the minimize order.
+    // w2 is restored and minimized again: its card is new and appended.
     w2.set_state(WindowState::Tiling);
     state.sync(&root, &config);
+    assert_eq!(card_front_apps(&root, &mut state), vec!["app-w1"]);
 
-    // w2 is minimized again without being recorded: being unrecorded, it
-    // follows the still-recorded w1 in focus order.
     w2.set_state(WindowState::Minimized);
-    assert_eq!(card_front_apps(&root, &state), vec!["app-w1", "app-w2"]);
+    assert_eq!(
+      card_front_apps(&root, &mut state),
+      vec!["app-w1", "app-w2"]
+    );
 
-    // Recording w2 again moves it back to the front.
+    // Recording w2's minimize again moves no card.
     state.record_minimized(w2.id());
-    assert_eq!(card_front_apps(&root, &state), vec!["app-w2", "app-w1"]);
+    assert_eq!(
+      card_front_apps(&root, &mut state),
+      vec!["app-w1", "app-w2"]
+    );
   }
 
   /// A recorded minimize is reflected in the next snapshot's cards with
-  /// the window's metadata.
+  /// the window's metadata; the cards follow the order they were created
+  /// in.
   #[test]
   fn record_minimized_orders_cards_in_snapshot() {
     let w1 = NonTilingWindow::mock()
@@ -1165,26 +1320,12 @@ mod tests {
     state.record_minimized(w2.id());
     state.sync(&root, &enabled_config());
 
-    let snapshot = build_snapshot(
-      &root,
-      state.minimize_order(),
-      state.groups(),
-      state.live_cards_set(),
-      &enabled_config(),
-    );
+    // The cards follow the order they were created in: w1's first.
+    let snapshot = state.snapshot_of(&root, &enabled_config());
 
     assert_eq!(
       snapshot.monitors[0].cards,
       vec![
-        CardSnapshot {
-          app_keys: vec!["app-second".to_string()],
-          stage_app_keys: vec!["app-second".to_string()],
-          windows: vec![CardWindowSnapshot {
-            window_id: w2.id(),
-            native_window_id: w2.native().id(),
-            app_key: "app-second".to_string(),
-          }],
-        },
         CardSnapshot {
           app_keys: vec!["app-first".to_string()],
           stage_app_keys: vec!["app-first".to_string()],
@@ -1192,6 +1333,15 @@ mod tests {
             window_id: w1.id(),
             native_window_id: w1.native().id(),
             app_key: "app-first".to_string(),
+          }],
+        },
+        CardSnapshot {
+          app_keys: vec!["app-second".to_string()],
+          stage_app_keys: vec!["app-second".to_string()],
+          windows: vec![CardWindowSnapshot {
+            window_id: w2.id(),
+            native_window_id: w2.native().id(),
+            app_key: "app-second".to_string(),
           }],
         },
       ]
@@ -1383,6 +1533,18 @@ mod tests {
       state.take_due_landings(now + Duration::from_secs(1)),
       Vec::<Uuid>::new()
     );
+  }
+
+  /// Without borderless capture (consumer Windows 10) live cards are
+  /// forced on, because the strip only captures cloaked live cards and
+  /// card previews require them; with borderless capture the config
+  /// decides.
+  #[test]
+  fn live_cards_are_forced_on_without_borderless_capture() {
+    assert!(effective_live_cards(false, false));
+    assert!(effective_live_cards(true, false));
+    assert!(!effective_live_cards(false, true));
+    assert!(effective_live_cards(true, true));
   }
 
   /// A live card is tracked by the stage manager: the minimize that

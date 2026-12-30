@@ -1,6 +1,8 @@
 use tracing::info;
 use wm_common::{DisplayState, HideMethod};
 use wm_platform::NativeWindow;
+#[cfg(target_os = "windows")]
+use wm_platform::NativeWindowWindowsExt;
 
 use crate::{
   commands::window::manage_window,
@@ -15,7 +17,10 @@ use crate::{
 /// A window the WM is showing (`Showing`) becomes `Shown`. The uncloak of
 /// a live card arrives here as well (`EVENT_OBJECT_UNCLOAKED`): the shell
 /// showed the card's window (a taskbar button, Alt+Tab), which is an
-/// OS-initiated restore.
+/// OS-initiated restore. A show event alone does not mean the card was
+/// uncloaked — the card's own conversion restores its natively minimized
+/// window while it stays cloaked — so only a live card whose cloak is
+/// gone is restored.
 pub fn handle_window_shown(
   native_window: NativeWindow,
   state: &mut WmState,
@@ -25,6 +30,14 @@ pub fn handle_window_shown(
 
   if let Some(window) = found_window {
     if state.stage_manager.is_live_card(window.id()) {
+      // A show event alone does not mean the card was uncloaked: the
+      // card's own conversion restores its natively minimized window
+      // while it stays cloaked.
+      #[cfg(target_os = "windows")]
+      if window.native().is_cloaked().unwrap_or(false) {
+        return Ok(());
+      }
+
       return live_card::restore_activated(&window, state, config);
     }
 

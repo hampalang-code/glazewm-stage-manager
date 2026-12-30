@@ -35,11 +35,18 @@ use super::stage_canvas::{
 use crate::Error;
 
 /// The oldest Windows build the strip supports: Windows 10 version 2004
-/// (19041), the first build with borderless window capture and
-/// `WDA_EXCLUDEFROMCAPTURE`. Windows Graphics Capture itself exists since
-/// Windows 10 1803 (17134); its availability is checked at runtime too
+/// (19041), the first build with `WDA_EXCLUDEFROMCAPTURE`. Windows
+/// Graphics Capture itself exists since Windows 10 1803 (17134); its
+/// availability is checked at runtime too
 /// (`GraphicsCaptureSession::IsSupported`).
 const MINIMUM_CAPTURE_BUILD: u32 = 19041;
+
+/// The first Windows build with borderless window capture
+/// (`GraphicsCaptureAccess` / `SetIsBorderRequired`): 20348 (Windows 10
+/// version 2104, i.e. Windows Server 2022 / Windows 11). Consumer
+/// Windows 10 (19041–19045) has no `IGraphicsCaptureSession3`, so its
+/// capture indicator border cannot be disabled.
+const MINIMUM_BORDERLESS_BUILD: u32 = 20348;
 
 /// Whether the OS build number is supported by the strip
 /// ([`MINIMUM_CAPTURE_BUILD`]).
@@ -47,24 +54,18 @@ pub(crate) fn is_supported_build(build_number: u32) -> bool {
   build_number >= MINIMUM_CAPTURE_BUILD
 }
 
+/// Whether the OS build number has borderless window capture
+/// ([`MINIMUM_BORDERLESS_BUILD`]).
+pub(crate) fn borderless_supported_build(build_number: u32) -> bool {
+  build_number >= MINIMUM_BORDERLESS_BUILD
+}
+
 /// The registry path holding the real OS build number.
 const CURRENT_VERSION_KEY: &str =
   "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
 
-/// Whether Windows Graphics Capture is available on this OS: Windows 10
-/// version 2004 (build 19041) or newer, and the OS reports capture as
-/// supported (`GraphicsCaptureSession::IsSupported`).
-///
-/// The build number is read from the registry: the version APIs report
-/// faked values to binaries without an OS-version manifest.
-/// `IsSupported` needs `WinRT` on the calling thread; where it cannot be
-/// queried (the WM thread has no COM apartment), the build number alone
-/// decides.
-///
-/// # Platform-specific
-///
-/// This function is only available on Windows.
-pub(crate) fn is_supported() -> bool {
+/// Reads the real OS build number from the registry.
+fn current_build_number() -> Option<u32> {
   let mut build = [0u16; 16];
   #[allow(clippy::cast_possible_truncation)] // The buffer size is tiny.
   let mut build_size = (build.len() * std::mem::size_of::<u16>()) as u32;
@@ -85,14 +86,14 @@ pub(crate) fn is_supported() -> bool {
 
   if result.is_err() {
     tracing::warn!("Failed to read the Windows build number: {result:?}");
-    return false;
+    return None;
   }
 
   #[allow(clippy::cast_possible_truncation)] // The size fits in `usize`.
   let len =
     (build_size as usize / std::mem::size_of::<u16>()).saturating_sub(1);
 
-  let Ok(build_number) = String::from_utf16(&build[..len])
+  String::from_utf16(&build[..len])
     .map_err(|err| tracing::warn!("Invalid build number string: {err}"))
     .and_then(|build| {
       build
@@ -100,12 +101,37 @@ pub(crate) fn is_supported() -> bool {
         .parse::<u32>()
         .map_err(|err| tracing::warn!("Invalid build number: {err}"))
     })
-  else {
-    return false;
-  };
+    .ok()
+}
 
-  is_supported_build(build_number)
+/// Whether Windows Graphics Capture is available on this OS: Windows 10
+/// version 2004 (build 19041) or newer, and the OS reports capture as
+/// supported (`GraphicsCaptureSession::IsSupported`).
+///
+/// The build number is read from the registry: the version APIs report
+/// faked values to binaries without an OS-version manifest.
+/// `IsSupported` needs `WinRT` on the calling thread; where it cannot be
+/// queried (the WM thread has no COM apartment), the build number alone
+/// decides.
+///
+/// # Platform-specific
+///
+/// This function is only available on Windows.
+pub(crate) fn is_supported() -> bool {
+  current_build_number().is_some_and(is_supported_build)
     && GraphicsCaptureSession::IsSupported().unwrap_or(true)
+}
+
+/// Whether borderless window capture exists on this OS build: Windows 10
+/// version 2104 (build 20348) / Windows 11 or newer. Consumer Windows 10
+/// (19041–19045) has no borderless capture API and always draws the
+/// yellow capture indicator border.
+///
+/// # Platform-specific
+///
+/// This function is only available on Windows.
+pub(crate) fn borderless_supported() -> bool {
+  current_build_number().is_some_and(borderless_supported_build)
 }
 
 /// Requests borderless (yellow-border-free) window capture permission.
@@ -116,15 +142,28 @@ pub(crate) fn is_supported() -> bool {
 /// COM to be initialized on the calling thread (e.g. via `StripComInit` on
 /// the strip thread).
 ///
-/// Logs a warning when borderless capture was not allowed.
+/// Returns whether borderless capture is available (`true` when the
+/// request was granted; `false` when the OS has no borderless capture,
+/// e.g. consumer Windows 10, or the user denied it). A warning is logged
+/// when borderless capture is not available.
 ///
 /// # Platform-specific
 ///
 /// This function is only available on Windows.
-pub(crate) fn request_borderless() -> crate::Result<()> {
-  let operation = GraphicsCaptureAccess::RequestAccessAsync(
+pub(crate) fn request_borderless() -> crate::Result<bool> {
+  let operation = match GraphicsCaptureAccess::RequestAccessAsync(
     GraphicsCaptureAccessKind::Borderless,
-  )?;
+  ) {
+    Ok(operation) => operation,
+    Err(err) => {
+      tracing::warn!(
+        "Borderless window capture is not available on this Windows \
+         build (it requires build 20348 or newer); only cloaked live \
+         cards are captured: {err}"
+      );
+      return Ok(false);
+    }
+  };
 
   // Poll the (agile) async operation instead of blocking on a completion
   // event so this is safe from any apartment, with a bounded wait.
@@ -151,11 +190,12 @@ pub(crate) fn request_borderless() -> crate::Result<()> {
 
   if !allowed {
     tracing::warn!(
-      "Borderless window capture was not allowed ({status:?})."
+      "Borderless window capture was not allowed ({status:?}); only \
+       cloaked live cards are captured."
     );
   }
 
-  Ok(())
+  Ok(allowed)
 }
 
 /// The newest captured frame of a window, handed out by
@@ -231,11 +271,15 @@ impl CapturedFrame {
 /// (the pool is deliberately not recreated, which would hang on this OS
 /// build while a handler is registered).
 ///
-/// Each session disables the Windows Graphics Capture indicator border
-/// with `SetIsBorderRequired(false)` before it starts (the borderless
-/// capability itself is requested once per process by
-/// `request_borderless`). If disabling fails, a warning is logged once and
-/// the session keeps capturing with the border visible.
+/// Each session started with `borderless` disables the Windows Graphics
+/// Capture indicator border with `SetIsBorderRequired(false)` before it
+/// starts (the borderless capability itself is requested once per
+/// process by `request_borderless`). If disabling fails, a warning is
+/// logged once and the session keeps capturing with the border visible.
+/// Without borderless capture (consumer Windows 10) the caller only
+/// captures cloaked live cards, whose border is not visible on screen,
+/// and passes `borderless = false` so the session does not attempt to
+/// disable it.
 ///
 /// No policy lives here: the caller decides which windows to capture.
 pub(crate) struct WindowCaptureSession {
@@ -257,6 +301,7 @@ impl WindowCaptureSession {
     hwnd: isize,
     device: &StageD3DDevice,
     on_frame: Box<dyn Fn() + Send + Sync>,
+    borderless: bool,
   ) -> crate::Result<Self> {
     // `GraphicsCaptureItem` cannot be created for windows with
     // `WS_EX_TOOLWINDOW`/`WS_EX_NOACTIVATE` on this OS build
@@ -366,15 +411,20 @@ impl WindowCaptureSession {
     // process-wide borderless capability is requested once by the caller
     // (`request_borderless`); when the capability is denied or the
     // property is unsupported, capture still works and the border stays.
-    if let Err(err) = session.SetIsBorderRequired(false) {
-      static BORDER_WARNED: Once = Once::new();
+    // Without borderless capture the caller only captures cloaked live
+    // cards, whose border is not visible on screen, so there is nothing
+    // to disable.
+    if borderless {
+      if let Err(err) = session.SetIsBorderRequired(false) {
+        static BORDER_WARNED: Once = Once::new();
 
-      BORDER_WARNED.call_once(|| {
-        tracing::warn!(
-          "Could not disable the Windows Graphics Capture border; the \
-           capture indicator border stays visible: {err}"
-        );
-      });
+        BORDER_WARNED.call_once(|| {
+          tracing::warn!(
+            "Could not disable the Windows Graphics Capture border; the \
+             capture indicator border stays visible: {err}"
+          );
+        });
+      }
     }
 
     session.StartCapture()?;
@@ -433,7 +483,7 @@ fn frame_texture(
 
 #[cfg(test)]
 mod tests {
-  use super::is_supported_build;
+  use super::{borderless_supported_build, is_supported_build};
 
   /// The strip supports Windows 10 version 2004 (build 19041) and newer,
   /// including Windows 11.
@@ -444,5 +494,18 @@ mod tests {
     assert!(is_supported_build(19041));
     assert!(is_supported_build(22000));
     assert!(is_supported_build(28000));
+  }
+
+  /// Borderless capture exists from build 20348 (Windows 10 version 2104,
+  /// i.e. Windows Server 2022 / Windows 11) on; consumer Windows 10
+  /// (builds 19041–19045) has no borderless capture API.
+  #[test]
+  fn borderless_capture_starts_at_build_20348() {
+    assert!(!borderless_supported_build(19041));
+    assert!(!borderless_supported_build(19045));
+    assert!(!borderless_supported_build(20347));
+    assert!(borderless_supported_build(20348));
+    assert!(borderless_supported_build(22000));
+    assert!(borderless_supported_build(28000));
   }
 }

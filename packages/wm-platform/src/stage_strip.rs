@@ -1,7 +1,10 @@
 //! Overlay strip window for the Stage Manager side strip.
 //!
 //! Public facades over the Windows-only `platform_impl` implementation.
-use crate::{models::Point, platform_impl};
+use crate::{
+  models::{Point, Rect},
+  platform_impl,
+};
 
 /// Input events delivered to a [`StripWindow`], in window-local physical
 /// pixels.
@@ -139,6 +142,25 @@ impl StripWindow {
   /// Hides the window.
   pub fn hide(&self) {
     self.inner.hide();
+  }
+
+  /// Replaces the window's input region with the union of the given
+  /// rectangles, in window-local physical pixels.
+  ///
+  /// On Windows the region (`SetWindowRgn`) clips drawing and input
+  /// together: points outside it are neither drawn nor hit-tested, and
+  /// clicks there reach the window underneath (e.g. the desktop). An
+  /// empty slice sets an empty region that draws and receives nothing;
+  /// call [`StripWindow::clear_input_region`] to restore the full window
+  /// rectangle.
+  pub fn set_input_region(&self, rects: &[Rect]) -> crate::Result<()> {
+    self.inner.set_input_region(rects)
+  }
+
+  /// Removes the window's input region, so the whole window rectangle
+  /// receives input and clips nothing again.
+  pub fn clear_input_region(&self) -> crate::Result<()> {
+    self.inner.clear_input_region()
   }
 
   /// Gets the raw window handle (`HWND`) of the strip window.

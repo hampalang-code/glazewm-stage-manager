@@ -16,9 +16,12 @@
 //!   switch) cloaks the window and converts its WM state at once, since no
 //!   OS minimize event will arrive ([`became_live_card`]); an OS-initiated
 //!   minimize (title bar, taskbar button) is converted by its event as
-//!   today and then cloaked and restored natively ([`cloak_minimized`]).
-//!   Windows already minimized when live cards start (WM start, config
-//!   reload, unpause) are revived the same way ([`revive_minimized`]).
+//!   today and then cloaked and restored natively without activating it
+//!   ([`cloak_minimized`]) — its activation would fire the foreground
+//!   event that [`restore_activated`] answers, and the card would come
+//!   back as a window at once. Windows already minimized when live cards
+//!   start (WM start, config reload, unpause) are revived the same way
+//!   ([`revive_minimized`]).
 //! - **Restore.** A WM-initiated restore (card click, `toggle-minimized`,
 //!   automatic switch) defers the native side until its flight lands:
 //!   `flight::land_due` positions and uncloaks the window ([`uncloak`]).
@@ -156,9 +159,14 @@ pub(crate) fn cloak(window: &WindowContainer) -> bool {
 }
 
 /// Cloaks `window` (which is natively minimized), then restores it
-/// natively, so nothing flashes: the window was hidden as iconic and is
-/// hidden as cloaked in between. Returns whether the window is now a
-/// restored, cloaked live card; a failure leaves it minimized as before.
+/// natively without activating it, so nothing flashes: the window was
+/// hidden as iconic and is hidden as cloaked in between. The restore
+/// must not activate the window — that would make the still-cloaked
+/// window the foreground window, and the foreground event it fires is
+/// what `handle_window_focused` takes for an OS-initiated restore, so
+/// the card would come right back as a window. Returns whether the
+/// window is now a restored, cloaked live card; a failure leaves it
+/// minimized as before.
 #[cfg(target_os = "windows")]
 pub(crate) fn cloak_minimized(window: &WindowContainer) -> bool {
   let native = window.native();
@@ -168,7 +176,7 @@ pub(crate) fn cloak_minimized(window: &WindowContainer) -> bool {
     return false;
   }
 
-  if let Err(err) = native.restore(None) {
+  if let Err(err) = native.restore_without_activation() {
     warn!(
       "Could not restore cloaked {window} for a live card: {err}; it \
        stays minimized."

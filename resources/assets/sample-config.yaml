@@ -43,7 +43,9 @@ general:
 # Optional stage manager side strip. Shows the minimized windows of the
 # workspace currently displayed on each monitor, grouped into one card
 # per application, as a strip of stacked app cards.
-# ** Requires Windows 10 version 2004 (build 19041) or newer.
+# ** Requires Windows 10 version 2004 (build 19041) or newer. On Windows 10
+#    (builds 19041-19045) borderless window capture is unavailable, so the
+#    strip captures only cloaked live cards and forces live_cards on.
 # stage_manager:
 #   # Whether the stage manager strip is enabled.
 #   enabled: false
@@ -62,7 +64,8 @@ general:
 #   # Whether minimized windows are shown as live cards: they are cloaked
 #   # (hidden by the shell) instead of being minimized, so they keep
 #   # rendering and their card shows what they display right now. Apps that
-#   # stop rendering while cloaked simply keep their last picture.
+#   # stop rendering while cloaked simply keep their last picture. Forced on
+#   # on Windows 10, where previews require live cards.
 #   # live_cards: true
 
 gaps:

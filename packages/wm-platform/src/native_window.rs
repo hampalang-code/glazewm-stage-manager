@@ -238,6 +238,20 @@ pub trait NativeWindowWindowsExt {
   /// This method is only available on Windows.
   fn restore(&self, outer_frame: Option<&Rect>) -> crate::Result<()>;
 
+  /// Restores the window (unminimizes) without activating it
+  /// (`SW_SHOWNOACTIVATE`).
+  ///
+  /// Unlike `restore`, the window does not become the foreground window
+  /// and no `EVENT_SYSTEM_FOREGROUND` follows. Use it for restores the
+  /// user did not ask for, like the native restore of a live card, whose
+  /// foreground event `handle_window_focused` would otherwise take for an
+  /// OS-initiated restore.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn restore_without_activation(&self) -> crate::Result<()>;
+
   /// Cloaks or uncloaks the window.
   ///
   /// # Platform-specific
@@ -416,6 +430,10 @@ impl NativeWindowWindowsExt for NativeWindow {
 
   fn restore(&self, outer_frame: Option<&Rect>) -> crate::Result<()> {
     self.inner.restore(outer_frame)
+  }
+
+  fn restore_without_activation(&self) -> crate::Result<()> {
+    self.inner.restore_without_activation()
   }
 
   fn set_cloaked(&self, cloaked: bool) -> crate::Result<()> {

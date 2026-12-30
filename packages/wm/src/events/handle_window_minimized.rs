@@ -9,7 +9,7 @@ use crate::{
     container::set_focused_descendant, window::update_window_state,
   },
   models::WindowContainer,
-  stage_manager::live_card,
+  stage_manager::{live_card, StageManager},
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -20,8 +20,9 @@ use crate::{
 /// The OS minimized the window natively, so its WM state becomes
 /// `Minimized` and the minimize is recorded
 /// ([`window_became_minimized`]). With live cards enabled the window then
-/// becomes one: it is cloaked and restored natively, so it keeps rendering
-/// for its card while staying hidden (`live_card::cloak_minimized`).
+/// becomes one: it is cloaked and restored natively without being
+/// activated, so it keeps rendering for its card while staying hidden
+/// (`live_card::cloak_minimized`).
 pub fn handle_window_minimized(
   native_window: &NativeWindow,
   state: &mut WmState,
@@ -63,7 +64,8 @@ pub fn handle_window_minimized(
       window_became_minimized(&window, state, flight);
 
       // A live card keeps its window rendering: cloak it, then restore it
-      // natively, so nothing flashes between the two states.
+      // natively without activating it, so nothing flashes between the two
+      // states and the foreground window stays where it is.
       if live_card::plan_minimize(state, &window)
         == live_card::MinimizePlan::LiveCard
         && live_card::cloak_minimized(&window)
@@ -99,11 +101,28 @@ pub(crate) fn window_became_minimized(
   state.stage_manager.record_minimized(window.id());
 
   let app_key = window.native_properties().process_name;
-  state.stage_manager.window_minimized(
-    window.id(),
-    &app_key,
-    is_shown_with_other_group_app(state, window, &app_key),
-  );
+  let detach = is_shown_with_other_group_app(state, window, &app_key);
+
+  if detach {
+    // The group card splits in place: the cards of the applications that
+    // still have minimized windows take its slot.
+    let group_key = state.stage_manager.card_key_of(&app_key);
+    state.stage_manager.vacate_window_card(window);
+
+    let split: Vec<Vec<String>> = group_key
+      .iter()
+      .filter(|member| has_minimized_window(state, member))
+      .map(|member| vec![member.clone()])
+      .collect();
+
+    if let Some(strip) = StageManager::strip_of(window) {
+      state.stage_manager.expect_card_keys(&strip, split);
+    }
+  }
+
+  state
+    .stage_manager
+    .window_minimized(window.id(), &app_key, detach);
 
   // The window's picture flies from the window's frame into its card
   // (across the next snapshot, which creates the card).
@@ -125,6 +144,18 @@ pub(crate) fn window_became_minimized(
     state.pending_sync.queue_focus_change().queue_cursor_jump();
     state.unmanaged_or_minimized_timestamp = Some(Instant::now());
   }
+}
+
+/// Whether an application has a minimized window on a displayed
+/// workspace, i.e. a card.
+fn has_minimized_window(state: &WmState, app_key: &str) -> bool {
+  state.windows().into_iter().any(|window| {
+    window.state() == WindowState::Minimized
+      && window.native_properties().process_name == app_key
+      && window
+        .workspace()
+        .is_some_and(|workspace| workspace.is_displayed())
+  })
 }
 
 /// Whether the group of `app_key` is shown together with `window`:
@@ -173,12 +204,15 @@ mod tests {
     Dispatcher, NativeWindow, NativeWindowWindowsExt, Rect,
   };
 
-  use super::{handle_window_minimized, is_shown_with_other_group_app};
+  use super::{
+    handle_window_minimized, is_shown_with_other_group_app,
+    window_became_minimized,
+  };
   use crate::{
     commands::container::attach_container,
     events::handle_window_minimize_ended::handle_window_minimize_ended,
     models::{Monitor, RootContainer, TilingWindow, Workspace},
-    traits::WindowGetters,
+    traits::{CommonGetters, WindowGetters},
     user_config::UserConfig,
     wm_state::WmState,
   };
@@ -359,5 +393,79 @@ mod tests {
       &tree.a1.clone().into(),
       "alpha"
     ));
+  }
+
+  /// A user minimize that splits an application off its group splits the
+  /// group card in place: the applications' cards take the group card's
+  /// slot (those with a card, oldest minimize first) instead of being
+  /// appended, and the other cards keep their slots.
+  #[test]
+  fn detaching_minimize_splits_the_group_card_in_place() {
+    let mut tree = tree();
+    let config = enabled_config();
+    let displayed = tree.a1.workspace().unwrap();
+
+    // A second `alpha` window, visible, to minimize.
+    let a3 = TilingWindow::mock()
+      .title("a3".to_string())
+      .process_name("alpha".to_string())
+      .call();
+    // A card before the group card.
+    let delta = TilingWindow::mock()
+      .title("delta".to_string())
+      .process_name("delta".to_string())
+      .call();
+    // A card after the group card.
+    let epsilon = TilingWindow::mock()
+      .title("epsilon".to_string())
+      .process_name("epsilon".to_string())
+      .call();
+    for window in [&delta, &epsilon, &a3] {
+      attach_container(
+        &window.clone().into(),
+        &displayed.clone().into(),
+        None,
+      )
+      .unwrap();
+    }
+
+    let root = tree.state.root_container.clone();
+    let stage_config = &config.value.stage_manager;
+    tree.state.stage_manager.record_minimized(tree.a1.id());
+    tree.state.stage_manager.sync(&root, stage_config);
+    delta.set_state(WindowState::Minimized);
+    tree.state.stage_manager.record_minimized(delta.id());
+    tree.state.stage_manager.sync(&root, stage_config);
+    epsilon.set_state(WindowState::Minimized);
+    tree.state.stage_manager.record_minimized(epsilon.id());
+    tree.state.stage_manager.sync(&root, stage_config);
+
+    let slots = |state: &mut WmState| -> Vec<String> {
+      state
+        .stage_manager
+        .snapshot_of(&state.root_container, stage_config)
+        .monitors[0]
+        .cards
+        .iter()
+        .map(|card| card.stage_app_keys.join("+"))
+        .collect()
+    };
+    assert_eq!(
+      slots(&mut tree.state),
+      vec!["alpha+beta", "delta", "epsilon"]
+    );
+
+    // `a3` is minimized while `beta` (b1) is visible: `alpha` leaves the
+    // group. `beta` has no card (b2 is stowed), so only `alpha`'s card
+    // takes the group card's slot.
+    a3.set_state(WindowState::Minimized);
+    window_became_minimized(&a3.clone().into(), &mut tree.state, None);
+    tree.state.stage_manager.sync(&root, stage_config);
+
+    assert_eq!(
+      slots(&mut tree.state),
+      vec!["alpha", "delta", "epsilon"],
+      "the split card keeps the group card's slot"
+    );
   }
 }

@@ -12,10 +12,13 @@ use windows::{
   core::{w, PCWSTR},
   Win32::{
     Foundation::{
-      CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WAIT_FAILED,
-      WAIT_TIMEOUT, WPARAM,
+      CloseHandle, BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
+      WAIT_FAILED, WAIT_TIMEOUT, WPARAM,
     },
-    Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, PAINTSTRUCT},
+    Graphics::Gdi::{
+      BeginPaint, ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject,
+      EndPaint, SetWindowRgn, PAINTSTRUCT, RGN_OR,
+    },
     Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
     System::{
       LibraryLoader::GetModuleHandleW,
@@ -58,7 +61,7 @@ use windows::{
 };
 
 use super::set_foreground_window;
-use crate::StripInput;
+use crate::{Rect, StripInput};
 
 /// High bit of `GetAsyncKeyState`'s return value, set while the key is
 /// down.
@@ -248,6 +251,103 @@ impl StripWindow {
     unsafe {
       ShowWindow(HWND(self.hwnd), SW_HIDE);
     }
+  }
+
+  /// Replaces the window's input region with the union of the given
+  /// rectangles, in window-local physical pixels.
+  ///
+  /// `SetWindowRgn` clips drawing and input together: outside the region
+  /// the window draws nothing and receives no input, so clicks there
+  /// reach the window underneath (e.g. the desktop). An empty slice sets
+  /// an empty region. The system owns the region once the call succeeds;
+  /// on failure the previous region (if any) stays in place.
+  pub(crate) fn set_input_region(
+    &self,
+    rects: &[Rect],
+  ) -> crate::Result<()> {
+    // SAFETY: `CreateRectRgn` creates a new empty region on success and
+    // returns a null handle on failure.
+    let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
+    if region.0 == 0 {
+      return Err(crate::Error::Platform(
+        "Creation of the strip window region failed.".to_string(),
+      ));
+    }
+
+    for rect in rects {
+      // SAFETY: `rect` is a valid rectangle; a null handle means failure.
+      let piece = unsafe {
+        CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom)
+      };
+      if piece.0 == 0 {
+        // SAFETY: `region` was created above and is not handed to the
+        // system on the error path.
+        unsafe {
+          let _ = DeleteObject(region);
+        }
+        return Err(crate::Error::Platform(
+          "Creation of a strip window region rectangle failed."
+            .to_string(),
+        ));
+      }
+
+      // SAFETY: Both regions are valid; `region` accumulates the union.
+      let combined = unsafe { CombineRgn(region, region, piece, RGN_OR) };
+      // SAFETY: `piece` was created above and is no longer needed;
+      // `CombineRgn` does not take ownership of its source regions.
+      unsafe {
+        let _ = DeleteObject(piece);
+      }
+
+      // `CombineRgn` returns 0 (`ERROR`) on failure.
+      if combined.0 == 0 {
+        // SAFETY: `region` was created above and is not handed to the
+        // system on the error path.
+        unsafe {
+          let _ = DeleteObject(region);
+        }
+        return Err(crate::Error::Platform(
+          "Union of the strip window region failed.".to_string(),
+        ));
+      }
+    }
+
+    // SAFETY: `region` is a valid region; the window is owned by this
+    // instance. On success the system owns the region and it must not be
+    // deleted here.
+    let result = unsafe {
+      SetWindowRgn(HWND(self.hwnd), Some(&region), BOOL::from(true))
+    };
+
+    if result == 0 {
+      // SAFETY: The call failed, so the region is still owned by this
+      // function and is deleted.
+      unsafe {
+        let _ = DeleteObject(region);
+      }
+      return Err(crate::Error::Platform(
+        "Failed to set the strip window region.".to_string(),
+      ));
+    }
+
+    Ok(())
+  }
+
+  /// Removes the window's input region, so the whole window rectangle
+  /// draws and receives input again.
+  pub(crate) fn clear_input_region(&self) -> crate::Result<()> {
+    // SAFETY: A null region resets the window to its full rectangle; the
+    // call returns 0 on failure.
+    let result =
+      unsafe { SetWindowRgn(HWND(self.hwnd), None, BOOL::from(true)) };
+
+    if result == 0 {
+      return Err(crate::Error::Platform(
+        "Failed to clear the strip window region.".to_string(),
+      ));
+    }
+
+    Ok(())
   }
 
   /// Gets the raw window handle of the strip window.
